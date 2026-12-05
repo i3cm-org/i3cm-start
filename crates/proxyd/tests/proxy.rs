@@ -1,0 +1,789 @@
+//! The proxy against a fake runtime: only the rebuilt request reaches the runtime, denied
+//! calls never do, transport limits apply before reading, and the trust files survive a
+//! restart. All keys are test keys generated in the tests.
+
+mod common;
+use common::*;
+use serde_json::{json, Value};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::Arc;
+
+fn basis_labels() -> Value {
+    json!({"i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"})
+}
+
+#[test]
+fn sockets_have_their_modes() {
+    let e = env("modes");
+    let r = e.start();
+    let m = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+    assert_eq!(m(&r.controller_socket), 0o660);
+    assert_eq!(m(&r.admin_socket), 0o600);
+    for f in ["trust.json", "latch.json"] {
+        let md = std::fs::metadata(e.state.join(f)).unwrap();
+        assert_eq!(md.mode() & 0o777, 0o600, "{f}");
+        assert_eq!(md.uid(), uid());
+    }
+}
+
+#[test]
+fn state_dir_with_wrong_mode_stops_the_proxy() {
+    let e = env("dirmode");
+    std::fs::set_permissions(&e.state, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let err = proxyd::Proxy::open(e.config(true)).err().unwrap();
+    assert_eq!(err.code, "state.bad_permissions");
+}
+
+#[test]
+fn forwarded_body_is_the_rebuilt_one() {
+    let e = env("rebuild");
+    let r = e.start();
+    // Extra whitespace, other key order and an empty option: the runtime gets the template.
+    let sent = format!(
+        "{{ \"Labels\": {}, \"DriverOpts\": {{}}, \"Name\": \"i3cm_pgdata\" }}",
+        basis_labels()
+    );
+    let (status, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/volumes/create",
+        sent.as_bytes(),
+    );
+    assert_eq!(status, 201);
+    let changes = e.runtime.changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let got = &changes[0];
+    assert_eq!(
+        (got.method.as_str(), got.target.as_str()),
+        ("POST", "/v1.44/volumes/create")
+    );
+    let expected = serde_json::to_vec(
+        &json!({"Name": "i3cm_pgdata", "Driver": "local", "Labels": basis_labels()}),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&got.body).unwrap(),
+        serde_json::from_slice::<Value>(&expected).unwrap()
+    );
+    assert_ne!(got.body, sent.as_bytes());
+    // Only the proxy's own headers reach the runtime.
+    let names: Vec<String> = got
+        .headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "host",
+            "user-agent",
+            "connection",
+            "content-type",
+            "content-length"
+        ]
+    );
+}
+
+#[test]
+fn network_create_is_rebuilt() {
+    let e = env("network");
+    let r = e.start();
+    let sent = serde_json::to_vec(
+        &json!({"Name": "i3cm-db", "Internal": true, "CheckDuplicate": true, "Labels": basis_labels()}),
+    )
+    .unwrap();
+    let (status, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/networks/create",
+        &sent,
+    );
+    assert_eq!(status, 201);
+    let c = e.runtime.changes();
+    assert_eq!(c.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&c[0].body).unwrap(),
+        json!({"Name": "i3cm-db", "Driver": "bridge", "Internal": true, "Labels": basis_labels()})
+    );
+}
+
+#[test]
+fn list_calls_get_the_filter_and_the_answer_is_filtered() {
+    let e = env("list");
+    *e.runtime.containers.lock().unwrap() = json!([
+        {"Id": "a", "Names": ["/i3cm-db"], "Labels": {"i3cm.instance": "i3cm"}, "State": "running"},
+        {"Id": "b", "Names": ["/other-db"], "Labels": {"i3cm.instance": "other"}, "State": "running"},
+        {"Id": "c", "Names": ["/foreign"], "Labels": {}, "State": "running"}
+    ]);
+    let r = e.start();
+    let foreign =
+        "/v1.44/containers/json?filters=%7B%22label%22%3A%5B%22i3cm.instance%3Dother%22%5D%7D";
+    let (status, body) = send(&r.controller_socket, "GET", foreign, b"");
+    assert_eq!(status, 200);
+    let ids: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["Id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["a"]);
+    let forwarded: Vec<Recorded> = e
+        .runtime
+        .all()
+        .into_iter()
+        .filter(|x| x.target.starts_with("/v1.44/containers/json?filters"))
+        .collect();
+    assert_eq!(forwarded.len(), 1);
+    assert!(
+        !forwarded[0].target.contains("other"),
+        "{}",
+        forwarded[0].target
+    );
+    assert!(
+        forwarded[0].target.contains("i3cm.instance%3Di3cm"),
+        "{}",
+        forwarded[0].target
+    );
+}
+
+/// Calls from a taken-over controller (as far as they reach the proxy): all denied, none
+/// reaches the runtime, each one logged.
+#[test]
+fn denied_calls_never_reach_the_runtime() {
+    let e = env("deny");
+    let r = e.start();
+    let journald = serde_json::to_vec(&json!({
+        "Image": "docker.io/library/postgres@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "HostConfig": {"LogConfig": {"Type": "journald"}}
+    }))
+    .unwrap();
+    let cases: Vec<(&str, String, Vec<u8>)> = vec![
+        ("POST", "/v1.44/networks/i3cm-ctl/connect".into(), br#"{"Container":"x"}"#.to_vec()),
+        ("GET", "/v1.43/containers/json".into(), vec![]),
+        ("GET", "/v1.44/containers/../../v1.44/info".into(), vec![]),
+        ("GET", "/v1.44/containers/%2e%2e/json".into(), vec![]),
+        ("GET", "/libpod/containers/json".into(), vec![]),
+        ("POST", "/v1.44/images/create?fromImage=GHCR.IO/evil/x".into(), vec![]),
+        ("POST", "/v1.44/images/create?fromImage=index.docker.io/library/postgres:17".into(), vec![]),
+        ("POST", "/v1.44/containers/create?name=i3cm-db".into(), journald),
+        ("DELETE", "/v1.44/images/postgres?force=1".into(), vec![]),
+        ("DELETE", "/v1.44/images/docker.io/library/postgres".into(), vec![]),
+        ("DELETE", "/v1.44/volumes/i3cm-backup-20261205T180000Z".into(), vec![]),
+        ("GET", "/v1.44/containers/i3cm-start/json".into(), vec![]),
+        ("GET", "/v1.44/containers/x/archive?path=%2F".into(), vec![]),
+        ("POST", "/v1.44/volumes/create".into(), serde_json::to_vec(&json!({
+            "Name": "other_pgdata", "Labels": basis_labels()})).unwrap()),
+        ("POST", "/v1.44/volumes/create".into(), serde_json::to_vec(&json!({
+            "Name": "i3cm_pgdata", "Driver": "local", "DriverOpts": {"type": "none", "device": "/", "o": "bind"},
+            "Labels": basis_labels()})).unwrap()),
+        ("POST", "/i3cm/take-file".into(), vec![]),
+        ("POST", "/v1.44/i3cm/self-connect".into(), vec![]),
+        ("POST", "/i3cm/trust-update".into(), b"{}".to_vec()),
+    ];
+    for (m, t, b) in &cases {
+        let (status, body) = send(&r.controller_socket, m, t, b);
+        assert!((400..500).contains(&status), "{m} {t}: {status} {body}");
+    }
+    assert!(e.runtime.changes().is_empty(), "{:?}", e.runtime.changes());
+    let denies = e
+        .log_lines()
+        .into_iter()
+        .filter(|l| l["verdict"] == "deny")
+        .count();
+    assert_eq!(denies, cases.len());
+}
+
+#[test]
+fn foreign_headers_are_refused() {
+    let e = env("headers");
+    let r = e.start();
+    for h in [
+        "X-Registry-Auth: e30=",
+        "Upgrade: tcp",
+        "Transfer-Encoding: chunked",
+    ] {
+        let req = format!("GET /v1.44/containers/json HTTP/1.1\r\nHost: x\r\n{h}\r\n\r\n");
+        let (status, _) = raw(&r.controller_socket, req.as_bytes());
+        assert!((400..500).contains(&status), "{h}: {status}");
+    }
+    assert!(e.runtime.changes().is_empty());
+}
+
+#[test]
+fn chunked_and_oversized_bodies_are_refused_before_reading() {
+    let e = env("limits");
+    let r = e.start();
+    // Chunked: refused from the head alone.
+    let req = b"POST /v1.44/volumes/create HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert_eq!(raw(&r.controller_socket, req).0, 411);
+    // Oversized: a declared length above the limit is refused without sending the body.
+    let req = format!(
+        "POST /v1.44/volumes/create HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+        64 * 1024 + 1
+    );
+    assert_eq!(raw(&r.controller_socket, req.as_bytes()).0, 413);
+    // trust-update: the limit is 16 MiB and Content-Length is required.
+    let req = format!(
+        "POST /i3cm/trust-update HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+        16 * 1024 * 1024 + 1
+    );
+    let (status, body) = raw(&r.controller_socket, req.as_bytes());
+    assert_eq!(status, 413);
+    assert!(String::from_utf8_lossy(&body).contains("trust.too_large"));
+    let req = b"POST /i3cm/trust-update HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert_eq!(raw(&r.controller_socket, req).0, 411);
+    // A body shorter than declared.
+    let req = b"POST /v1.44/volumes/create HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{}";
+    assert_eq!(raw(&r.controller_socket, req).0, 400);
+    // Two Content-Length headers.
+    let req =
+        b"POST /v1.44/volumes/create HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+    assert_eq!(raw(&r.controller_socket, req).0, 400);
+    // A huge head.
+    let req = format!(
+        "GET /v1.44/_ping HTTP/1.1\r\nA: {}\r\n\r\n",
+        "x".repeat(20_000)
+    );
+    assert_eq!(raw(&r.controller_socket, req.as_bytes()).0, 431);
+    // Garbage.
+    assert_eq!(raw(&r.controller_socket, b"\x00\x01\x02\r\n\r\n").0, 400);
+    assert!(e.runtime.all().is_empty(), "{:?}", e.runtime.all());
+}
+
+#[test]
+fn trust_update_fills_tables_and_survives_a_restart() {
+    let e = env("trust");
+    let r = e.start();
+    let (status, body) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(2, &org_files()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["targetsVersion"], 2);
+    assert_eq!(body["images"], 2);
+    assert_eq!(body["packages"], r.proxy.latch().packages.len());
+    // Nothing of a trust update reaches the runtime.
+    assert!(e.runtime.changes().is_empty());
+    let latch = r.proxy.latch();
+    assert_eq!(latch.images.len(), 2);
+    assert_eq!(latch.targets_version["org"], 2);
+    assert_eq!(r.proxy.trust().lists["org"].targets_version, 2);
+
+    // Restart: both files are read back and the tables count.
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.latch().images, latch.images);
+    assert_eq!(p.latch().packages, latch.packages);
+    assert_eq!(p.trust().lists["org"].targets_version, 2);
+
+    // An older targets version is refused after the restart.
+    drop(r);
+    let e2_run = e.run.join("second");
+    std::fs::create_dir(&e2_run).unwrap();
+    let mut cfg = e.config(true);
+    cfg.run_dir = e2_run;
+    let r2 = proxyd::start(cfg).unwrap();
+    let (status, body) = send(
+        &r2.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &org_files()),
+    );
+    assert_eq!(status, 403, "{body}");
+}
+
+#[test]
+fn tables_without_trust_are_empty_after_a_restart() {
+    let e = env("notrust");
+    let r = e.start();
+    let (status, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(3, &org_files()),
+    );
+    assert_eq!(status, 200);
+    // trust.json lost: the built-in root with targets version 0; the tables of version 3
+    // do not count until the next update.
+    std::fs::remove_file(e.state.join("trust.json")).unwrap();
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert!(p.latch().images.is_empty());
+    assert!(p.latch().packages.is_empty());
+    assert_eq!(p.trust().lists["org"].targets_version, 0);
+    assert_eq!(p.trust().lists["org"].root_version, 1);
+}
+
+#[test]
+fn damaged_files_stop_the_proxy() {
+    let e = env("damaged");
+    let r = e.start();
+    let (status, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &org_files()),
+    );
+    assert_eq!(status, 200);
+    let latch = e.state.join("latch.json");
+    let text = std::fs::read_to_string(&latch).unwrap();
+    // Edited content with the old checksum.
+    std::fs::write(
+        &latch,
+        text.replace("\"development\": true", "\"development\": false"),
+    )
+    .unwrap();
+    assert_eq!(
+        proxyd::Proxy::open(e.config(true)).err().unwrap().code,
+        "state.bad_permissions"
+    );
+    // Right content, wrong mode.
+    std::fs::write(&latch, &text).unwrap();
+    std::fs::set_permissions(&latch, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        proxyd::Proxy::open(e.config(true)).err().unwrap().code,
+        "state.bad_permissions"
+    );
+    std::fs::set_permissions(&latch, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(proxyd::Proxy::open(e.config(true)).is_ok());
+    // Unknown format.
+    let trust = e.state.join("trust.json");
+    let t = std::fs::read_to_string(&trust).unwrap();
+    std::fs::write(&trust, t.replacen("\"format\": 1", "\"format\": 2", 1)).unwrap();
+    assert_eq!(
+        proxyd::Proxy::open(e.config(true)).err().unwrap().code,
+        "state.unknown_format"
+    );
+}
+
+#[test]
+fn concurrent_trust_updates_are_serialised() {
+    let e = env("concurrent");
+    let r = Arc::new(e.start());
+    let mut threads = Vec::new();
+    for v in 1..=8u64 {
+        let r = r.clone();
+        threads.push(std::thread::spawn(move || {
+            let (status, body) = send(
+                &r.controller_socket,
+                "POST",
+                "/i3cm/trust-update",
+                &org_update(v, &org_files()),
+            );
+            (v, status, body)
+        }));
+    }
+    let results: Vec<(u64, u16, Value)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    // Whatever the order: version 8 always succeeds, the end state is version 8, and the
+    // files read back.
+    assert!(
+        results.iter().any(|(v, s, _)| *v == 8 && *s == 200),
+        "{results:?}"
+    );
+    for (_, s, b) in &results {
+        assert!(*s == 200 || *s == 403, "{s} {b}");
+    }
+    assert_eq!(
+        r.proxy.trust().lists["org"].targets_version,
+        8,
+        "{results:?}"
+    );
+    assert_eq!(r.proxy.latch().targets_version["org"], 8);
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.trust().lists["org"].targets_version, 8);
+}
+
+#[test]
+fn highest_time_is_refreshed_and_never_falls() {
+    let e = env("time");
+    proxyd::Proxy::open(e.config_at(true, NOW)).unwrap();
+    let later = proxyd::Proxy::open(e.config_at(true, NOW + 7200)).unwrap();
+    assert_eq!(
+        later.trust().highest_time,
+        proxyd::store::format_time(NOW + 7200)
+    );
+    // A clock set back does not lower it.
+    let back = proxyd::Proxy::open(e.config_at(true, NOW - 86_400)).unwrap();
+    assert_eq!(
+        back.trust().highest_time,
+        proxyd::store::format_time(NOW + 7200)
+    );
+    back.refresh_highest_time().unwrap();
+    assert_eq!(
+        back.trust().highest_time,
+        proxyd::store::format_time(NOW + 7200)
+    );
+}
+
+#[test]
+fn ready_is_one_way_and_persons_only_before() {
+    let e = env("ready");
+    let r = e.start();
+    let persons = br#"{"persons":[{"tenant":"ops","login":"admin"}]}"#;
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/persons", persons).0,
+        200
+    );
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/ready", b"").0,
+        200
+    );
+    assert!(r.proxy.latch().ready);
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/persons", persons).0,
+        403
+    );
+    // Only the admin socket goes back.
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/reset-state", b"").0,
+        200
+    );
+    assert!(!r.proxy.latch().ready);
+    // Admin commands are not known at the controller socket.
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/admin/reset-state", b"").0,
+        403
+    );
+    assert!(e.runtime.changes().is_empty());
+    // Restart keeps the persons.
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.latch().persons.len(), 1);
+}
+
+#[test]
+fn deployments_need_a_free_block() {
+    let e = env("deploy");
+    let r = e.start();
+    let d = |id: &str, b: u32| serde_json::to_vec(&json!({"id": id, "block": b})).unwrap();
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/deployment",
+            &d("d0000000001", 2)
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/deployment",
+            &d("d0000000001", 2)
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/deployment",
+            &d("d0000000002", 2)
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/deployment",
+            &d("d0000000001", 3)
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/deployment",
+            &d("d0000000003", 1)
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/deployment",
+            &d("d0000000003", 17)
+        )
+        .0,
+        403
+    );
+    assert!(e.runtime.changes().is_empty());
+    // A volume of the deployment is allowed now, with the block label.
+    let mut l = basis_labels();
+    l["i3cm.deployment"] = json!("d0000000001");
+    l["i3cm.block"] = json!("2");
+    let v = serde_json::to_vec(&json!({"Name": "i3cm-d0000000001-data", "Labels": l})).unwrap();
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v).0,
+        201
+    );
+}
+
+#[test]
+fn self_connect_is_built_by_the_proxy() {
+    let e = env("self");
+    let r = e.start();
+    let (status, body) = send(&r.controller_socket, "POST", "/i3cm/self-connect", b"");
+    assert_eq!(status, 200, "{body}");
+    let c = e.runtime.changes();
+    let connect: Vec<&Recorded> = c.iter().filter(|x| x.method == "POST").collect();
+    assert_eq!(connect.len(), 1, "{c:?}");
+    assert_eq!(connect[0].target, "/v1.44/networks/i3cm-ctl/connect");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&connect[0].body).unwrap(),
+        json!({"Container": OWN_ID})
+    );
+    // A body is refused.
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/self-connect", b"{}").0,
+        403
+    );
+}
+
+#[test]
+fn self_connect_refuses_a_container_without_the_socket() {
+    let handler: Handler = Arc::new(|r: &Recorded| {
+        (r.path() == format!("/v1.44/containers/{OWN_ID}/json")).then(|| {
+            (
+                200,
+                serde_json::to_vec(&json!({"Id": OWN_ID, "Mounts": []})).unwrap(),
+            )
+        })
+    });
+    let e = env_with("notself", Some(handler));
+    let r = e.start();
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/self-connect", b"").0,
+        403
+    );
+    assert!(e.runtime.changes().iter().all(|x| x.method == "GET"));
+}
+
+#[test]
+fn admin_socket_commands() {
+    let e = env("admin");
+    let r = e.start();
+    let dev = br#"{"file":"my-tool-0.1.0.tar.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    let (s, b) = send(&r.admin_socket, "POST", "/admin/dev-install", dev);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(r.proxy.latch().dev_packages.len(), 1);
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/invite",
+            br#"{"tenant":"main","login":"eve"}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/mode",
+            br#"{"mode":["solo","backend"]}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/mode",
+            br#"{"mode":["root"]}"#
+        )
+        .0,
+        403
+    );
+    assert_eq!(send(&r.admin_socket, "POST", "/admin/unknown", b"").0, 403);
+    let (s, state) = send(&r.admin_socket, "GET", "/admin/state", b"");
+    assert_eq!(s, 200);
+    assert_eq!(state["mode"], json!(["solo", "backend"]));
+    assert!(e.runtime.all().is_empty());
+}
+
+#[test]
+fn dev_install_only_on_development_instances() {
+    let e = env("nodev");
+    let r = proxyd::start(e.config(false)).unwrap();
+    let dev = br#"{"file":"my-tool-0.1.0.tar.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/dev-install", dev).0,
+        403
+    );
+}
+
+#[test]
+fn log_lines_are_json_without_bodies() {
+    let e = env("log");
+    let r = e.start();
+    let secret = "Abcdefghijklmnopqrstuvwxyz012345";
+    let body =
+        serde_json::to_vec(&json!({"Name": "i3cm_pgdata", "Labels": {"x": secret}})).unwrap();
+    send(&r.controller_socket, "POST", "/v1.44/volumes/create", &body);
+    send(
+        &r.controller_socket,
+        "GET",
+        &format!("/v1.44/containers/json?x={secret}"),
+        b"",
+    );
+    let text = String::from_utf8(e.log.lock().unwrap().clone()).unwrap();
+    assert!(!text.contains(secret), "{text}");
+    for l in e.log_lines() {
+        for k in ["t", "socket", "method", "path", "verdict", "code", "status"] {
+            assert!(l.get(k).is_some(), "{l}");
+        }
+    }
+}
+
+#[test]
+fn runtime_down_is_a_bad_gateway() {
+    let e = env("down");
+    let r = e.start();
+    std::fs::remove_file(&e.runtime.socket).unwrap();
+    let (s, _) = send(&r.controller_socket, "GET", "/v1.44/containers/json", b"");
+    assert_eq!(s, 502);
+}
+
+fn helper(id: &str, name: &str, deployment: &str, role: &str, block: u32) -> Value {
+    json!({
+        "Id": id, "Names": [format!("/{name}")], "State": "created",
+        "Labels": {
+            "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": deployment,
+            "i3cm.role": role, "i3cm.spec": "a".repeat(64), "i3cm.block": block.to_string()
+        }
+    })
+}
+
+/// `trusted-keys` arrives empty; the proxy writes its content (X5: own content is refused).
+#[test]
+fn trusted_keys_are_written_by_the_proxy() {
+    use policy::archive::build_archive;
+    let e = env("keys");
+    let pkg = format!("{:0>64}", 1);
+    let secret = format!("{:0>64}", 2);
+    *e.runtime.containers.lock().unwrap() = json!([
+        helper(&pkg, "i3cm-basis-pkg-0a1b2c3d", "basis", "pkg", 0),
+        helper(
+            &secret,
+            "i3cm-d0000000001-secret-0a1b2c3d",
+            "d0000000001",
+            "secret",
+            2
+        ),
+    ]);
+    let r = e.start();
+    let empty = build_archive("trusted-keys", 0o444, 0, 0, b"");
+    let t = "/v1.44/containers/i3cm-basis-pkg-0a1b2c3d/archive?path=/i3cm/pkg";
+    let (s, b) = send(&r.controller_socket, "PUT", t, &empty);
+    assert!((200..300).contains(&s), "{s} {b}");
+    let empty = build_archive("trusted-keys", 0o444, 10001, 10001, b"");
+    let t = "/v1.44/containers/i3cm-d0000000001-secret-0a1b2c3d/archive?path=/run/secrets";
+    let (s, b) = send(&r.controller_socket, "PUT", t, &empty);
+    assert!((200..300).contains(&s), "{s} {b}");
+    let c = e.runtime.changes();
+    assert_eq!(c.len(), 2, "{c:?}");
+    let key = test_key(9).public_hex();
+    // The kernel gets only keys of lists of one's own (none here); the drone gets all.
+    assert_eq!(
+        c[0].target,
+        format!("/v1.44/containers/{pkg}/archive?path=%2Fi3cm%2Fpkg")
+    );
+    assert!(!String::from_utf8_lossy(&c[0].body).contains(&key));
+    assert_eq!(
+        c[1].target,
+        format!("/v1.44/containers/{secret}/archive?path=%2Frun%2Fsecrets")
+    );
+    assert_eq!(
+        c[1].body,
+        build_archive(
+            "trusted-keys",
+            0o444,
+            10001,
+            10001,
+            format!("# org\n{key}\n").as_bytes()
+        )
+    );
+    // Own content is refused and does not reach the runtime.
+    e.runtime.clear();
+    let own = build_archive("trusted-keys", 0o444, 10001, 10001, b"evil key\n");
+    assert_eq!(send(&r.controller_socket, "PUT", t, &own).0, 403);
+    assert!(e.runtime.changes().is_empty());
+}
+
+#[test]
+fn backup_volume_opens_and_persists() {
+    let e = env("backup");
+    let r = e.start();
+    let v = serde_json::to_vec(
+        &json!({"Name": "i3cm-backup-20261205T180000Z", "Labels": basis_labels()}),
+    )
+    .unwrap();
+    let (s, b) = send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v);
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(
+        r.proxy.latch().backup_open.as_deref(),
+        Some("i3cm-backup-20261205T180000Z")
+    );
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(
+        p.latch().backup_open.as_deref(),
+        Some("i3cm-backup-20261205T180000Z")
+    );
+}
+
+#[test]
+fn take_file_once() {
+    use policy::archive::build_archive;
+    let out = format!("{:0>64}", 7);
+    let out2 = out.clone();
+    let handler: Handler = Arc::new(move |r: &Recorded| {
+        (r.method == "GET" && r.path() == format!("/v1.44/containers/{out2}/archive")).then(|| {
+            (
+                200,
+                build_archive("result.json", 0o644, 10001, 10001, b"{\"ok\":true}"),
+            )
+        })
+    });
+    let e = env_with("take", Some(handler));
+    let mut h = helper(
+        &out,
+        "i3cm-basis-kernel-cli-0a1b2c3d",
+        "basis",
+        "kernel-cli",
+        0,
+    );
+    h["Mounts"] = json!([{"Type": "volume", "Name": "i3cm-basis-out", "Destination": "/i3cm/out", "RW": true}]);
+    *e.runtime.containers.lock().unwrap() = json!([h]);
+    let mut cfg = e.config(true);
+    cfg.features.cli_out = true;
+    let r = proxyd::start(cfg).unwrap();
+    let (s, body) = raw(
+        &r.controller_socket,
+        b"POST /i3cm/take-file HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, b"{\"ok\":true}");
+    // The read reached the runtime only as the proxy's own call.
+    let reads: Vec<Recorded> = e.runtime.changes();
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert_eq!(
+        reads[0].target,
+        format!("/v1.44/containers/{out}/archive?path=%2Fi3cm%2Fout")
+    );
+    // A second time: nothing to take.
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/take-file", b"").0,
+        403
+    );
+}

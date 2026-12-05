@@ -194,6 +194,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxyd"
+version = "0.1.0"
+dependencies = [
+ "policy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "trustcheck",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

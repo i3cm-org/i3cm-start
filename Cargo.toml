@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/policy", "crates/trustcheck"]
+members = ["crates/policy", "crates/trustcheck", "crates/proxyd"]
 
 [workspace.package]
 edition = "2021"

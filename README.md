@@ -146,9 +146,10 @@ an object with a type and a history from the first line.
 
 ## Building
 
-The source is a Cargo workspace with two crates so far: `policy` (`crates/policy`), the rules the
-socket proxy applies to every runtime call, and `trustcheck` (`crates/trustcheck`), the offline
-verification of signed lists (no network, no TLS). With a current Rust toolchain:
+The source is a Cargo workspace with three crates so far: `policy` (`crates/policy`), the rules
+the socket proxy applies to every runtime call; `trustcheck` (`crates/trustcheck`), the offline
+verification of signed lists (no network, no TLS); and `proxyd` (`crates/proxyd`), the socket
+proxy itself (standard library only, Unix sockets). With a current Rust toolchain:
 `cargo build`, `cargo test`, `cargo clippy -- -D warnings` and `cargo fmt --check`.
 
 ## License

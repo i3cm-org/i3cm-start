@@ -1,0 +1,18 @@
+[package]
+name = "proxyd"
+version = "0.1.0"
+description = "The i3cm-start socket proxy: holds the runtime socket and forwards only what the policy allows"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+policy = { path = "../policy" }
+trustcheck = { path = "../trustcheck" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+trustcheck = { path = "../trustcheck", features = ["testing"] }
