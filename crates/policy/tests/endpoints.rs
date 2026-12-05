@@ -747,14 +747,24 @@ fn create_volume_denials() {
         ),
         "block.mismatch",
     );
-    // Certificates only in a backend; the result volume only with --out.
+    // Certificates only in a backend; the result volume only by the proxy itself.
     assert_deny(
         &vol_create(&s, json!({"Name": "i3cm_certs", "Labels": l})),
         "volume.not_available",
     );
     assert_deny(
         &vol_create(&s, json!({"Name": "i3cm-basis-out", "Labels": l})),
-        "volume.not_available",
+        "volume.proxy_only",
+    );
+    let mut out = solo_dev();
+    out.features.cli_out = true;
+    assert_deny(
+        &vol_create(&out, json!({"Name": "i3cm-basis-out", "Labels": l})),
+        "volume.proxy_only",
+    );
+    assert_deny(
+        &call(&out, &view(&out), "DELETE", "/v1.44/volumes/i3cm-basis-out"),
+        "volume.proxy_only",
     );
     let mut open = solo_dev();
     open.backup_open = Some("i3cm-backup-20261205T180000Z".into());

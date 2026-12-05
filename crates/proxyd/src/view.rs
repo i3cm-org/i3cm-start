@@ -104,34 +104,46 @@ pub fn parse_networks(v: &Value) -> (Vec<NetworkInfo>, Vec<Ipv4Net>) {
     (nets, subnets)
 }
 
-/// Reads the whole view; also returns the subnets of every network of the runtime.
-pub fn read_view(socket: &Path) -> Result<(RuntimeView, Vec<Ipv4Net>), RuntimeError> {
-    let containers = parse_containers(&get_json(socket, "/v1.44/containers/json?all=1")?);
+/// What one read of the runtime gives.
+pub struct ViewData {
+    /// The view for the policy.
+    pub view: RuntimeView,
+    /// Subnets of every network of the runtime (all instances, and the runtime's own).
+    pub subnets: Vec<Ipv4Net>,
+    /// Creation time (Unix seconds) per container id.
+    pub created: BTreeMap<String, i64>,
+}
+
+/// Creation times from `GET /containers/json`.
+pub fn parse_created(v: &Value) -> BTreeMap<String, i64> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| (s(&c["Id"]), c["Created"].as_i64().unwrap_or(0)))
+        .collect()
+}
+
+/// Reads the whole view, unfiltered (the policy filters by label itself; the controller
+/// never sees this answer).
+pub fn read_view(socket: &Path) -> Result<ViewData, RuntimeError> {
+    let raw = get_json(socket, "/v1.44/containers/json?all=1")?;
+    let containers = parse_containers(&raw);
+    let created = parse_created(&raw);
     let volumes = parse_volumes(&get_json(socket, "/v1.44/volumes")?);
     let (networks, subnets) = parse_networks(&get_json(socket, "/v1.44/networks")?);
-    Ok((
-        RuntimeView {
+    Ok(ViewData {
+        view: RuntimeView {
             containers,
             volumes,
             networks,
             out_file_ready: false,
         },
         subnets,
-    ))
+        created,
+    })
 }
 
-/// Digests of the images present in the runtime (`RepoDigests`), as 64 hex digits.
-// ASSUMPTION: "images this instance pulled" is read from the runtime (repository digests of
-// present images) instead of being recorded; an image id alone never counts.
-pub fn read_image_digests(socket: &Path) -> Result<Vec<String>, RuntimeError> {
-    let v = get_json(socket, "/v1.44/images/json")?;
-    let mut out = Vec::new();
-    for i in v.as_array().into_iter().flatten() {
-        for d in i["RepoDigests"].as_array().into_iter().flatten() {
-            if let Some((_, hex)) = d.as_str().and_then(|d| d.split_once("@sha256:")) {
-                out.push(hex.to_string());
-            }
-        }
-    }
-    Ok(out)
+/// Reads one JSON answer of the runtime (status 200 only).
+pub fn get(socket: &Path, target: &str) -> Result<Value, RuntimeError> {
+    get_json(socket, target)
 }

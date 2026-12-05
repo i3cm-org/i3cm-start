@@ -294,7 +294,7 @@ fn trust_update_fills_tables_and_survives_a_restart() {
 }
 
 #[test]
-fn tables_without_trust_are_empty_after_a_restart() {
+fn lost_trust_file_keeps_the_floor_from_the_latch() {
     let e = env("notrust");
     let r = e.start();
     let (status, _) = send(
@@ -304,14 +304,35 @@ fn tables_without_trust_are_empty_after_a_restart() {
         &org_update(3, &org_files()),
     );
     assert_eq!(status, 200);
-    // trust.json lost: the built-in root with targets version 0; the tables of version 3
-    // do not count until the next update.
+    // trust.json lost: the built-in root, the targets version of the latch as floor, and
+    // the tables stay; an older targets is refused.
     std::fs::remove_file(e.state.join("trust.json")).unwrap();
-    let p = proxyd::Proxy::open(e.config(true)).unwrap();
-    assert!(p.latch().images.is_empty());
-    assert!(p.latch().packages.is_empty());
-    assert_eq!(p.trust().lists["org"].targets_version, 0);
+    drop(r);
+    let mut cfg = e.config(true);
+    cfg.run_dir = e.run.join("again");
+    std::fs::create_dir(&cfg.run_dir).unwrap();
+    let r2 = proxyd::start(cfg).unwrap();
+    let p = &r2.proxy;
+    assert_eq!(p.latch().images.len(), 2);
+    assert_eq!(p.trust().lists["org"].targets_version, 3);
     assert_eq!(p.trust().lists["org"].root_version, 1);
+    let (status, body) = send(
+        &r2.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(2, &org_files()),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["code"].as_str().unwrap().starts_with("trust."),
+        "{body}"
+    );
+    // Both files lost: a first start.
+    std::fs::remove_file(e.state.join("trust.json")).unwrap();
+    std::fs::remove_file(e.state.join("latch.json")).unwrap();
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.trust().lists["org"].targets_version, 0);
+    assert!(p.latch().images.is_empty());
 }
 
 #[test]
@@ -445,7 +466,12 @@ fn ready_is_one_way_and_persons_only_before() {
         403
     );
     assert!(e.runtime.changes().is_empty());
-    // Restart keeps the persons.
+    // reset-state also empties the persons; before "ready" the controller sets them again.
+    assert!(r.proxy.latch().persons.is_empty());
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/persons", persons).0,
+        200
+    );
     let p = proxyd::Proxy::open(e.config(true)).unwrap();
     assert_eq!(p.latch().persons.len(), 1);
 }
@@ -575,41 +601,103 @@ fn admin_socket_commands() {
     let (s, b) = send(&r.admin_socket, "POST", "/admin/dev-install", dev);
     assert_eq!(s, 200, "{b}");
     assert_eq!(r.proxy.latch().dev_packages.len(), 1);
+    let invite = br#"{"tenant":"main","login":"eve"}"#;
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+        200
+    );
+    let mode = |m: Value| {
+        serde_json::to_vec(&json!({
+            "mode": m, "publicName": null, "behindProxy": false,
+            "port": 8091, "httpPort": 80, "httpsPort": 443
+        }))
+        .unwrap()
+    };
     assert_eq!(
         send(
             &r.admin_socket,
             "POST",
-            "/admin/invite",
-            br#"{"tenant":"main","login":"eve"}"#
+            "/admin/mode",
+            &mode(json!(["solo"]))
         )
         .0,
         200
+    );
+    assert_eq!(r.proxy.latch().port, 8091);
+    // A development instance never becomes a backend; unknown modes and missing fields fail.
+    let (s, b) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/mode",
+        &mode(json!(["solo", "backend"])),
+    );
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("admin.development_backend"))
     );
     assert_eq!(
         send(
             &r.admin_socket,
             "POST",
             "/admin/mode",
-            br#"{"mode":["solo","backend"]}"#
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        send(
-            &r.admin_socket,
-            "POST",
-            "/admin/mode",
-            br#"{"mode":["root"]}"#
+            &mode(json!(["root"]))
         )
         .0,
         403
     );
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/mode",
+            br#"{"mode":["solo"]}"#
+        )
+        .0,
+        400
+    );
     assert_eq!(send(&r.admin_socket, "POST", "/admin/unknown", b"").0, 403);
     let (s, state) = send(&r.admin_socket, "GET", "/admin/state", b"");
     assert_eq!(s, 200);
-    assert_eq!(state["mode"], json!(["solo", "backend"]));
+    assert_eq!(state["mode"], json!(["solo"]));
+    assert!(state.get("sha256").is_none());
+    // reset-state empties the approvals.
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/reset-state", b"").0,
+        200
+    );
+    let l = r.proxy.latch();
+    assert!(l.dev_packages.is_empty() && l.invite_once.is_empty() && l.persons.is_empty());
     assert!(e.runtime.all().is_empty());
+    let admin_lines = String::from_utf8(e.log.lock().unwrap().clone()).unwrap();
+    assert!(admin_lines.contains("proxy: admin dev-install"));
+    assert!(admin_lines.contains("proxy: admin reset-state"));
+}
+
+#[test]
+fn backend_mode_with_public_name() {
+    let e = env("backend");
+    let r = proxyd::start(e.config(false)).unwrap();
+    let body = |name: Value| {
+        serde_json::to_vec(&json!({
+            "mode": ["solo", "backend"], "publicName": name, "behindProxy": false,
+            "port": 8090, "httpPort": 8080, "httpsPort": 8443
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/mode", &body(json!(null))).0,
+        403
+    );
+    let (s, b) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/mode",
+        &body(json!("i3cm.example.org")),
+    );
+    assert_eq!(s, 200, "{b}");
+    let l = r.proxy.latch();
+    assert_eq!(l.public_name.as_deref(), Some("i3cm.example.org"));
+    assert_eq!((l.http_port, l.https_port), (8080, 8443));
 }
 
 #[test]
@@ -742,22 +830,114 @@ fn backup_volume_opens_and_persists() {
     );
 }
 
+/// take_file: the proxy creates its own helper, reads the one file, removes the helper,
+/// removes the volume and creates it empty; a second call finds nothing.
 #[test]
 fn take_file_once() {
     use policy::archive::build_archive;
-    let out = format!("{:0>64}", 7);
-    let out2 = out.clone();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let taken = Arc::new(AtomicBool::new(false));
+    let t2 = taken.clone();
     let handler: Handler = Arc::new(move |r: &Recorded| {
-        (r.method == "GET" && r.path() == format!("/v1.44/containers/{out2}/archive")).then(|| {
-            (
+        let j = |v: Value| serde_json::to_vec(&v).unwrap();
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1.44/volumes") => Some((
                 200,
-                build_archive("result.json", 0o644, 10001, 10001, b"{\"ok\":true}"),
-            )
-        })
+                j(json!({"Volumes": [{"Name": "i3cm-basis-out", "Labels": {
+                    "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"}}]})),
+            )),
+            ("GET", "/v1.44/containers/i3cm-basis-take-file/archive") => {
+                if t2.swap(true, Ordering::SeqCst) {
+                    Some((200, vec![0u8; 1024]))
+                } else {
+                    Some((
+                        200,
+                        build_archive("result.json", 0o644, 10001, 10001, b"{\"ok\":true}"),
+                    ))
+                }
+            }
+            _ => None,
+        }
     });
     let e = env_with("take", Some(handler));
+    let mut cfg = e.config(true);
+    cfg.features.cli_out = true;
+    let r = proxyd::start(cfg).unwrap();
+    // The proxy renewed the volume at start (no container carried it).
+    let start: Vec<String> = e
+        .runtime
+        .changes()
+        .iter()
+        .map(|x| format!("{} {}", x.method, x.path()))
+        .collect();
+    assert_eq!(
+        start,
+        [
+            "DELETE /v1.44/volumes/i3cm-basis-out",
+            "POST /v1.44/volumes/create"
+        ]
+    );
+    e.runtime.clear();
+    // Without a released image for the helper: refused, nothing changed.
+    let (s, b) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
+    assert_eq!((s, b["code"].as_str()), (503, Some("out.no_image")));
+    assert!(e.runtime.changes().is_empty());
+    let mut files = org_files();
+    files.insert(
+        "images/ghcr.io/i3cm-org/i3cm-base/1.0.0.json".into(),
+        trustcheck::testing::image_file(
+            "ghcr.io/i3cm-org/i3cm-base",
+            "1.0.0",
+            DIGEST,
+            &["kernel", "kernel-cli", "pkg"],
+            "own",
+        ),
+    );
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &files),
+    );
+    assert_eq!(s, 200, "{b}");
+    e.runtime.clear();
+    let (s, body) = raw(
+        &r.controller_socket,
+        b"POST /i3cm/take-file HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, b"{\"ok\":true}");
+    let steps: Vec<String> = e
+        .runtime
+        .changes()
+        .iter()
+        .map(|x| format!("{} {}", x.method, x.path()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "DELETE /v1.44/containers/i3cm-basis-take-file",
+            "POST /v1.44/containers/create",
+            "GET /v1.44/containers/i3cm-basis-take-file/archive",
+            "DELETE /v1.44/containers/i3cm-basis-take-file",
+            "DELETE /v1.44/volumes/i3cm-basis-out",
+            "POST /v1.44/volumes/create",
+        ]
+    );
+    let create = &e.runtime.changes()[1];
+    let v: Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(v["HostConfig"]["Mounts"][0]["ReadOnly"], true);
+    assert_eq!(v["HostConfig"]["NetworkMode"], "none");
+    // A second time: the volume is empty.
+    let (s, b) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
+    assert_eq!((s, b["code"].as_str()), (404, Some("out.empty")));
+}
+
+#[test]
+fn take_file_refused_while_the_volume_is_carried() {
+    let e = env("busy");
     let mut h = helper(
-        &out,
+        &format!("{:0>64}", 7),
         "i3cm-basis-kernel-cli-0a1b2c3d",
         "basis",
         "kernel-cli",
@@ -765,25 +945,33 @@ fn take_file_once() {
     );
     h["Mounts"] = json!([{"Type": "volume", "Name": "i3cm-basis-out", "Destination": "/i3cm/out", "RW": true}]);
     *e.runtime.containers.lock().unwrap() = json!([h]);
+    let handler_vol = json!({"Volumes": [{"Name": "i3cm-basis-out", "Labels": {
+        "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"}}]});
+    *e.runtime.volumes.lock().unwrap() = handler_vol;
     let mut cfg = e.config(true);
     cfg.features.cli_out = true;
     let r = proxyd::start(cfg).unwrap();
-    let (s, body) = raw(
-        &r.controller_socket,
-        b"POST /i3cm/take-file HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
-    );
-    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(body, b"{\"ok\":true}");
-    // The read reached the runtime only as the proxy's own call.
-    let reads: Vec<Recorded> = e.runtime.changes();
-    assert_eq!(reads.len(), 1, "{reads:?}");
+    // Carried at start: not renewed.
+    assert!(e.runtime.changes().is_empty());
+    let (s, b) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
+    assert_eq!((s, b["code"].as_str()), (409, Some("out.busy")), "{b}");
+    assert!(e.runtime.changes().is_empty());
+    // The controller may neither create nor delete the result volume.
+    let v =
+        serde_json::to_vec(&json!({"Name": "i3cm-basis-out", "Labels": basis_labels()})).unwrap();
     assert_eq!(
-        reads[0].target,
-        format!("/v1.44/containers/{out}/archive?path=%2Fi3cm%2Fout")
-    );
-    // A second time: nothing to take.
-    assert_eq!(
-        send(&r.controller_socket, "POST", "/i3cm/take-file", b"").0,
+        send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v).0,
         403
     );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "DELETE",
+            "/v1.44/volumes/i3cm-basis-out",
+            b""
+        )
+        .0,
+        403
+    );
+    assert!(e.runtime.changes().is_empty());
 }

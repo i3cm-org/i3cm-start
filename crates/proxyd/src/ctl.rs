@@ -1,0 +1,1073 @@
+//! `proxy.sock`: the controller's calls. Runtime calls go through the policy; the proxy's own
+//! operations (`/i3cm/…`) never reach the runtime as such.
+
+use crate::http::{content_length, read_body, Head, HttpError};
+use crate::store::{format_time, ImageDoc, PackageDoc, PersonDoc, PulledDoc, TrustListDoc};
+use crate::view::{read_view, ViewData};
+use crate::{certs, runtime, Answer, Inner, Probe, Proxy, MAX_TAKE_FILE};
+use policy::archive::{build_archive, ArchiveTarget, TRUSTED_KEYS};
+use policy::names::{
+    classify_volume, network_name, volume_name, DeploymentId, NetworkKind, VolumeKind, LABEL_BLOCK,
+    LABEL_DEPLOYMENT, LABEL_HOST, LABEL_INSTANCE, LABEL_ROLE,
+};
+use policy::request::{normalize_path, parse_query, ALLOWED_HEADERS};
+use policy::request::{SELF_CONNECT_PATH, TAKE_FILE_PATH};
+use policy::role::Role;
+use policy::state::{KnownDeployment, ModulePrefix, ProxyState, RuntimeView, ORG_LIST};
+use policy::trust::{MAX_TRUST_UPDATE, TRUST_UPDATE_PATH};
+use policy::{Forward, OwnOperation, Request};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::BufRead;
+
+/// Own operation of the controller: set "ready" (one way).
+pub const READY_PATH: &str = "/i3cm/ready";
+/// Own operation of the controller: set the persons (only before "ready").
+pub const PERSONS_PATH: &str = "/i3cm/persons";
+/// Own operation of the controller: announce a deployment with its UID block.
+pub const DEPLOYMENT_PATH: &str = "/i3cm/deployment";
+/// Largest number of persons.
+pub const MAX_PERSONS: usize = 8;
+/// Mount point of the result volume in the proxy's own helper.
+const OUT_DIR: &str = "/i3cm/out";
+/// Largest JSON body.
+const JSON_LIMIT: u64 = policy::spec::MAX_JSON_BODY as u64;
+
+pub(crate) fn parse_strict<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Answer> {
+    trustcheck::strict::from_slice(body).map_err(|e| Answer::deny(400, "body.invalid", &e))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersonsBody {
+    pub(crate) persons: Vec<PersonDoc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentBody {
+    id: String,
+    block: u32,
+}
+
+pub(crate) fn valid_persons(p: &[PersonDoc]) -> bool {
+    p.iter().all(|x| {
+        policy::names::is_simple_name(&x.tenant) && policy::names::is_simple_name(&x.login)
+    })
+}
+
+fn headers_of(head: &Head) -> Vec<(&str, &str)> {
+    head.headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+/// Checks that cost nothing: headers, query syntax and the path, before any body byte is read
+/// and before the runtime is asked.
+fn precheck(head: &Head) -> Result<(), Answer> {
+    for (name, _) in &head.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "x-registry-auth" || lower == "x-registry-config" {
+            return Err(Answer::deny(
+                403,
+                "header.registry_auth",
+                "registry credentials are never forwarded",
+            ));
+        }
+        if !ALLOWED_HEADERS.contains(&lower.as_str()) {
+            return Err(Answer::deny(
+                403,
+                "header.not_allowed",
+                &format!("header {name} is not allowed"),
+            ));
+        }
+    }
+    let query = head.target.split_once('?').map(|(_, q)| q);
+    parse_query(query).map_err(|d| Answer::from_denial(&d))?;
+    Ok(())
+}
+
+fn body(
+    head: &Head,
+    reader: &mut impl BufRead,
+    limit: u64,
+    required: bool,
+) -> Result<Vec<u8>, HttpError> {
+    content_length(head, limit, required).and_then(|n| read_body(reader, n))
+}
+
+/// The one regular file of a tar archive (directories skipped): `Ok(None)` for no file,
+/// `Err` for more than one, another kind, or a file above `max`.
+fn single_file(tar: &[u8], max: usize) -> Result<Option<Vec<u8>>, ()> {
+    let mut pos = 0;
+    let mut found: Option<Vec<u8>> = None;
+    while pos + 512 <= tar.len() {
+        let h = &tar[pos..pos + 512];
+        if h.iter().all(|&c| c == 0) {
+            break;
+        }
+        let size_field = std::str::from_utf8(&h[124..136]).map_err(|_| ())?;
+        let size =
+            usize::from_str_radix(size_field.trim_matches(['\0', ' ']), 8).map_err(|_| ())?;
+        let start = pos + 512;
+        let end = start.checked_add(size).ok_or(())?;
+        if end > tar.len() {
+            return Err(());
+        }
+        match h[156] {
+            b'5' => {}
+            b'0' | 0 => {
+                if found.is_some() || size > max {
+                    return Err(());
+                }
+                found = Some(tar[start..end].to_vec());
+            }
+            _ => return Err(()),
+        }
+        pos = start + size.div_ceil(512) * 512;
+    }
+    Ok(found)
+}
+
+/// Name and content of the one entry of an archive the policy rebuilt.
+fn archive_entry(tar: &[u8]) -> Option<(String, Vec<u8>)> {
+    let h = tar.get(..512)?;
+    let name_end = h[..100].iter().position(|&c| c == 0).unwrap_or(100);
+    let name = std::str::from_utf8(&h[..name_end]).ok()?.to_string();
+    let content = single_file(tar, usize::MAX).ok()??;
+    Some((name, content))
+}
+
+/// Content of `trusted-keys`: for the kernel (`pkg`) only keys of lists of one's own, for a
+/// drone all keys, those of i3cm-org first; each key as a comment `# <short name>` and a key
+/// line. Keys of lists the proxy no longer trusts are left out.
+fn trusted_keys(inner: &Inner, for_kernel: bool) -> Vec<u8> {
+    let mut out = String::new();
+    let mut ordered: Vec<_> = inner
+        .latch
+        .module_keys
+        .iter()
+        .filter(|k| !for_kernel || k.source != ORG_LIST)
+        .filter(|k| k.source == ORG_LIST || inner.lists.contains_key(&k.source))
+        .collect();
+    ordered.sort_by_key(|k| k.source != ORG_LIST);
+    for k in &ordered {
+        out.push_str(&format!("# {}\n{}\n", k.source, k.key));
+    }
+    if ordered.is_empty() {
+        out.push_str("# no trusted keys of lists of one's own\n");
+    }
+    out.into_bytes()
+}
+
+/// Keeps only objects with the instance label in a list answer.
+fn filter_list(state: &ProxyState, body: &[u8]) -> Option<Vec<u8>> {
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let keep = |o: &Value| o["Labels"][LABEL_INSTANCE].as_str() == Some(state.instance.as_str());
+    if let Some(a) = v.as_array_mut() {
+        a.retain(keep);
+    } else {
+        v.get_mut("Volumes")?.as_array_mut()?.retain(keep);
+    }
+    serde_json::to_vec(&v).ok()
+}
+
+/// `sha256:<hex>` named in an image reference (pull or delete target).
+fn digest_in(text: &str) -> Option<String> {
+    let i = text.find("sha256:")?;
+    let hex = text.get(i + 7..i + 7 + 64)?;
+    trustcheck::hex::is_lower_hex(hex, 64).then(|| format!("sha256:{hex}"))
+}
+
+impl Proxy {
+    pub(crate) fn handle_ctl(&self, head: &Head, reader: &mut impl BufRead) -> Answer {
+        let path = head.path();
+        if path == "/admin" || path.starts_with("/admin/") {
+            return Answer::deny(
+                403,
+                "endpoint.not_allowed",
+                "admin commands are not served here",
+            );
+        }
+        if let Err(a) = precheck(head) {
+            return a;
+        }
+        match path {
+            READY_PATH | PERSONS_PATH | DEPLOYMENT_PATH => {
+                match body(head, reader, JSON_LIMIT, false) {
+                    Ok(b) => self.controller_state_call(head, &b),
+                    Err(e) => Answer::from_http(&e),
+                }
+            }
+            TRUST_UPDATE_PATH => match body(head, reader, MAX_TRUST_UPDATE as u64, true) {
+                Ok(b) => self.trust_update(head, &b),
+                Err(mut e) => {
+                    if e.status == 413 {
+                        e.code = "trust.too_large";
+                    }
+                    Answer::from_http(&e)
+                }
+            },
+            SELF_CONNECT_PATH | TAKE_FILE_PATH => match body(head, reader, JSON_LIMIT, false) {
+                Ok(b) => self.policy_call(head, &b, None),
+                Err(e) => Answer::from_http(&e),
+            },
+            _ => {
+                let segs = match normalize_path(path) {
+                    Ok(s) => s,
+                    Err(d) => return Answer::from_denial(&d),
+                };
+                if head.method == "PUT"
+                    && segs.len() == 3
+                    && segs[0] == "containers"
+                    && segs[2] == "archive"
+                {
+                    // Decide the target before buffering a large archive.
+                    let data = match read_view(&self.cfg.runtime_socket) {
+                        Ok(d) => d,
+                        Err(e) => return Answer::runtime(&e),
+                    };
+                    let limit = match self.archive_limit(&data.view, &segs[1]) {
+                        Ok(l) => l,
+                        Err(a) => return a,
+                    };
+                    match body(head, reader, limit, true) {
+                        Ok(b) => self.policy_call(head, &b, Some(data)),
+                        Err(e) => Answer::from_http(&e),
+                    }
+                } else {
+                    match body(head, reader, JSON_LIMIT, false) {
+                        Ok(b) => self.policy_call(head, &b, None),
+                        Err(e) => Answer::from_http(&e),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The body limit of an archive for a container: only never started `pkg`, `secret` and
+    /// `db-cli` helpers of this instance take archives.
+    fn archive_limit(&self, view: &RuntimeView, id: &str) -> Result<u64, Answer> {
+        let instance = self.lock().latch.instance.clone();
+        let Some(c) = view
+            .container(id)
+            .filter(|c| c.labels.get(LABEL_INSTANCE) == Some(&instance))
+        else {
+            return Err(Answer::deny(
+                403,
+                "container.foreign",
+                "container does not belong to this instance",
+            ));
+        };
+        let target = match (c.role(), c.deployment()) {
+            (Some(Role::Pkg), Some("basis")) => ArchiveTarget::Pkg,
+            (Some(Role::Secret), Some("basis")) => ArchiveTarget::BasisSecret,
+            (Some(Role::Secret), Some(_)) => ArchiveTarget::DeploymentSecret,
+            (Some(Role::DbCli), Some("basis")) => ArchiveTarget::BackupManifest,
+            _ => {
+                return Err(Answer::deny(
+                    403,
+                    "archive.role",
+                    "archives go only into secret, pkg and db-cli helpers",
+                ))
+            }
+        };
+        if !c.never_started {
+            return Err(Answer::deny(
+                403,
+                "archive.started",
+                "the helper must never have been started",
+            ));
+        }
+        Ok(target.max_archive())
+    }
+
+    fn controller_state_call(&self, head: &Head, body: &[u8]) -> Answer {
+        if head.method != "POST" || head.target.contains('?') {
+            return Answer::deny(
+                403,
+                "endpoint.not_allowed",
+                "own operations are POST without query",
+            );
+        }
+        match head.path() {
+            READY_PATH => {
+                if !body.is_empty() {
+                    return Answer::deny(403, "body.not_allowed", "ready takes no body");
+                }
+                let mut inner = self.lock();
+                if !inner.latch.ready {
+                    let mut latch = inner.latch.clone();
+                    latch.ready = true;
+                    if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                        return a;
+                    }
+                }
+                Answer::json(200, json!({"ready": true}))
+            }
+            PERSONS_PATH => {
+                let b: PersonsBody = match parse_strict(body) {
+                    Ok(b) => b,
+                    Err(a) => return a,
+                };
+                if !valid_persons(&b.persons) || b.persons.len() > MAX_PERSONS {
+                    return Answer::deny(403, "persons.invalid", "invalid tenant or login");
+                }
+                let mut inner = self.lock();
+                if inner.latch.ready {
+                    return Answer::deny(
+                        403,
+                        "persons.after_ready",
+                        "after ready the persons change only at the admin socket",
+                    );
+                }
+                let n = b.persons.len();
+                let mut latch = inner.latch.clone();
+                latch.persons = b.persons;
+                match self.persist(&mut inner, None, Some(latch), None) {
+                    Ok(()) => Answer::json(200, json!({ "persons": n })),
+                    Err(a) => a,
+                }
+            }
+            _ => self.announce_deployment(body),
+        }
+    }
+
+    fn announce_deployment(&self, body: &[u8]) -> Answer {
+        let b: DeploymentBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        let Some(id) = DeploymentId::new(&b.id) else {
+            return Answer::deny(403, "deployment.invalid", "invalid deployment id");
+        };
+        let probe = match self.probe() {
+            Ok(p) => p,
+            Err(e) => return Answer::runtime(&e),
+        };
+        if b.block < policy::create::FIRST_DEPLOYMENT_BLOCK || b.block > probe.block_limit {
+            return Answer::deny(403, "block.out_of_range", "block out of range");
+        }
+        let data = match read_view(&self.cfg.runtime_socket) {
+            Ok(v) => v,
+            Err(e) => return Answer::runtime(&e),
+        };
+        let mut inner = self.lock();
+        let instance = inner.latch.instance.clone();
+        let labels = data
+            .view
+            .containers
+            .iter()
+            .map(|c| &c.labels)
+            .chain(data.view.volumes.iter().map(|v| &v.labels));
+        let mut clash = false;
+        for l in labels {
+            let block = l
+                .get(LABEL_BLOCK)
+                .and_then(|x| policy::names::parse_block(x));
+            let mine =
+                l.get(LABEL_INSTANCE) == Some(&instance) && l.get(LABEL_DEPLOYMENT) == Some(&b.id);
+            // The block carried by any other deployment of any instance, or this deployment's
+            // objects carrying another block.
+            if (block == Some(b.block) && !mine) || (mine && block.is_some_and(|x| x != b.block)) {
+                clash = true;
+            }
+        }
+        let other = inner
+            .deployments
+            .iter()
+            .any(|d| (d.id == id) != (d.block == b.block));
+        if clash || other {
+            return Answer::deny(403, "block.in_use", "the block or the id is taken");
+        }
+        if !inner.deployments.iter().any(|d| d.id == id) {
+            inner
+                .deployments
+                .push(KnownDeployment { id, block: b.block });
+        }
+        Answer::json(200, json!({"id": b.id, "block": b.block}))
+    }
+
+    /// `POST /i3cm/trust-update`: one lock from reading the state to writing the files; the
+    /// result is taken into memory only after both files are durable.
+    fn trust_update(&self, head: &Head, body: &[u8]) -> Answer {
+        let probe = match self.probe() {
+            Ok(p) => p,
+            Err(e) => return Answer::runtime(&e),
+        };
+        let headers = headers_of(head);
+        let req = Request {
+            method: &head.method,
+            target: &head.target,
+            headers: &headers,
+            body,
+        };
+        let mut inner = self.lock();
+        let state = self.state(&inner, probe, None);
+        let update = match policy::authorize(&state, &RuntimeView::default(), &req) {
+            Ok(Forward::Own(OwnOperation::TrustUpdate(u))) => *u,
+            Ok(_) => return Answer::deny(500, "internal", "unexpected forward"),
+            Err(d) => return Answer::from_denial(&d),
+        };
+        let list = update.list.clone();
+        let checked_dropped = update.dropped.clone();
+        let mut next = state.clone();
+        let later_dropped = match next.apply_trust_update(update) {
+            Ok(d) => d,
+            Err(d) => return Answer::from_denial(&d),
+        };
+        let lt = &next.lists[&list];
+        // The new root document: the last of the chain, or the one kept so far.
+        let chain_last = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v["root"].as_array().and_then(|a| a.last().cloned()))
+            .and_then(|v| v.as_str().map(str::to_string));
+        let root_doc =
+            match chain_last.or_else(|| inner.trust.lists.get(&list).map(|l| l.root.clone())) {
+                Some(d) => d,
+                None => return Answer::deny(500, "internal", "no root document for the list"),
+            };
+        let mut trust = inner.trust.clone();
+        trust.highest_time = format_time(next.highest_time);
+        trust.lists.insert(
+            list.clone(),
+            TrustListDoc {
+                root: root_doc,
+                root_version: lt.root.version,
+                targets_version: lt.targets_version,
+                targets_expires: format_time(lt.targets_expires),
+            },
+        );
+        let mut latch = inner.latch.clone();
+        latch.images = next
+            .images
+            .iter()
+            .map(|i| ImageDoc {
+                name: i.name.clone(),
+                source: i.source.list_name().to_string(),
+                roles: i.roles.iter().map(|r| r.as_str().to_string()).collect(),
+                digests: i.digests.iter().map(|d| format!("sha256:{d}")).collect(),
+            })
+            .collect();
+        latch.packages = next
+            .packages
+            .iter()
+            .map(|p| PackageDoc {
+                file: p.file.clone(),
+                source: p.source.list_name().to_string(),
+                sha256: p.sha256.clone(),
+                length: p.length,
+            })
+            .collect();
+        latch.module_prefixes = next
+            .module_prefixes
+            .iter()
+            .map(ModulePrefix::bounded)
+            .collect();
+        latch
+            .targets_version
+            .insert(list.clone(), lt.targets_version);
+        // Write order: trust.json, then latch.json; memory follows only when both are durable.
+        if let Err(a) = self.persist(&mut inner, Some(trust), Some(latch), None) {
+            return a;
+        }
+        inner.lists = next.lists.clone();
+        let dropped: Vec<Value> = checked_dropped
+            .iter()
+            .chain(later_dropped.iter())
+            .map(|d| json!({"list": d.list, "path": d.path, "code": d.code}))
+            .collect();
+        Answer::json(
+            200,
+            json!({
+                "list": list,
+                "rootVersion": next.lists[&list].root.version,
+                "targetsVersion": next.lists[&list].targets_version,
+                "images": next.images.iter().filter(|i| i.source.list_name() == list).count(),
+                "packages": next.packages.iter().filter(|p| p.source.list_name() == list).count(),
+                "dropped": dropped,
+            }),
+        )
+    }
+
+    fn policy_call(&self, head: &Head, body: &[u8], data: Option<ViewData>) -> Answer {
+        let probe = match self.probe() {
+            Ok(p) => p,
+            Err(e) => return Answer::runtime(&e),
+        };
+        let data = match data {
+            Some(d) => d,
+            None => match read_view(&self.cfg.runtime_socket) {
+                Ok(v) => v,
+                Err(e) => return Answer::runtime(&e),
+            },
+        };
+        let ViewData {
+            mut view,
+            subnets,
+            created,
+        } = data;
+        let state = {
+            let inner = self.lock();
+            let state = self.state(&inner, probe, Some((&view, &subnets)));
+            for c in &mut view.containers {
+                c.logs_taken = inner.logs_taken.contains(&c.id);
+            }
+            state
+        };
+        let out = volume_name(&state.prefix(), &VolumeKind::BasisOut);
+        view.out_file_ready =
+            state.features.cli_out && view.volume(&out).is_some_and(|v| state.owns(&v.labels));
+        let headers = headers_of(head);
+        let req = Request {
+            method: &head.method,
+            target: &head.target,
+            headers: &headers,
+            body,
+        };
+        let forward = match policy::authorize(&state, &view, &req) {
+            Ok(f) => f,
+            Err(d) => return Answer::from_denial(&d),
+        };
+        match forward {
+            Forward::Own(OwnOperation::SelfConnect) => self.self_connect(&state),
+            Forward::Own(OwnOperation::TakeFile) => self.take_file(probe),
+            Forward::Own(OwnOperation::TrustUpdate(_)) => {
+                Answer::deny(500, "internal", "trust-update outside its lock")
+            }
+            Forward::Runtime {
+                method,
+                target,
+                body,
+                filter_answer,
+                closes_backup,
+            } => {
+                let call = RuntimeCall {
+                    method,
+                    target,
+                    body,
+                    filter_answer,
+                    closes_backup,
+                };
+                self.forward(&state, &view, &created, call)
+            }
+        }
+    }
+
+    fn forward(
+        &self,
+        state: &ProxyState,
+        view: &RuntimeView,
+        created: &std::collections::BTreeMap<String, i64>,
+        call: RuntimeCall,
+    ) -> Answer {
+        let RuntimeCall {
+            method,
+            target,
+            mut body,
+            filter_answer,
+            closes_backup,
+        } = call;
+        let path = target.split('?').next().unwrap_or("").to_string();
+        let segs: Vec<&str> = path.split('/').skip(2).collect();
+        let is_archive = method == "PUT" && segs.len() == 3 && segs[2] == "archive";
+        // `trusted-keys` arrives without content; the proxy writes it from its own keys.
+        if is_archive {
+            if let Some((name, _)) = archive_entry(&body) {
+                if name == TRUSTED_KEYS {
+                    let for_kernel = view
+                        .container(segs[1])
+                        .is_some_and(|c| c.role() == Some(Role::Pkg));
+                    let uid = if for_kernel {
+                        0
+                    } else {
+                        policy::template::SERVICE_UID
+                    };
+                    let content = trusted_keys(&self.lock(), for_kernel);
+                    body = build_archive(TRUSTED_KEYS, 0o444, uid, uid, &content);
+                }
+            }
+        }
+        // Logs of kernel-cli: never for containers created before this proxy started, and
+        // only once (the slot is taken before the call).
+        let mut logs_slot: Option<String> = None;
+        if method == "GET" && segs.len() == 3 && segs[0] == "containers" && segs[2] == "logs" {
+            if let Some(c) = view
+                .container(segs[1])
+                .filter(|c| c.role() == Some(Role::KernelCli))
+            {
+                if created.get(&c.id).copied().unwrap_or(0) < self.started {
+                    return Answer::deny(
+                        403,
+                        "logs.stale",
+                        "the container is older than the proxy; remove it and repeat the step",
+                    );
+                }
+                let mut inner = self.lock();
+                if !inner.logs_taken.insert(c.id.clone()) {
+                    return Answer::deny(
+                        403,
+                        "logs.once",
+                        "logs of a kernel-cli container are read only once",
+                    );
+                }
+                logs_slot = Some(c.id.clone());
+            }
+        }
+        // A backup volume is recorded as open before it is created.
+        let mut opened_backup = false;
+        if method == "POST" && path == "/v1.44/volumes/create" {
+            let name = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v["Name"].as_str().map(str::to_string));
+            if let Some(name) = name {
+                if let Some(VolumeKind::Backup(_)) = classify_volume(&state.prefix(), &name) {
+                    let mut inner = self.lock();
+                    let mut latch = inner.latch.clone();
+                    latch.backup_open = Some(name);
+                    if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                        return a;
+                    }
+                    opened_backup = true;
+                }
+            }
+        }
+        let content_type = if is_archive {
+            "application/x-tar"
+        } else {
+            "application/json"
+        };
+        let resp = runtime::call(
+            &self.cfg.runtime_socket,
+            &method,
+            &target,
+            &body,
+            content_type,
+        );
+        let ok = matches!(&resp, Ok(r) if (200..300).contains(&r.status));
+        if !ok {
+            let mut inner = self.lock();
+            if let Some(id) = &logs_slot {
+                inner.logs_taken.remove(id);
+            }
+            if opened_backup {
+                let mut latch = inner.latch.clone();
+                latch.backup_open = None;
+                if self.persist(&mut inner, None, Some(latch), None).is_err() {
+                    drop(inner);
+                    self.log_event(
+                        "state.write",
+                        "could not clear backupOpen after a failed create",
+                    );
+                }
+            }
+        }
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => return Answer::runtime(&e),
+        };
+        if ok {
+            if let Err(a) = self.after_success(&method, &path, &target, &body, closes_backup) {
+                return a;
+            }
+        }
+        let mut out_body = resp.body;
+        if filter_answer && ok {
+            match filter_list(state, &out_body) {
+                Some(b) => out_body = b,
+                None => {
+                    return Answer::deny(502, "runtime.invalid_answer", "list answer is not JSON")
+                }
+            }
+        }
+        Answer {
+            status: resp.status,
+            content_type: resp
+                .content_type
+                .unwrap_or_else(|| "application/json".into()),
+            body: out_body,
+            verdict: "allow",
+            code: String::new(),
+        }
+    }
+
+    /// Bookkeeping after a successful runtime call; a failure to persist is answered with 500
+    /// and logged (the runtime has acted already).
+    fn after_success(
+        &self,
+        method: &str,
+        path: &str,
+        target: &str,
+        body: &[u8],
+        closes_backup: Option<String>,
+    ) -> Result<(), Answer> {
+        let mut inner = self.lock();
+        let mut latch = inner.latch.clone();
+        let mut pulled = inner.pulled.clone();
+        let (mut latch_changed, mut pulled_changed) = (false, false);
+        if let Some(name) = closes_backup {
+            if latch.backup_open.as_deref() == Some(name.as_str()) {
+                latch.backup_open = None;
+                latch_changed = true;
+            }
+        }
+        if method == "POST" && path == "/v1.44/images/create" {
+            let query = target.split_once('?').map(|(_, q)| q);
+            let from = parse_query(query)
+                .ok()
+                .and_then(|q| q.get("fromImage").cloned());
+            if let Some(d) = from.as_deref().and_then(digest_in) {
+                if !pulled.images.iter().any(|p| p.digest == d) {
+                    pulled.images.push(PulledDoc {
+                        digest: d,
+                        pulled: format_time((self.cfg.clock)()),
+                    });
+                    pulled_changed = true;
+                }
+            }
+        }
+        if method == "DELETE" && path.starts_with("/v1.44/images/") {
+            if let Some(d) = digest_in(path) {
+                let before = pulled.images.len();
+                pulled.images.retain(|p| p.digest != d);
+                pulled_changed |= pulled.images.len() != before;
+            }
+        }
+        if method == "POST" && path == "/v1.44/containers/create" {
+            // A one-time approval for `invite` is used up by creating the container.
+            if let Ok(v) = serde_json::from_slice::<Value>(body) {
+                if v["Labels"][LABEL_ROLE].as_str() == Some(Role::KernelCli.as_str()) {
+                    let args: Vec<String> = v["Cmd"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| a.as_str().map(str::to_string))
+                        .collect();
+                    if let Ok(policy::commands::KernelCommand::Invite { tenant, login, .. }) =
+                        policy::commands::parse_kernel_command(&args)
+                    {
+                        let p = PersonDoc { tenant, login };
+                        if !latch.persons.contains(&p) && latch.invite_once.contains(&p) {
+                            latch.invite_once.retain(|x| x != &p);
+                            latch_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if method == "PUT" && path.ends_with("/archive") {
+            // A one-time approval for a development package is used up by the upload.
+            if let Some((name, content)) = archive_entry(body) {
+                let hex = trustcheck::hex::encode(&Sha256::digest(&content));
+                let listed = latch
+                    .packages
+                    .iter()
+                    .any(|p| p.file == name && p.sha256 == hex);
+                let before = latch.dev_packages.len();
+                if !listed {
+                    latch
+                        .dev_packages
+                        .retain(|d| !(d.file == name && d.sha256 == hex));
+                }
+                latch_changed |= latch.dev_packages.len() != before;
+            }
+        }
+        if !latch_changed && !pulled_changed {
+            return Ok(());
+        }
+        let r = self.persist(
+            &mut inner,
+            None,
+            latch_changed.then_some(latch),
+            pulled_changed.then_some(pulled),
+        );
+        drop(inner);
+        if let Err(a) = &r {
+            self.log_event(&a.code, "bookkeeping after a runtime call failed");
+        }
+        r
+    }
+
+    fn self_connect(&self, state: &ProxyState) -> Answer {
+        let target = format!("/v1.44/containers/{}/json", self.cfg.own_container);
+        let me = match crate::view::get(&self.cfg.runtime_socket, &target) {
+            Ok(v) => v,
+            Err(e) => return Answer::deny(502, "self_connect.inspect", &e.0),
+        };
+        // The own container is the one that carries the runtime socket.
+        let holds_socket = me["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["Destination"].as_str() == Some(self.cfg.socket_mount.as_str()));
+        let Some(id) = me["Id"].as_str().filter(|_| holds_socket) else {
+            return Answer::deny(
+                403,
+                "self_connect.not_self",
+                "the own container is not identified",
+            );
+        };
+        let ctl = network_name(&state.prefix(), &NetworkKind::Ctl);
+        if me["NetworkSettings"]["Networks"].get(&ctl).is_some() {
+            return Answer::json(200, json!({"connected": true}));
+        }
+        let body = serde_json::to_vec(&json!({ "Container": id })).unwrap_or_default();
+        let target = format!("/v1.44/networks/{ctl}/connect");
+        match runtime::call(
+            &self.cfg.runtime_socket,
+            "POST",
+            &target,
+            &body,
+            "application/json",
+        ) {
+            Ok(r) if (200..300).contains(&r.status) => {
+                Answer::json(200, json!({"connected": true}))
+            }
+            Ok(r) => Answer::deny(502, "self_connect.failed", &format!("status {}", r.status)),
+            Err(e) => Answer::runtime(&e),
+        }
+    }
+
+    fn call_ok(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+    ) -> Result<runtime::Response, Answer> {
+        match runtime::call(
+            &self.cfg.runtime_socket,
+            method,
+            target,
+            body,
+            "application/json",
+        ) {
+            Ok(r) if (200..300).contains(&r.status) => Ok(r),
+            Ok(r) => Err(Answer::deny(
+                502,
+                "take_file.failed",
+                &format!(
+                    "{method} {}: status {}",
+                    target.split('?').next().unwrap_or(""),
+                    r.status
+                ),
+            )),
+            Err(e) => Err(Answer::runtime(&e)),
+        }
+    }
+
+    fn out_labels(&self) -> Value {
+        let inner = self.lock();
+        json!({
+            LABEL_INSTANCE: inner.latch.instance,
+            LABEL_HOST: self.cfg.host_id.clone().unwrap_or_default(),
+            LABEL_DEPLOYMENT: "basis",
+        })
+    }
+
+    /// Deletes and recreates the empty result volume.
+    fn renew_out_volume(&self, name: &str) -> Result<(), Answer> {
+        match runtime::call(
+            &self.cfg.runtime_socket,
+            "DELETE",
+            &format!("/v1.44/volumes/{name}"),
+            b"",
+            "application/json",
+        ) {
+            Ok(r) if (200..300).contains(&r.status) || r.status == 404 => {}
+            Ok(r) => {
+                return Err(Answer::deny(
+                    502,
+                    "take_file.failed",
+                    &format!("removing the result volume: status {}", r.status),
+                ))
+            }
+            Err(e) => return Err(Answer::runtime(&e)),
+        }
+        let body = serde_json::to_vec(&json!({
+            "Name": name, "Driver": "local", "Labels": self.out_labels()
+        }))
+        .unwrap_or_default();
+        self.call_ok("POST", "/v1.44/volumes/create", &body)
+            .map(|_| ())
+    }
+
+    /// At start: renew the result volume if no container carries it (an unclaimed result is
+    /// gone; the controller repeats the step).
+    pub(crate) fn renew_out_volume_at_start(&self) {
+        if !self.cfg.features.cli_out {
+            return;
+        }
+        let prefix = policy::names::InstanceName::new(&self.lock().latch.instance)
+            .map(|i| i.prefix())
+            .unwrap_or_default();
+        let name = volume_name(&prefix, &VolumeKind::BasisOut);
+        let carried = match read_view(&self.cfg.runtime_socket) {
+            Ok(d) => d
+                .view
+                .containers
+                .iter()
+                .any(|c| c.mounts.values().any(|(v, _)| v == &name)),
+            Err(e) => {
+                self.log_event("runtime.unavailable", &e.0);
+                return;
+            }
+        };
+        if !carried {
+            if let Err(a) = self.renew_out_volume(&name) {
+                self.log_event(&a.code, "could not renew the result volume at start");
+            }
+        }
+    }
+
+    /// `take_file`: the proxy creates a never started helper on the result volume, reads the
+    /// one file, removes the helper, removes the volume and creates it empty; only then it
+    /// answers. "Once" follows without remembered state.
+    // ASSUMPTION: the helper uses an image the verified lists release for `kernel-cli` (never
+    // started, so its content does not matter); while any container carries the volume the
+    // call is refused (`out.busy`): the controller removes `kernel-cli` first.
+    fn take_file(&self, probe: Probe) -> Answer {
+        let _serial = self.take_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let data = match read_view(&self.cfg.runtime_socket) {
+            Ok(d) => d,
+            Err(e) => return Answer::runtime(&e),
+        };
+        let (state, image) = {
+            let inner = self.lock();
+            let state = self.state(&inner, probe, None);
+            let image = state
+                .images
+                .iter()
+                .find(|i| i.roles.contains(&Role::KernelCli) && !i.digests.is_empty())
+                .map(|i| format!("{}@sha256:{}", i.name, i.digests[0]));
+            (state, image)
+        };
+        let prefix = state.prefix();
+        let out = volume_name(&prefix, &VolumeKind::BasisOut);
+        if !data
+            .view
+            .volume(&out)
+            .is_some_and(|v| state.owns(&v.labels))
+        {
+            return Answer::deny(404, "out.empty", "there is no result file");
+        }
+        if data
+            .view
+            .containers
+            .iter()
+            .any(|c| c.mounts.values().any(|(v, _)| v == &out))
+        {
+            return Answer::deny(
+                409,
+                "out.busy",
+                "a container still carries the result volume",
+            );
+        }
+        let Some(image) = image else {
+            return Answer::deny(503, "out.no_image", "no released image for the helper");
+        };
+        let helper = format!("{prefix}-basis-take-file");
+        let delete_helper = || {
+            let _ = runtime::call(
+                &self.cfg.runtime_socket,
+                "DELETE",
+                &format!("/v1.44/containers/{helper}"),
+                b"",
+                "application/json",
+            );
+        };
+        delete_helper();
+        let mut labels = self.out_labels();
+        labels[LABEL_ROLE] = json!("take-file");
+        let create = serde_json::to_vec(&json!({
+            "Image": image,
+            "Labels": labels,
+            "NetworkDisabled": true,
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": true,
+                "Mounts": [{"Type": "volume", "Source": out, "Target": OUT_DIR, "ReadOnly": true}]
+            }
+        }))
+        .unwrap_or_default();
+        if let Err(a) = self.call_ok(
+            "POST",
+            &format!("/v1.44/containers/create?name={helper}"),
+            &create,
+        ) {
+            return a;
+        }
+        let read = self.call_ok(
+            "GET",
+            &format!("/v1.44/containers/{helper}/archive?path=%2Fi3cm%2Fout"),
+            b"",
+        );
+        delete_helper();
+        let tar = match read {
+            Ok(r) => r.body,
+            Err(a) => return a,
+        };
+        let content = single_file(&tar, MAX_TAKE_FILE);
+        if let Ok(None) = content {
+            return Answer::deny(404, "out.empty", "there is no result file");
+        }
+        // Valid or not, the result is given out at most once.
+        if let Err(a) = self.renew_out_volume(&out) {
+            return a;
+        }
+        match content {
+            Ok(Some(c)) => Answer {
+                status: 200,
+                content_type: "application/octet-stream".into(),
+                body: c,
+                verdict: "allow",
+                code: String::new(),
+            },
+            _ => Answer::deny(
+                403,
+                "take_file.invalid",
+                "the result volume did not hold exactly one small file",
+            ),
+        }
+    }
+
+    /// The trusted keys a drone gets, as the proxy would write them (for `cert-*` tests and
+    /// the admin state).
+    pub fn trusted_keys_for_drone(&self) -> Vec<u8> {
+        trusted_keys(&self.lock(), false)
+    }
+
+    /// Whether a list is pending (not confirmed).
+    pub fn is_pending(&self, name: &str) -> bool {
+        certs(&self.lock().latch)
+            .iter()
+            .any(|c| c.name == name && !c.confirmed)
+    }
+}
+
+struct RuntimeCall {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+    filter_answer: bool,
+    closes_backup: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_and_archives() {
+        let hex = "a".repeat(64);
+        assert_eq!(
+            digest_in(&format!("docker.io/library/x@sha256:{hex}")),
+            Some(format!("sha256:{hex}"))
+        );
+        assert_eq!(digest_in("sha256:abc"), None);
+        let a = build_archive("x.txt", 0o644, 1, 1, b"hello");
+        assert_eq!(archive_entry(&a), Some(("x.txt".into(), b"hello".to_vec())));
+        assert_eq!(single_file(&[0u8; 1024], 10), Ok(None));
+    }
+}

@@ -7,12 +7,12 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Largest response the proxy reads from the runtime.
-// ASSUMPTION: 64 MiB. Logs are limited by `tail`, stats by `stream=false`; pulls answer with
+// 64 MiB (build rules of the specification). Logs are limited by `tail`, stats by `stream=false`; pulls answer with
 // progress lines that fit easily. A larger answer is refused, not truncated.
 pub const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 /// Time limit for one call to the runtime.
-// ASSUMPTION: 10 minutes, enough for pulling a large image.
+// 10 minutes (build rules of the specification), enough for pulling a large image.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A response of the runtime.
@@ -42,6 +42,10 @@ pub fn call(
     body: &[u8],
     content_type: &str,
 ) -> Result<Response, RuntimeError> {
+    let clean = |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_graphic());
+    if !clean(method) || !clean(target) || !clean(content_type) {
+        return err("invalid request line for the runtime");
+    }
     let mut s = UnixStream::connect(socket).map_err(|e| RuntimeError(format!("connect: {e}")))?;
     s.set_read_timeout(Some(CALL_TIMEOUT)).ok();
     s.set_write_timeout(Some(CALL_TIMEOUT)).ok();
@@ -77,14 +81,32 @@ fn line(r: &mut impl BufRead) -> Result<String, RuntimeError> {
 
 /// Reads a response: `Content-Length`, chunked, or until the connection closes.
 pub fn read_response(r: &mut impl BufRead, head_only: bool) -> Result<Response, RuntimeError> {
-    let status_line = line(r)?;
-    let mut parts = status_line.splitn(3, ' ');
-    let _version = parts.next();
-    let Some(status) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
-        return err("invalid status line");
+    // Interim answers (100 Continue and the like) are skipped; 101 (protocol switch) is
+    // never accepted.
+    let mut interim = 0;
+    let status = loop {
+        let status_line = line(r)?;
+        let mut parts = status_line.splitn(3, ' ');
+        let _version = parts.next();
+        let Some(status) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+            return err("invalid status line");
+        };
+        if status == 101 {
+            return err("the runtime switched protocols");
+        }
+        if (100..200).contains(&status) {
+            interim += 1;
+            if interim > 4 {
+                return err("too many interim answers");
+            }
+            while !line(r)?.is_empty() {}
+            continue;
+        }
+        break status;
     };
     let mut length: Option<usize> = None;
     let mut chunked = false;
+    let mut encoding_seen = false;
     let mut content_type = None;
     let mut count = 0;
     loop {
@@ -101,15 +123,28 @@ pub fn read_response(r: &mut impl BufRead, head_only: bool) -> Result<Response, 
         };
         let v = v.trim();
         if k.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return err("Content-Length given twice");
+            }
             length = Some(
                 v.parse()
                     .map_err(|_| RuntimeError("invalid length".into()))?,
             );
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = v.eq_ignore_ascii_case("chunked");
+            if encoding_seen {
+                return err("Transfer-Encoding given twice");
+            }
+            encoding_seen = true;
+            if !v.eq_ignore_ascii_case("chunked") {
+                return err("unsupported Transfer-Encoding");
+            }
+            chunked = true;
         } else if k.eq_ignore_ascii_case("content-type") {
             content_type = Some(v.to_string());
         }
+    }
+    if chunked && length.is_some() {
+        return err("both Content-Length and Transfer-Encoding");
     }
     let mut body = Vec::new();
     if head_only || status == 204 || status == 304 {
@@ -125,7 +160,11 @@ pub fn read_response(r: &mut impl BufRead, head_only: bool) -> Result<Response, 
                 while !line(r)?.is_empty() {}
                 break;
             }
-            if body.len() + size > MAX_RESPONSE {
+            if body
+                .len()
+                .checked_add(size)
+                .is_none_or(|n| n > MAX_RESPONSE)
+            {
                 return err("response exceeds the limit");
             }
             let start = body.len();
@@ -172,5 +211,20 @@ mod tests {
         assert_eq!((r.status, r.body.as_slice()), (201, &b"{}"[..]));
         let raw = b"HTTP/1.1 204 No Content\r\n\r\n";
         assert!(read_response(&mut &raw[..], false).unwrap().body.is_empty());
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+        assert_eq!(read_response(&mut &raw[..], false).unwrap().body, b"x");
+    }
+
+    #[test]
+    fn broken_answers_are_refused() {
+        for raw in [
+            &b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nx",
+        ] {
+            assert!(read_response(&mut &raw[..], false).is_err());
+        }
     }
 }

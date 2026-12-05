@@ -5,6 +5,42 @@
 //! `Transfer-Encoding` (chunked bodies) is refused, as are folded or malformed header lines.
 
 use std::io::{BufRead, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+/// A reader with one deadline for the whole request (head and body) and a limit per read.
+pub struct Deadline<'a> {
+    /// The client connection.
+    pub stream: &'a UnixStream,
+    /// When the request must be complete.
+    pub until: Instant,
+    /// Longest wait for one read.
+    pub per_read: Duration,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.until {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let wait = (self.until - now).min(self.per_read);
+        self.stream.set_read_timeout(Some(wait))?;
+        let mut s = self.stream;
+        s.read(buf)
+    }
+}
+
+fn io_error(e: &std::io::Error, what: &str) -> HttpError {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => HttpError {
+            status: 408,
+            code: "http.timeout",
+            detail: format!("the request was not complete in time ({what})"),
+        },
+        _ => HttpError::bad("http.read", &format!("cannot read the {what}")),
+    }
+}
 
 /// Largest request head (request line and headers).
 pub const MAX_HEAD: usize = 16 * 1024;
@@ -84,7 +120,7 @@ pub fn read_head(r: &mut impl BufRead) -> Result<Head, HttpError> {
             .by_ref()
             .take((MAX_HEAD - total + 1) as u64)
             .read_until(b'\n', &mut line)
-            .map_err(|_| HttpError::bad("http.read", "cannot read the request"))?;
+            .map_err(|e| io_error(&e, "request head"))?;
         total += n;
         if total > MAX_HEAD {
             return Err(HttpError {
@@ -121,7 +157,7 @@ pub fn read_head(r: &mut impl BufRead) -> Result<Head, HttpError> {
         return Err(HttpError::bad("http.malformed", "empty request"));
     };
     let parts: Vec<&str> = first.split(' ').collect();
-    if parts.len() != 3 || !is_token(parts[0]) || parts[1].is_empty() {
+    if parts.len() != 3 || !is_token(parts[0]) || parts[1].is_empty() || first.contains('\t') {
         return Err(HttpError::bad("http.malformed", "invalid request line"));
     }
     if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" {
@@ -194,7 +230,7 @@ pub fn read_body(r: &mut impl Read, n: u64) -> Result<Vec<u8>, HttpError> {
     let mut body = Vec::with_capacity(n.min(1 << 20) as usize);
     r.take(n)
         .read_to_end(&mut body)
-        .map_err(|_| HttpError::bad("http.read", "cannot read the body"))?;
+        .map_err(|e| io_error(&e, "body"))?;
     if body.len() as u64 != n {
         return Err(HttpError::bad(
             "http.length",
@@ -216,6 +252,7 @@ pub fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         409 => "Conflict",
         411 => "Length Required",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -232,6 +269,16 @@ pub fn write_response(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    // Only a plain media type from the runtime is passed on.
+    let content_type = if !content_type.is_empty()
+        && content_type
+            .bytes()
+            .all(|c| c.is_ascii_graphic() || c == b' ')
+    {
+        content_type
+    } else {
+        "application/octet-stream"
+    };
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     if status != 204 && status != 304 {
         head.push_str(&format!(
@@ -283,6 +330,10 @@ mod tests {
             "http.version"
         );
         assert_eq!(parse("GET /\r\n\r\n").unwrap_err().code, "http.malformed");
+        assert_eq!(
+            parse("GET /a\tb HTTP/1.1\r\n\r\n").unwrap_err().code,
+            "http.malformed"
+        );
         assert_eq!(
             parse("GET / HTTP/1.1\nA: b\n\n").unwrap_err().code,
             "http.malformed"

@@ -1,0 +1,536 @@
+//! Socket-level behaviour: framing, limits, deadlines, the caller check, partial write
+//! failures, links at the state files, pulled digests, kernel-cli logs and the lists of
+//! one's own. All keys are test keys generated in the tests.
+
+mod common;
+use common::*;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use trustcheck::testing::{envelope, image_file, targets_signed};
+
+const OTHER: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+const FOREIGN: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+
+fn basis_labels() -> Value {
+    json!({"i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"})
+}
+
+fn pg_files(digest: &str) -> Files {
+    let mut f = org_files();
+    f.insert(
+        format!("images/{PG_IMAGE}/17.2.json"),
+        image_file(PG_IMAGE, "17.2", digest, &["db", "db-cli"], "foreign"),
+    );
+    f
+}
+
+#[test]
+fn content_length_with_transfer_encoding_and_twice() {
+    let e = env("cl-te");
+    let r = e.start();
+    let req = b"POST /v1.44/volumes/create HTTP/1.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}";
+    assert_eq!(raw(&r.controller_socket, req).0, 411);
+    let req =
+        b"POST /v1.44/volumes/create HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
+    assert_eq!(raw(&r.controller_socket, req).0, 400);
+    let req = b"GET /v1.44/containers/json\x00 HTTP/1.1\r\n\r\n";
+    assert_eq!(raw(&r.controller_socket, req).0, 400);
+    assert!(e.runtime.all().is_empty());
+}
+
+#[test]
+fn pipelined_requests_are_never_forwarded() {
+    let e = env("pipeline");
+    let r = e.start();
+    let first = format!("{{\"Name\":\"i3cm_pgdata\",\"Labels\":{}}}", basis_labels());
+    let second = "DELETE /v1.44/volumes/i3cm_pgdata HTTP/1.1\r\nHost: x\r\n\r\n";
+    let req = format!(
+        "POST /v1.44/volumes/create HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{first}{second}",
+        first.len()
+    );
+    let (status, _) = raw(&r.controller_socket, req.as_bytes());
+    assert_eq!(status, 201);
+    let changes = e.runtime.changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].method, "POST");
+}
+
+#[test]
+fn connection_limit_and_separate_admin_slots() {
+    let e = env("limit");
+    let mut cfg = e.config(true);
+    cfg.max_ctl_connections = 2;
+    let r = proxyd::start(cfg).unwrap();
+    let idle: Vec<UnixStream> = (0..2)
+        .map(|_| UnixStream::connect(&r.controller_socket).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.proxy.open_connections().0 < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (s, b) = send(&r.controller_socket, "GET", "/v1.44/containers/json", b"");
+    assert_eq!((s, b["code"].as_str()), (503, Some("busy")));
+    // The admin socket has its own slots.
+    assert_eq!(send(&r.admin_socket, "GET", "/admin/state", b"").0, 200);
+    drop(idle);
+    // Slots come back when the connections end (also by error).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while r.proxy.open_connections() != (0, 0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(r.proxy.open_connections(), (0, 0));
+    assert_eq!(
+        send(&r.controller_socket, "GET", "/v1.44/containers/json", b"").0,
+        200
+    );
+}
+
+#[test]
+fn slow_clients_hit_the_request_deadline() {
+    let e = env("slow");
+    let mut cfg = e.config(true);
+    cfg.request_deadline = Duration::from_millis(800);
+    let r = proxyd::start(cfg).unwrap();
+    let mut s = UnixStream::connect(&r.controller_socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let started = Instant::now();
+    // One byte every 200 ms: each read is quick, the whole request is not.
+    for b in b"GET /v1.44/containers/json HTTP/1.1\r\nHost: x\r\n" {
+        if s.write_all(&[*b]).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        if started.elapsed() > Duration::from_secs(3) {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(e.runtime.all().is_empty());
+}
+
+#[test]
+fn only_the_expected_uid_may_call() {
+    let e = env("peer");
+    let mut cfg = e.config(true);
+    cfg.controller_uid = uid().wrapping_add(1);
+    cfg.admin_uid = uid().wrapping_add(1);
+    let r = proxyd::start(cfg).unwrap();
+    let (s, b) = send(&r.controller_socket, "GET", "/v1.44/containers/json", b"");
+    assert_eq!((s, b["code"].as_str()), (403, Some("peer.not_allowed")));
+    let (s, _) = send(&r.admin_socket, "POST", "/admin/reset-state", b"");
+    assert_eq!(s, 403);
+    assert!(e.runtime.all().is_empty());
+}
+
+#[test]
+fn own_operations_need_their_exact_form() {
+    let e = env("ownform");
+    let r = e.start();
+    for (m, t) in [
+        ("POST", "/i3cm/ready?x=1"),
+        ("GET", "/i3cm/ready"),
+        ("POST", "/v1.44/i3cm/ready"),
+        ("PUT", "/i3cm/persons"),
+        ("POST", "/admin/state"),
+    ] {
+        let (s, b) = send(&r.controller_socket, m, t, b"");
+        assert_eq!(s, 403, "{m} {t}: {b}");
+    }
+    assert!(!r.proxy.latch().ready);
+    assert!(e.runtime.changes().is_empty());
+}
+
+#[test]
+fn partial_write_failure_leaves_memory_and_disk_alike() {
+    let e = env("partial");
+    let r = e.start();
+    let (s, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &org_files()),
+    );
+    assert_eq!(s, 200);
+    let trust_before = std::fs::read(e.state.join("trust.json")).unwrap();
+    // latch.json cannot be replaced: trust.json is written back, memory stays.
+    let latch = e.state.join("latch.json");
+    let saved = std::fs::read(&latch).unwrap();
+    std::fs::remove_file(&latch).unwrap();
+    std::fs::create_dir(&latch).unwrap();
+    std::fs::write(latch.join("block"), b"x").unwrap();
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(2, &org_files()),
+    );
+    assert_eq!(s, 500, "{b}");
+    assert_eq!(r.proxy.trust().lists["org"].targets_version, 1);
+    assert_eq!(r.proxy.latch().targets_version["org"], 1);
+    assert_eq!(
+        std::fs::read(e.state.join("trust.json")).unwrap(),
+        trust_before
+    );
+    assert!(!r.proxy.is_halted());
+    std::fs::remove_dir_all(&latch).unwrap();
+    std::fs::write(&latch, saved).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&latch, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(2, &org_files()),
+    );
+    assert_eq!(s, 200, "{b}");
+    assert!(proxyd::Proxy::open(e.config(true)).is_ok());
+}
+
+#[test]
+fn links_at_the_state_files_stop_the_proxy() {
+    for name in ["latch.json", "trust.json", "images.json"] {
+        let e = env("links");
+        drop(proxyd::Proxy::open(e.config(true)).unwrap());
+        let path = e.state.join(name);
+        let target = e.base.join("elsewhere.json");
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = proxyd::Proxy::open(e.config(true)).err().unwrap();
+        assert_eq!(err.code, "state.bad_permissions", "{name}");
+    }
+}
+
+/// `DELETE /images` only for digests a verified list names or this instance pulled; the
+/// record of pulled digests is the proxy's own.
+#[test]
+fn delete_image_only_for_pulled_or_listed_digests() {
+    let e = env("pulled");
+    let r = e.start();
+    let (s, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &pg_files(OTHER)),
+    );
+    assert_eq!(s, 200);
+    let pull = format!("/v1.44/images/create?fromImage={PG_IMAGE}@sha256:{OTHER}");
+    let (s, b) = send(&r.controller_socket, "POST", &pull, b"");
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(r.proxy.pulled().images[0].digest, format!("sha256:{OTHER}"));
+    // The list moves on; the pulled digest stays deletable, a foreign one never.
+    let (s, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(2, &pg_files(DIGEST)),
+    );
+    assert_eq!(s, 200);
+    e.runtime.clear();
+    let (s, b) = send(
+        &r.controller_socket,
+        "DELETE",
+        &format!("/v1.44/images/sha256:{FOREIGN}"),
+        b"",
+    );
+    assert_eq!((s, b["code"].as_str()), (403, Some("image.unknown")));
+    assert!(e.runtime.changes().is_empty());
+    // A restart keeps the record.
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.pulled().images.len(), 1);
+    drop(p);
+    let (s, b) = send(
+        &r.controller_socket,
+        "DELETE",
+        &format!("/v1.44/images/sha256:{OTHER}"),
+        b"",
+    );
+    assert_eq!(s, 200, "{b}");
+    assert!(r.proxy.pulled().images.is_empty());
+    let (s, _) = send(
+        &r.controller_socket,
+        "DELETE",
+        &format!("/v1.44/images/sha256:{OTHER}"),
+        b"",
+    );
+    assert_eq!(s, 403);
+}
+
+fn kernel_cli(id: &str, created: i64) -> Value {
+    json!({
+        "Id": id, "Names": ["/i3cm-basis-kernel-cli-0a1b2c3d"], "State": "exited", "Created": created,
+        "Labels": {
+            "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis",
+            "i3cm.role": "kernel-cli", "i3cm.spec": "a".repeat(64), "i3cm.block": "0"
+        }
+    })
+}
+
+#[test]
+fn kernel_cli_logs_once_and_never_from_before_the_start() {
+    let e = env("logs");
+    let old = format!("{:0>64}", 1);
+    let new = format!("{:0>64}", 2);
+    *e.runtime.containers.lock().unwrap() =
+        json!([kernel_cli(&old, NOW - 10), kernel_cli(&new, NOW + 5)]);
+    let r = e.start();
+    let logs = |id: &str| format!("/v1.44/containers/{id}/logs?stdout=1&tail=100");
+    let (s, b) = send(&r.controller_socket, "GET", &logs(&old), b"");
+    assert_eq!((s, b["code"].as_str()), (403, Some("logs.stale")));
+    // Concurrent reads: exactly one gets the logs.
+    let r = Arc::new(r);
+    let threads: Vec<_> = (0..6)
+        .map(|_| {
+            let (r, t) = (r.clone(), logs(&new));
+            std::thread::spawn(move || send(&r.controller_socket, "GET", &t, b"").0)
+        })
+        .collect();
+    let codes: Vec<u16> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(codes.iter().filter(|c| **c == 200).count(), 1, "{codes:?}");
+    assert_eq!(codes.iter().filter(|c| **c == 403).count(), 5, "{codes:?}");
+    let forwarded = e
+        .runtime
+        .changes()
+        .iter()
+        .filter(|x| x.path().ends_with("/logs"))
+        .count();
+    assert_eq!(forwarded, 1);
+}
+
+#[test]
+fn subnets_avoid_runtime_networks_and_host_networks() {
+    let e = env("subnets");
+    let mut cfg = e.config(true);
+    cfg.avoid_subnets = vec![policy::state::Ipv4Net::parse("192.168.178.0/24").unwrap()];
+    let r = proxyd::start(cfg).unwrap();
+    assert_eq!(r.proxy.latch().avoid_subnets, ["192.168.178.0/24"]);
+    let net = |subnet: &str| {
+        serde_json::to_vec(&json!({
+            "Name": "i3cm-db", "Internal": true, "Labels": basis_labels(),
+            "IPAM": {"Config": [{"Subnet": subnet}]}
+        }))
+        .unwrap()
+    };
+    for overlapping in ["192.168.178.0/25", "10.89.9.0/24"] {
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/v1.44/networks/create",
+            &net(overlapping),
+        );
+        assert_eq!(s, 403, "{overlapping}: {b}");
+    }
+    assert!(e.runtime.changes().is_empty());
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/networks/create",
+        &net("10.89.10.0/24"),
+    );
+    assert_eq!(s, 201, "{b}");
+}
+
+fn acme_update(version: u64) -> Vec<u8> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "images/registry.acme.example/i3cm/mailer/1.0.0.json".to_string(),
+        image_file(
+            "registry.acme.example/i3cm/mailer",
+            "1.0.0",
+            DIGEST,
+            &["drone"],
+            "own",
+        ),
+    );
+    let targets = envelope(&targets_signed(version, FAR, &files), &[&test_key(4)]);
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let f: BTreeMap<String, String> = files.iter().map(|(k, v)| (k.clone(), text(v))).collect();
+    serde_json::to_vec(&json!({
+        "format": 1, "list": "acme", "root": [], "targets": text(&targets), "files": f
+    }))
+    .unwrap()
+}
+
+#[test]
+fn lists_of_ones_own_are_added_confirmed_and_removed() {
+    let e = env("certs");
+    let r = e.start();
+    let acme_key = test_key(7).public_hex();
+    let add = |name: &str, registry: &str| {
+        serde_json::to_vec(&json!({
+            "name": name, "url": "https://lists.acme.example/i3cm",
+            "registries": [registry], "modulePrefix": "acme-",
+            "moduleKeys": [acme_key], "root": String::from_utf8(root_bytes(3, 1)).unwrap()
+        }))
+        .unwrap()
+    };
+    // Namespace rules without network.
+    for (name, registry) in [
+        ("org", "registry.acme.example/i3cm/"),
+        ("dev", "registry.acme.example/i3cm/"),
+        ("acme", "ghcr.io/i3cm-org/x/"),
+        ("acme", "ghcr.io/"),
+        ("acme", "Registry.acme.example/i3cm/"),
+        ("acme", "registry.acme.example/i3cm"),
+    ] {
+        let (s, b) = send(
+            &r.admin_socket,
+            "POST",
+            "/admin/cert-add",
+            &add(name, registry),
+        );
+        assert_eq!(s, 403, "{name} {registry}: {b}");
+    }
+    let (s, b) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-add",
+        &add("acme", "registry.acme.example/i3cm/"),
+    );
+    assert_eq!(s, 200, "{b}");
+    assert!(r.proxy.is_pending("acme"));
+    // Pending: nothing in force, a trust update of the list is refused.
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &acme_update(1),
+    );
+    assert_eq!((s, b["code"].as_str()), (403, Some("trust.unknown_list")));
+    assert!(!String::from_utf8(r.proxy.trusted_keys_for_drone())
+        .unwrap()
+        .contains(&acme_key));
+    let (s, _) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-confirm",
+        br#"{"name":"acme"}"#,
+    );
+    assert_eq!(s, 200);
+    assert!(!r.proxy.is_pending("acme"));
+    let keys = String::from_utf8(r.proxy.trusted_keys_for_drone()).unwrap();
+    let org_at = keys.find(&test_key(9).public_hex()).unwrap();
+    let acme_at = keys.find(&acme_key).unwrap();
+    assert!(org_at < acme_at, "{keys}");
+    assert!(r
+        .proxy
+        .latch()
+        .module_prefixes
+        .contains(&"acme-".to_string()));
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &acme_update(1),
+    );
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["images"], 1);
+    // A restart without trust.json takes the root of the confirmed entry and the floor.
+    drop(proxyd::Proxy::open(e.config(true)).unwrap());
+    // Removal takes everything away.
+    let (s, _) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-remove",
+        br#"{"name":"acme"}"#,
+    );
+    assert_eq!(s, 200);
+    let l = r.proxy.latch();
+    assert!(l.registries.iter().all(|x| x.source != "acme"));
+    assert!(l.module_keys.iter().all(|x| x.source != "acme"));
+    assert!(l.images.iter().all(|x| x.source != "acme"));
+    assert!(!r.proxy.trust().lists.contains_key("acme"));
+    let (s, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &acme_update(2),
+    );
+    assert_eq!(s, 403);
+}
+
+#[test]
+fn confirmed_list_survives_a_lost_trust_file() {
+    let e = env("certfloor");
+    let r = e.start();
+    let add = serde_json::to_vec(&json!({
+        "name": "acme", "url": "https://lists.acme.example/i3cm",
+        "registries": ["registry.acme.example/i3cm/"], "modulePrefix": "acme-",
+        "moduleKeys": [test_key(7).public_hex()], "root": String::from_utf8(root_bytes(3, 1)).unwrap()
+    }))
+    .unwrap();
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/cert-add", &add).0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/cert-confirm",
+            br#"{"name":"acme"}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &acme_update(4)
+        )
+        .0,
+        200
+    );
+    std::fs::remove_file(e.state.join("trust.json")).unwrap();
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.trust().lists["acme"].targets_version, 4);
+    assert_eq!(p.latch().images.len(), 1);
+}
+
+#[test]
+fn settings_file_is_read_strictly() {
+    use proxyd::settings::Settings;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("settings");
+    let path = dir.join("proxyd.json");
+    let doc = json!({
+        "format": 1, "instance": "i3cm", "mode": ["solo"], "development": true,
+        "port": 8090, "httpPort": 80, "httpsPort": 443, "publicName": null,
+        "behindProxy": false, "avoidSubnets": ["192.168.178.0/24"], "controllerGid": 10001,
+        "stateDir": "/var/lib/i3cm-start/proxy", "runDir": "/run/i3cm",
+        "runtimeSocket": "/run/i3cm/runtime.sock"
+    });
+    let write = |v: &Value, mode: u32| {
+        std::fs::write(&path, serde_json::to_vec(v).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write(&doc, 0o600);
+    let s = Settings::read(&path, uid()).unwrap();
+    assert_eq!(s.subnets().unwrap().len(), 1);
+    write(&doc, 0o644);
+    assert_eq!(
+        Settings::read(&path, uid()).err().unwrap().code,
+        "state.bad_permissions"
+    );
+    let mut extra = doc.clone();
+    extra["token"] = json!("x");
+    write(&extra, 0o600);
+    assert_eq!(
+        Settings::read(&path, uid()).err().unwrap().code,
+        "settings.invalid"
+    );
+    let mut bad = doc.clone();
+    bad["avoidSubnets"] = json!(["10.0.0.0/33"]);
+    write(&bad, 0o600);
+    assert!(Settings::read(&path, uid()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

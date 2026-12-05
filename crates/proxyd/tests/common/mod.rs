@@ -105,6 +105,7 @@ pub struct FakeRuntime {
     pub socket: PathBuf,
     pub seen: Arc<Mutex<Vec<Recorded>>>,
     pub containers: Arc<Mutex<Value>>,
+    pub volumes: Arc<Mutex<Value>>,
 }
 
 impl FakeRuntime {
@@ -171,12 +172,12 @@ fn read_request(s: &UnixStream) -> Option<Recorded> {
 }
 
 /// Default answers: an empty runtime that is Podman, plus the proxy's own container.
-pub fn default_answer(containers: &Value, r: &Recorded) -> (u16, Vec<u8>) {
+pub fn default_answer(containers: &Value, volumes: &Value, r: &Recorded) -> (u16, Vec<u8>) {
     let j = |v: Value| serde_json::to_vec(&v).unwrap();
     match (r.method.as_str(), r.path()) {
         ("GET", "/v1.44/version") => (200, j(json!({"Components": [{"Name": "Podman Engine"}]}))),
         ("GET", "/v1.44/containers/json") => (200, j(containers.clone())),
-        ("GET", "/v1.44/volumes") => (200, j(json!({"Volumes": []}))),
+        ("GET", "/v1.44/volumes") => (200, j(volumes.clone())),
         ("GET", "/v1.44/networks") => (
             200,
             j(json!([{
@@ -206,18 +207,23 @@ pub fn fake_runtime(dir: &Path, handler: Option<Handler>) -> FakeRuntime {
     let listener = UnixListener::bind(&socket).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let containers = Arc::new(Mutex::new(json!([])));
-    let (seen2, containers2) = (seen.clone(), containers.clone());
+    let volumes = Arc::new(Mutex::new(json!({"Volumes": []})));
+    let (seen2, containers2, volumes2) = (seen.clone(), containers.clone(), volumes.clone());
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(s) = s else { continue };
-            let (seen, containers, handler) = (seen2.clone(), containers2.clone(), handler.clone());
+            let (seen, containers, volumes, handler) = (
+                seen2.clone(),
+                containers2.clone(),
+                volumes2.clone(),
+                handler.clone(),
+            );
             std::thread::spawn(move || {
                 let Some(req) = read_request(&s) else { return };
                 seen.lock().unwrap().push(req.clone());
-                let (status, body) = handler
-                    .as_ref()
-                    .and_then(|h| h(&req))
-                    .unwrap_or_else(|| default_answer(&containers.lock().unwrap(), &req));
+                let (status, body) = handler.as_ref().and_then(|h| h(&req)).unwrap_or_else(|| {
+                    default_answer(&containers.lock().unwrap(), &volumes.lock().unwrap(), &req)
+                });
                 let mut w = &s;
                 let _ = write!(
                     w,
@@ -232,6 +238,7 @@ pub fn fake_runtime(dir: &Path, handler: Option<Handler>) -> FakeRuntime {
         socket,
         seen,
         containers,
+        volumes,
     }
 }
 
@@ -311,6 +318,8 @@ impl Env {
             run_dir: self.run.clone(),
             runtime_socket: self.runtime.socket.clone(),
             controller_gid: None,
+            controller_uid: uid(),
+            admin_uid: uid(),
             owner_uid: uid(),
             builtin_org_root: root_bytes(1, 1),
             builtin_registries: vec!["ghcr.io/i3cm-org/".into(), "docker.io/library/".into()],
@@ -328,11 +337,14 @@ impl Env {
             own_container: OWN_ID.into(),
             socket_mount: SOCKET_MOUNT.into(),
             features: policy::state::Features::default(),
-            block_limit: 16,
-            host_routes: vec![],
+            avoid_subnets: vec![],
+            block_limit: Some(16),
             host_id: None,
             clock: Arc::new(move || now),
             highest_time_interval: Duration::from_secs(3600),
+            request_deadline: Duration::from_secs(5),
+            max_ctl_connections: 64,
+            max_admin_connections: 8,
             log: Arc::new(Mutex::new(Box::new(SharedLog(log)))),
         }
     }
@@ -345,7 +357,8 @@ impl Env {
         String::from_utf8(self.log.lock().unwrap().clone())
             .unwrap()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .filter_map(|l| l.strip_prefix("proxy: "))
+            .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
     }
 }

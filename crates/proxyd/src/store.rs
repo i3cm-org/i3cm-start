@@ -13,10 +13,39 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+/// Code of a write that failed after the rename (the new file may be in place).
+pub const WRITE_UNSURE: &str = "state.write_unsure";
 /// Name of the latch file.
 pub const LATCH: &str = "latch.json";
 /// Name of the trust file.
 pub const TRUST: &str = "trust.json";
+/// Name of the file of images this instance pulled.
+// ASSUMPTION: the proxy records pulled digests in a third file of its own directory, with
+// the same checks as the other two.
+pub const PULLED: &str = "images.json";
+
+/// One image this instance pulled through the proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PulledDoc {
+    /// `sha256:<hex>`.
+    pub digest: String,
+    /// When it was pulled.
+    pub pulled: String,
+}
+
+/// `proxy/images.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PulledFile {
+    /// Always 1.
+    pub format: u32,
+    /// Pulled images.
+    pub images: Vec<PulledDoc>,
+    /// SHA-256 over all fields before.
+    #[serde(default)]
+    pub sha256: String,
+}
 
 /// A pair (tenant, login).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +163,8 @@ pub struct Latch {
     pub pending: Vec<Value>,
     /// Open backup volume.
     pub backup_open: Option<String>,
+    /// Host networks no network of the instance may overlap (read at every start).
+    pub avoid_subnets: Vec<String>,
     /// SHA-256 over all fields before.
     #[serde(default)]
     pub sha256: String,
@@ -171,7 +202,8 @@ pub struct TrustDoc {
 /// Errors of the store; all stop the proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
-    /// `state.bad_permissions`, `state.unknown_format`, `state.write`.
+    /// `state.bad_permissions` (owner, mode, link, checksum), `state.invalid` (not
+    /// readable as the format), `state.unknown_format`, `state.write`.
     pub code: &'static str,
     /// Detail.
     pub detail: String,
@@ -185,15 +217,20 @@ fn fail<T>(code: &'static str, detail: impl Into<String>) -> Result<T, StoreErro
 }
 
 /// The checksum field: SHA-256 (hex) over the canonical JSON of the object without `sha256`.
-// ASSUMPTION: "over all fields before" is read as the canonical JSON form (sorted keys, no
-// whitespace) of the object without the field `sha256`.
-pub fn checksum<T: Serialize>(doc: &T) -> String {
-    let mut v = serde_json::to_value(doc).unwrap_or(Value::Null);
-    if let Some(o) = v.as_object_mut() {
-        o.remove("sha256");
+pub fn checksum<T: Serialize>(doc: &T) -> Result<String, StoreError> {
+    let err = |d: String| StoreError {
+        code: "state.write",
+        detail: d,
+    };
+    let mut v = serde_json::to_value(doc).map_err(|e| err(e.to_string()))?;
+    match v.as_object_mut() {
+        Some(o) => {
+            o.remove("sha256");
+        }
+        None => return Err(err("not an object".into())),
     }
-    let bytes = trustcheck::canonical::encode(&v).unwrap_or_default();
-    trustcheck::hex::encode(&Sha256::digest(bytes))
+    let bytes = trustcheck::canonical::encode(&v).map_err(|e| err(e.to_string()))?;
+    Ok(trustcheck::hex::encode(&Sha256::digest(bytes)))
 }
 
 /// Checks owner and mode of a file or directory.
@@ -235,25 +272,25 @@ where
     }
     check_mode(&path, uid, 0o600)?;
     let bytes = fs::read(&path).map_err(|e| StoreError {
-        code: "state.bad_permissions",
+        code: "state.invalid",
         detail: format!("{name}: {e}"),
     })?;
     trustcheck::strict::check_no_duplicate_keys(&bytes).map_err(|e| StoreError {
-        code: "state.bad_permissions",
+        code: "state.invalid",
         detail: format!("{name}: {e}"),
     })?;
     let raw: Value = serde_json::from_slice(&bytes).map_err(|e| StoreError {
-        code: "state.bad_permissions",
+        code: "state.invalid",
         detail: format!("{name}: {e}"),
     })?;
     if raw["format"].as_u64() != Some(1) {
         return fail("state.unknown_format", format!("{name}: unknown format"));
     }
     let doc: T = serde_json::from_value(raw.clone()).map_err(|e| StoreError {
-        code: "state.bad_permissions",
+        code: "state.invalid",
         detail: format!("{name}: {e}"),
     })?;
-    if raw["sha256"].as_str() != Some(checksum(&doc).as_str()) {
+    if raw["sha256"].as_str() != Some(checksum(&doc)?.as_str()) {
         return fail(
             "state.bad_permissions",
             format!("{name}: checksum mismatch"),
@@ -268,11 +305,14 @@ pub fn write<T: Serialize>(dir: &Path, name: &str, doc: &T) -> Result<(), StoreE
         code: "state.write",
         detail: e.to_string(),
     })?;
-    let sum = checksum(doc);
+    let sum = checksum(doc)?;
     if let Some(o) = v.as_object_mut() {
         o.insert("sha256".into(), Value::String(sum));
     }
-    let bytes = serde_json::to_vec_pretty(&v).unwrap_or_default();
+    let bytes = serde_json::to_vec_pretty(&v).map_err(|e| StoreError {
+        code: "state.write",
+        detail: e.to_string(),
+    })?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let werr = |e: std::io::Error| StoreError {
         code: "state.write",
@@ -290,8 +330,16 @@ pub fn write<T: Serialize>(dir: &Path, name: &str, doc: &T) -> Result<(), StoreE
     f.write_all(&bytes).map_err(werr)?;
     f.sync_all().map_err(werr)?;
     drop(f);
-    fs::rename(&tmp, dir.join(name)).map_err(werr)?;
-    File::open(dir).and_then(|d| d.sync_all()).map_err(werr)?;
+    fs::rename(&tmp, dir.join(name)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        werr(e)
+    })?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| StoreError {
+            code: WRITE_UNSURE,
+            detail: format!("{name}: {e}"),
+        })?;
     Ok(())
 }
 

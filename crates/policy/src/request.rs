@@ -847,9 +847,9 @@ fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
     let block_required = matches!(owner, Deployment::Id(_));
     check_object_labels(state, &v.labels, &owner, block_required)?;
     match &kind {
-        VolumeKind::BasisOut if !state.features.cli_out => deny(
-            "volume.not_available",
-            "the result volume needs the kernel's --out",
+        VolumeKind::BasisOut => deny(
+            "volume.proxy_only",
+            "the result volume is created and removed only by the proxy",
         ),
         VolumeKind::Certs if !state.has_mode(Mode::Backend) => deny(
             "volume.not_available",
@@ -880,6 +880,12 @@ fn check_volume_delete(state: &ProxyState, view: &RuntimeView, name: &str) -> Ch
         return deny(
             "volume.protected",
             "data, package and certificate volumes are never deleted",
+        );
+    }
+    if kind == VolumeKind::BasisOut {
+        return deny(
+            "volume.proxy_only",
+            "the result volume is created and removed only by the proxy",
         );
     }
     if let VolumeKind::Backup(_) = kind {
