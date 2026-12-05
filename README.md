@@ -1,7 +1,7 @@
 # i3cm-start — Quickstart
 
 ```sh
-podman run -d --name i3cm-start --restart always \
+podman run -d --name i3cm-start --restart always --stop-timeout 30 \
   --network podman \
   --read-only --tmpfs /run --tmpfs /tmp \
   --cap-drop ALL --cap-add SETUID --cap-add SETGID \

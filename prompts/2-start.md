@@ -113,7 +113,7 @@ Run exactly this, with only `<socket path>`, `<digest>` and, if 8090 is taken, t
 filled in:
 
 ```sh
-podman run -d --name i3cm-start --restart always \
+podman run -d --name i3cm-start --restart always --stop-timeout 30 \
   --network podman \
   --read-only --tmpfs /run --tmpfs /tmp \
   --cap-drop ALL --cap-add SETUID --cap-add SETGID \
