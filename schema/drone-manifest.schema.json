@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/i3cm-org/i3cm-start/main/schema/drone-manifest.schema.json",
+  "title": "i3cm drone manifest",
+  "description": "Draft 2. What a module may request for a drone kind. Everything else about the containers (user, capabilities, mounts, ports, entrypoint, networks, environment) is fixed by i3cm-start and cannot be requested here. Drone settings belong in base:DroneConfig. What the drone finds in its container: token at /run/secrets/token, the kernel at http://kern:8480 (a relay in the inner network), the trusted keys for worker packages at /run/secrets/trusted-keys (one ed25519 key in hex per line, # for comments; always present, not a secret and not to be listed under secrets), data volume at /data, tools reachable in the inner network under their logical name on ports 8700 (HTTP) and 8701 (file). Not expressible here and checked by the kernel and by i3cm-start: the counts of all tools add up to at most 4; tool names are unique; egressDynamic has at most one entry per port and its max values add up to at most 20; every image name is an entry of the signed list with a fitting role.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "drones"],
+  "properties": {
+    "format": { "const": 2 },
+    "drones": {
+      "type": "object",
+      "description": "Drone kinds, keyed by kind name.",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/kind" }
+    }
+  },
+  "$defs": {
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+    "hostname": {
+      "type": "string",
+      "description": "Fully qualified host name; no wildcard, no IP address.",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$"
+    },
+    "imageName": {
+      "type": "string",
+      "description": "Full image name with registry and without tag or digest, e.g. ghcr.io/i3cm-org/i3cm-drone or docker.io/jbarlow83/ocrmypdf. The digest comes from the signed list, never from a manifest.",
+      "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\\.[a-z]{2,63}(/[a-z0-9]+([._-][a-z0-9]+)*)+$"
+    },
+    "version": {
+      "type": "string",
+      "description": "Version of an entry of the signed list, e.g. v17.14.2. A name, not a digest. Without it the operator is offered the highest version that is not withdrawn; the deployment pins entry and digest either way.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "egressPort": {
+      "description": "TLS with SNI only: 443, 465 for mail submission with implicit TLS, or 993 for IMAP with implicit TLS. STARTTLS (587, 143) is not available under i3cm-start.",
+      "enum": [443, 465, 993]
+    },
+    "size": { "enum": ["S", "M", "L"] },
+    "kind": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "size"],
+      "properties": {
+        "description": { "type": "string", "maxLength": 200 },
+        "image": { "$ref": "#/$defs/imageName" },
+        "size": { "$ref": "#/$defs/size" },
+        "tools": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "image", "size"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z]([a-z0-9-]{0,30}[a-z])?$",
+                "not": { "enum": ["kern", "egress", "drone", "relay"] },
+                "description": "Logical name; it is the tool's host name in the inner network. With count > 1 the instances are name-1 … name-n. Ends with a letter, so that no name collides with an instance name; kern, egress, drone and relay are reserved."
+              },
+              "image": {
+                "$ref": "#/$defs/imageName",
+                "description": "Official, unmodified tool image."
+              },
+              "version": { "$ref": "#/$defs/version" },
+              "size": { "$ref": "#/$defs/size" },
+              "count": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 },
+              "assets": {
+                "type": "array",
+                "description": "Provisional (open question on model volumes). Names of read-only asset volumes the tool needs, e.g. models; each is filled from an image of the signed list and mounted at /i3cm/assets/<name>.",
+                "maxItems": 2,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/name" }
+              }
+            }
+          }
+        },
+        "egress": {
+          "type": "array",
+          "description": "Fixed outbound targets: TLS with SNI to these names and ports only. The operator may shorten the list for a deployment, never extend it.",
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["host", "port"],
+            "properties": {
+              "host": { "$ref": "#/$defs/hostname" },
+              "port": { "$ref": "#/$defs/egressPort" }
+            }
+          }
+        },
+        "egressDynamic": {
+          "type": "array",
+          "description": "Frame for outbound targets whose names are tenant data (e.g. the SMTP servers of mailboxes). The names are not part of a manifest: they stand in base:DroneConfig and take effect only after an operator has granted them for the deployment. At most one entry per port; the max values of all entries add up to at most 20 (both checked by the kernel).",
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["port", "max"],
+            "properties": {
+              "port": { "$ref": "#/$defs/egressPort" },
+              "max": { "type": "integer", "minimum": 1, "maximum": 20 }
+            }
+          }
+        },
+        "data": {
+          "enum": ["none", "optional", "required"],
+          "default": "none",
+          "description": "A volume for the drone only, mounted at /data. required when the drone keeps state across restarts."
+        },
+        "dataMb": { "type": "integer", "minimum": 1, "maximum": 102400 },
+        "hostSecret": {
+          "type": "boolean",
+          "default": false,
+          "description": "A random value created on the host that never leaves it; file /run/secrets/host-secret."
+        },
+        "secrets": {
+          "type": "array",
+          "description": "Names of secrets the drone needs; values are never part of a manifest. Each is delivered on the host (i3cm-start secret) as the file /run/secrets/secret.<name>, mode 0400, at most 64 KiB, content as given.",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/name" }
+        },
+        "stopGrace": { "type": "integer", "minimum": 0, "maximum": 600, "default": 30 },
+        "profiles": {
+          "type": "array",
+          "description": "Profiles the drone account needs; shown when the deployment is created.",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*:[a-z][a-zA-Z0-9-]*$" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "data": { "enum": ["optional", "required"] } }, "required": ["data"] },
+          "then": { "required": ["dataMb"] },
+          "else": { "not": { "required": ["dataMb"] } }
+        }
+      ]
+    }
+  }
+}
