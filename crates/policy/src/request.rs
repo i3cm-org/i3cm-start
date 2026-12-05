@@ -29,14 +29,13 @@ pub const SELF_CONNECT_PATH: &str = "/i3cm/self-connect";
 pub const TAKE_FILE_PATH: &str = "/i3cm/take-file";
 
 /// Highest `tail` for logs.
-// ASSUMPTION: the specification says "limited" without a number.
+// Value from the build rules of the specification.
 pub const MAX_LOG_TAIL: u64 = 10_000;
 /// Highest stop grace in seconds (the manifest allows `stopGrace` up to 600).
 pub const MAX_STOP_GRACE: u64 = 600;
 
 /// Headers a request may carry.
-// ASSUMPTION: the specification says "what is not listed is denied" also for headers
-// without listing any; these are the ones an HTTP/1.1 client needs.
+// The headers an HTTP/1.1 client needs; everything else is denied (build rules of the specification).
 pub const ALLOWED_HEADERS: [&str; 7] = [
     "host",
     "user-agent",
@@ -165,8 +164,7 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
     let mut filter_answer = false;
     let mut closes_backup: Option<String> = None;
     let instance_filter = || -> String {
-        // ASSUMPTION: list calls get exactly this filter; a filter the caller sent is
-        // replaced, never merged or passed through.
+        // List calls get exactly this filter; a filter of the caller is replaced (build rules of the specification).
         serde_json::json!({ "label": [format!("{LABEL_INSTANCE}={}", state.instance.as_str())] })
             .to_string()
     };
@@ -277,8 +275,7 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
             Ok(())
         }
         ("DELETE", ["containers", id]) => {
-            // ASSUMPTION: no `force` and no `v`: containers are stopped first, and named
-            // volumes are removed only through the volume endpoint.
+            // No `force` and no `v` (build rules of the specification).
             only_keys(&query, &[])?;
             no_body()?;
             own_container(state, view, id).map(|_| ())
@@ -566,8 +563,8 @@ fn decode(s: &str) -> Check<String> {
     Ok(s)
 }
 
-// ASSUMPTION: `{id}` must be the exact full id or exact name of a container of this
-// instance; the proxy forwards the resolved full id, so id prefixes never reach the runtime.
+// `{id}` must be the exact full id or exact name of a container of this
+// instance; the proxy forwards the resolved full id (build rules of the specification).
 fn own_container<'v>(
     state: &ProxyState,
     view: &'v RuntimeView,
@@ -702,8 +699,8 @@ fn check_object_labels(
     let Some(labels) = labels else {
         return deny("label.missing", "the object carries no labels");
     };
-    // ASSUMPTION: networks and volumes carry instance, host and deployment; volumes of a
-    // deployment also carry the block. Role and spec hash belong to containers only.
+    // Networks and volumes carry instance, host and deployment; volumes of a deployment
+    // also the block (build rules of the specification).
     if block_required {
         check_label_keys(
             labels,
@@ -779,9 +776,8 @@ fn check_network_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
     }
     let mut subnets = Vec::new();
     if let Some(ipam) = &n.ipam {
-        // ASSUMPTION: small subnets may be requested: default IPAM driver, private IPv4
-        // subnets from /24 to /29 that overlap no network or route of the host (given in
-        // the proxy state), nothing else.
+        // Default IPAM, private IPv4 subnets from /24 to /29 that overlap no network or
+        // route of the host (build rules of the specification).
         if ipam.driver.as_deref().unwrap_or("default") != "default"
             || ipam.options.as_ref().is_some_and(|o| !json::is_empty(o))
         {

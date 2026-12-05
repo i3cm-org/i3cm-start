@@ -266,7 +266,7 @@ pub fn check_archive(
     }
 
     let (want_uid, want_mode, max_size) = file_rule(state, target, name)?;
-    // ASSUMPTION: the group of each file equals its owner.
+    // The group equals the owner (build rules of the specification).
     if uid != u64::from(want_uid) || gid != u64::from(want_uid) {
         return deny("archive.owner", format!("{name}: owner must be {want_uid}"));
     }
@@ -334,7 +334,7 @@ fn check_content(
             }
         }
         (ArchiveTarget::BasisSecret, "pgpass") => {
-            // ASSUMPTION: one line `P-basis-db:5432:i3cm:i3cm:<password>`, optional newline.
+            // One line `P-basis-db:5432:i3cm:i3cm:<password>` (build rules of the specification).
             let p = state.prefix();
             let text = std::str::from_utf8(content).unwrap_or("");
             let line = text.strip_suffix('\n').unwrap_or(text);
@@ -346,7 +346,7 @@ fn check_content(
             }
         }
         (ArchiveTarget::DeploymentSecret, "host-secret") => {
-            // ASSUMPTION: 32 random bytes as 64 lowercase hex digits, no newline.
+            // 64 lowercase hex digits, no newline (build rules of the specification).
             if !std::str::from_utf8(content).is_ok_and(|s| is_lower_hex(s, 64)) {
                 return deny(
                     "archive.content",
@@ -394,6 +394,15 @@ fn check_package(state: &ProxyState, file: &str, content: &[u8]) -> Check<Option
         .map(|b| format!("{b:02x}"))
         .collect();
     if let Some(p) = state.package(file, &hex, content.len() as u64) {
+        if !state.list_current(&p.source) {
+            return deny(
+                "list.expired",
+                format!(
+                    "the list {} that releases {file} is expired",
+                    p.source.list_name()
+                ),
+            );
+        }
         return Ok(Some(p.source.clone()));
     }
     if state.development && !file.ends_with(".sig") {

@@ -145,6 +145,21 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
             .collect()
     };
 
+    // Package files of i3cm-org: a list of one's own can never name the same file again.
+    let org_files: Vec<&str> = state
+        .packages
+        .iter()
+        .filter(|p| p.source == Source::Org)
+        .map(|p| p.file.as_str())
+        .collect();
+    // A module prefix of one's own that overlaps one of i3cm-org releases no packages.
+    let own_prefix_overlaps = known.module_prefix.as_deref().is_some_and(|p| {
+        let b = bounded(p);
+        org_prefixes
+            .iter()
+            .any(|o| o.starts_with(&b) || b.starts_with(o.as_str()))
+    });
+
     let mut out = TrustUpdate {
         list: b.list.clone(),
         source: source.clone(),
@@ -270,12 +285,24 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                         );
                         continue;
                     }
-                    if org_prefixes.iter().any(|o| t.name.starts_with(o.as_str())) {
+                    if own_prefix_overlaps
+                        || org_prefixes.iter().any(|o| t.name.starts_with(o.as_str()))
+                    {
                         skip(
                             &mut out,
                             path,
                             "list.shadowed",
                             format!("{} lies under a module prefix of i3cm-org", t.name),
+                        );
+                        continue;
+                    }
+                    let sig = format!("{file}.sig");
+                    if org_files.contains(&file.as_str()) || org_files.contains(&sig.as_str()) {
+                        skip(
+                            &mut out,
+                            path,
+                            "list.shadowed",
+                            format!("{file} is a package file of i3cm-org"),
                         );
                         continue;
                     }
@@ -328,17 +355,17 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                 "list.invalid_entry",
                 "invalid module prefix".into(),
             );
-        } else if org_prefixes
-            .iter()
-            .any(|o| o.starts_with(&b) || b.starts_with(o.as_str()))
-        {
-            skip(
-                &mut out,
-                &p,
-                "list.shadowed",
-                "the module prefix overlaps a prefix of i3cm-org".into(),
-            );
         } else {
+            if own_prefix_overlaps {
+                skip(
+                    &mut out,
+                    &p,
+                    "list.shadowed",
+                    "the module prefix overlaps a prefix of i3cm-org; its packages are dropped"
+                        .into(),
+                );
+            }
+            // Kept even when it overlaps: it still blocks `dev-install` for its names.
             out.module_prefixes.push(ModulePrefix {
                 prefix: b,
                 source: source.clone(),
@@ -368,10 +395,34 @@ fn is_prefix(p: &str) -> bool {
 
 impl ProxyState {
     /// Applies a verified trust update: replaces the tables of that list (no merging), keeps
-    /// its new root and `targets` version, and raises the highest time seen. After an update
-    /// of i3cm-org, entries of lists of one's own that i3cm-org now covers are removed; those
-    /// are returned for the report.
-    pub fn apply_trust_update(&mut self, u: TrustUpdate) -> Vec<Dropped> {
+    /// its new root and `targets` version, and raises the highest time seen. Then entries of
+    /// lists of one's own that i3cm-org covers are removed; those are returned for the report.
+    ///
+    /// The update is checked once more against the current state: the root version and the
+    /// `targets` version must not be lower than the ones known now (an equal root version
+    /// must be the same root). This refuses an update that was checked against an older
+    /// state. The proxy must still hold one lock across [`check_trust_update`] and this call,
+    /// so that the tables are always the result of one verified state per list.
+    pub fn apply_trust_update(&mut self, u: TrustUpdate) -> Result<Vec<Dropped>, Denial> {
+        let Some(known) = self.lists.get(&u.list) else {
+            return deny(
+                "trust.unknown_list",
+                format!("{:?} is not a trusted list", u.list),
+            );
+        };
+        let (old, new) = (&known.root, &u.trust.root);
+        if new.version < old.version || (new.version == old.version && new.sha256 != old.sha256) {
+            return deny(
+                "trust.stale",
+                "the update carries an older root than the one known now",
+            );
+        }
+        if u.trust.targets_version < known.targets_version {
+            return deny(
+                "trust.stale",
+                "the update carries an older targets than the one known now",
+            );
+        }
         let src = u.source.clone();
         self.lists.insert(u.list.clone(), u.trust);
         self.images.retain(|r| r.source != src);
@@ -381,16 +432,26 @@ impl ProxyState {
         self.packages.extend(u.packages);
         self.module_prefixes.extend(u.module_prefixes);
         self.highest_time = self.highest_time.max(u.seen_time);
+        Ok(self.drop_shadowed())
+    }
 
+    /// Removes entries of lists of one's own that i3cm-org covers: images with a name of
+    /// i3cm-org, package files of i3cm-org or under its module prefixes, and every package of
+    /// a list whose module prefix overlaps one of i3cm-org (the prefix itself stays and keeps
+    /// blocking `dev-install`).
+    fn drop_shadowed(&mut self) -> Vec<Dropped> {
         let mut dropped = Vec::new();
-        if src != Source::Org {
-            return dropped;
-        }
         let org_images: Vec<String> = self
             .images
             .iter()
             .filter(|r| r.source == Source::Org)
             .map(|r| r.name.clone())
+            .collect();
+        let org_files: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|r| r.source == Source::Org)
+            .map(|r| r.file.clone())
             .collect();
         let org_prefixes: Vec<String> = self
             .module_prefixes
@@ -398,48 +459,40 @@ impl ProxyState {
             .filter(|p| p.source == Source::Org)
             .map(ModulePrefix::bounded)
             .collect();
-        let list_name = |s: &Source| match s {
-            Source::List(n) => n.clone(),
-            Source::Org => String::new(),
+        let overlapping: Vec<Source> = self
+            .module_prefixes
+            .iter()
+            .filter(|p| p.source != Source::Org)
+            .filter(|p| {
+                let b = p.bounded();
+                org_prefixes
+                    .iter()
+                    .any(|o| o.starts_with(&b) || b.starts_with(o.as_str()))
+            })
+            .map(|p| p.source.clone())
+            .collect();
+        let mut note = |source: &Source, path: &str, detail: &str| {
+            dropped.push(Dropped {
+                list: source.list_name().to_string(),
+                path: path.to_string(),
+                code: "list.shadowed",
+                detail: detail.to_string(),
+            });
         };
         self.images.retain(|r| {
             let keep = r.source == Source::Org || !org_images.contains(&r.name);
             if !keep {
-                dropped.push(Dropped {
-                    list: list_name(&r.source),
-                    path: r.name.clone(),
-                    code: "list.shadowed",
-                    detail: "image is released by i3cm-org".into(),
-                });
+                note(&r.source, &r.name, "image is released by i3cm-org");
             }
             keep
         });
         self.packages.retain(|r| {
             let keep = r.source == Source::Org
-                || !org_prefixes.iter().any(|o| r.file.starts_with(o.as_str()));
+                || !(org_files.contains(&r.file)
+                    || overlapping.contains(&r.source)
+                    || org_prefixes.iter().any(|o| r.file.starts_with(o.as_str())));
             if !keep {
-                dropped.push(Dropped {
-                    list: list_name(&r.source),
-                    path: r.file.clone(),
-                    code: "list.shadowed",
-                    detail: "package lies under a module prefix of i3cm-org".into(),
-                });
-            }
-            keep
-        });
-        self.module_prefixes.retain(|p| {
-            let b = p.bounded();
-            let keep = p.source == Source::Org
-                || !org_prefixes
-                    .iter()
-                    .any(|o| o.starts_with(&b) || b.starts_with(o.as_str()));
-            if !keep {
-                dropped.push(Dropped {
-                    list: list_name(&p.source),
-                    path: p.prefix.clone(),
-                    code: "list.shadowed",
-                    detail: "module prefix overlaps a prefix of i3cm-org".into(),
-                });
+                note(&r.source, &r.file, "package file is covered by i3cm-org");
             }
             keep
         });

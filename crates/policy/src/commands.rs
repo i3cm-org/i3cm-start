@@ -32,11 +32,11 @@ pub enum KernelCommand {
 }
 
 /// Highest `--ttl` (hours) accepted for `invite`.
-// ASSUMPTION: the specification does not bound the lifetime of an invitation; 72 hours.
+// At most 72 hours (build rules of the specification).
 pub const MAX_INVITE_TTL_HOURS: u32 = 72;
 
 /// Parses the arguments after `i3cm-server`.
-// ASSUMPTION: options must appear in exactly the order the specification lists them.
+// Options appear in exactly the order of the command table (build rules of the specification).
 pub fn parse_kernel_command(args: &[String]) -> Check<KernelCommand> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let name = |s: &str| -> Check<String> {
@@ -242,8 +242,7 @@ pub const MODULES_DIR: &str = "/var/lib/i3cm/modules";
 
 impl DbCommand {
     /// The fixed argument vector (`Cmd`; the image's entrypoint stays).
-    // ASSUMPTION: the specification names the programs but not their arguments; these are
-    // the argument vectors we fix for each entry of the list.
+    // The argument vectors per command; they are part of the template (build rules of the specification).
     pub fn argv(self, prefix: &str) -> Vec<String> {
         let host = format!("{prefix}-basis-db");
         let conn = |prog: &str| -> Vec<String> {

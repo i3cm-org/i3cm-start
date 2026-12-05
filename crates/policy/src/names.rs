@@ -383,8 +383,7 @@ pub fn is_fqdn(s: &str) -> bool {
 }
 
 /// Name of a tenant or login as accepted in commands: letters, digits and hyphen.
-// ASSUMPTION: the specification says "letters, digits and hyphen" without a length; we allow
-// at most 63 characters and require a letter or digit first.
+// `[A-Za-z0-9][A-Za-z0-9-]{0,62}` (build rules of the specification).
 pub fn is_simple_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -394,8 +393,7 @@ pub fn is_simple_name(s: &str) -> bool {
 }
 
 /// Splits a package file name `<name>-<version>.tar.gz` into name and version.
-// ASSUMPTION: the specification does not define the grammar of package names and versions.
-// We use: name `[a-z][a-z0-9-]{0,63}` (not ending in `-`), version starting with a digit and
+// (build rules of the specification): name `[a-z][a-z0-9-]{0,63}` (not ending in `-`), version starting with a digit and
 // made of `[0-9A-Za-z.]` (at most 32 characters, no hyphen), split at the last hyphen.
 pub fn split_package_file(file: &str) -> Option<(&str, &str)> {
     let stem = file.strip_suffix(".tar.gz")?;

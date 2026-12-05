@@ -53,6 +53,14 @@ pub enum Source {
 }
 
 impl Source {
+    /// The short name of the list.
+    pub fn list_name(&self) -> &str {
+        match self {
+            Source::Org => ORG_LIST,
+            Source::List(n) => n,
+        }
+    }
+
     /// The source of a list by its short name (`org` is the list of i3cm-org).
     pub fn of_list(name: &str) -> Source {
         if name == ORG_LIST {
@@ -366,6 +374,15 @@ impl ProxyState {
         self.packages
             .iter()
             .find(|p| p.file == file && p.sha256 == sha256 && p.length == length)
+    }
+
+    /// Whether the `targets` of a list is still valid at [`ProxyState::effective_time`]. An
+    /// expired list holds only its own entries: its images and packages are not released
+    /// until a new verified state arrives. A list the proxy does not know is never current.
+    pub fn list_current(&self, source: &Source) -> bool {
+        self.lists
+            .get(source.list_name())
+            .is_some_and(|l| l.targets_expires > self.effective_time())
     }
 
     /// The time against which expiry is checked: the later of the host clock and the highest

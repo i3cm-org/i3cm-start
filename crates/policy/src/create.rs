@@ -414,9 +414,7 @@ fn check_name(
                 mismatch()
             }
         }
-        // ASSUMPTION: the specification names one-shot containers of the base set
-        // `P-basis-<role>-<8 hex>` for kernel-cli, db-cli, secret and pkg; we use the same
-        // form for runner and assets.
+        // One-shot containers and helpers of the base set: `P-basis-<role>-<8 hex>`.
         (Deployment::Basis, r) => {
             if one_shot(format!("{p}-basis-{r}")) {
                 Ok(None)
@@ -424,8 +422,7 @@ fn check_name(
                 mismatch()
             }
         }
-        // ASSUMPTION: the specification gives no name for the secret helper of a deployment;
-        // we use `P-E-secret-<8 hex>`.
+        // The secret helper of a deployment: `P-E-secret-<8 hex>`.
         (Deployment::Id(e), Role::Secret) => {
             if one_shot(format!("{p}-{}-secret", e.as_str())) {
                 Ok(None)
@@ -517,6 +514,16 @@ pub(crate) fn check_released<'s>(
             )
         }
     };
+    if !state.list_current(&rule.source) {
+        return deny(
+            "list.expired",
+            format!(
+                "the list {} that releases {} is expired",
+                rule.source.list_name(),
+                image.name
+            ),
+        );
+    }
     if rule.source != reg.source {
         return deny(
             "image.untrusted_registry",
@@ -825,8 +832,8 @@ fn check_database_url(state: &ProxyState, value: &str) -> Check {
     }
 }
 
-// ASSUMPTION: `http://localhost:<port>` only while `solo` is one of the modes;
-// `https://<publicName>` only when a public name is set.
+// `http://localhost:<port>` only while `solo` is one of the modes; `https://<publicName>`
+// only when a public name is set (build rules of the specification).
 fn check_public_url(state: &ProxyState, value: &str) -> Check {
     let local = format!("http://localhost:{}", state.port);
     if state.has_mode(Mode::Solo) && value == local {
@@ -843,7 +850,7 @@ fn check_public_url(state: &ProxyState, value: &str) -> Check {
     )
 }
 
-// ASSUMPTION: the value is a single address, exactly as the runtime reports it for the
+// A single address exactly as the runtime reports it for the
 // `proxy` or `ui` container in `P-basis`, or the gateway of `P-basis` behind a host proxy
 // when the kernel serves the UI; in `solo` with the kernel serving the UI it is not set.
 fn check_trusted_proxies(state: &ProxyState, view: &RuntimeView, value: &str) -> Check {
@@ -911,8 +918,7 @@ fn check_cmd(state: &ProxyState, spec: &ContainerSpec, role: Role) -> Check<Vec<
 }
 
 /// `egress --allow <name>:<port> ...`, at most 30 targets, ports 443/465/993.
-// ASSUMPTION: one `--allow` per target (the interface text leaves open whether one `--allow`
-// takes several targets).
+// One `--allow` per target (build rules of the specification).
 fn check_egress_cmd(cmd: &[String]) -> Check {
     let Some((first, rest)) = cmd.split_first() else {
         return deny("egress.target", "egress command missing");

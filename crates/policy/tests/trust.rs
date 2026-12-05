@@ -108,7 +108,7 @@ fn org_update_rewrites_the_tables_without_merging() {
     let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org_files(), &[])).unwrap();
     assert!(u.dropped.is_empty(), "{:?}", u.dropped);
     assert_eq!(u.trust.targets_version, 7);
-    s.apply_trust_update(u);
+    s.apply_trust_update(u).unwrap();
     // The new digest is released, the old one is gone (it is missing from the new state).
     assert_allow(&drone_with(&s, NEW_DIGEST));
     assert_deny(&drone_with(&s, DIGEST), "image.digest");
@@ -238,7 +238,7 @@ fn applying_raises_the_highest_time() {
     let mut s = solo_dev();
     s.highest_time = 0;
     let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org_files(), &[])).unwrap();
-    s.apply_trust_update(u);
+    s.apply_trust_update(u).unwrap();
     assert_eq!(s.highest_time, NOW);
 }
 
@@ -257,7 +257,7 @@ fn root_rotation_through_the_chain() {
     )
     .unwrap();
     assert_eq!(u.trust.root.version, 2);
-    s.apply_trust_update(u);
+    s.apply_trust_update(u).unwrap();
     // The old targets key no longer counts.
     denied(
         post(&s, &body("org", ORG_KEYS, 2, FAR, &f, &[])),
@@ -331,7 +331,7 @@ fn own_list_namespace_rules() {
     assert_eq!(u.images.len(), 1);
     assert_eq!(u.packages.len(), 2);
     assert_eq!(u.module_prefixes.len(), 1);
-    s.apply_trust_update(u);
+    s.apply_trust_update(u).unwrap();
     // The own image takes `drone` with the new digest; the old own digest is gone.
     let (name, mut f) = free(&s, Role::Drone);
     f.image = format!("{OWN_IMAGE}@sha256:{NEW_DIGEST}");
@@ -354,7 +354,7 @@ fn org_wins_over_an_own_list_later() {
         package_file("module", "acme-crm", "0.1", b"crm", b"crm sig"),
     );
     let u = post(&s, &body("acme", ACME_KEYS, 1, FAR, &f, &[])).unwrap();
-    s.apply_trust_update(u);
+    s.apply_trust_update(u).unwrap();
     assert!(s.packages.iter().any(|p| p.file == "acme-crm-0.1.tar.gz"));
     // i3cm-org now reserves `acme-crm-`: the package of the own list is dropped.
     let mut org = org_files();
@@ -363,16 +363,18 @@ fn org_wins_over_an_own_list_later() {
         reserved_file(&[], &["base-", "acme-crm-"]),
     );
     let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org, &[])).unwrap();
-    let dropped = s.apply_trust_update(u);
+    let dropped = s.apply_trust_update(u).unwrap();
     assert!(dropped
         .iter()
         .any(|d| d.code == "list.shadowed" && d.path == "acme-crm-0.1.tar.gz"));
     assert!(!s.packages.iter().any(|p| p.file.starts_with("acme-crm-")));
-    // The own module prefix `acme-` contains `acme-crm-`: ignored from now on.
-    assert!(!s
+    // The own module prefix `acme-` contains `acme-crm-`: it releases no packages any more,
+    // but stays and keeps blocking dev-install for its names.
+    assert!(s
         .module_prefixes
         .iter()
         .any(|p| p.source == Source::List("acme".into())));
+    assert!(s.under_module_prefix("acme-other"));
 }
 
 #[test]
@@ -385,7 +387,7 @@ fn org_image_name_shadows_an_own_entry() {
         image_file(OWN_IMAGE, "2.0", NEW_DIGEST, &["drone"], "foreign"),
     );
     let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org, &[])).unwrap();
-    let dropped = s.apply_trust_update(u);
+    let dropped = s.apply_trust_update(u).unwrap();
     assert!(dropped.iter().any(|d| d.path == OWN_IMAGE));
     assert!(!s
         .images
@@ -451,4 +453,135 @@ fn check_trust_update_is_pure() {
     let before = s.images.clone();
     let _ = check_trust_update(&s, &body("org", ORG_KEYS, 7, FAR, &org_files(), &[])).unwrap();
     assert_eq!(s.images, before);
+}
+
+// --- Check and apply against the same state; expiry; own lists against i3cm-org
+
+#[test]
+fn a_stale_apply_is_refused() {
+    let mut s = solo_dev();
+    let newer = post(&s, &body("org", ORG_KEYS, 7, FAR, &org_files(), &[])).unwrap();
+    let older = post(&s, &body("org", ORG_KEYS, 6, FAR, &org_files(), &[])).unwrap();
+    s.apply_trust_update(newer).unwrap();
+    assert_eq!(s.apply_trust_update(older).unwrap_err().code, "trust.stale");
+    assert_eq!(s.lists["org"].targets_version, 7);
+
+    // The same for the root: an update checked before a rotation is refused afterwards.
+    let mut s = solo_dev();
+    let (old, new_root, new_targets) = (test_key(ORG_KEYS), test_key(7), test_key(8));
+    let v2 = envelope(
+        &root_signed(2, FAR, &[&new_root], &[&new_targets]),
+        &[&old, &new_root],
+    );
+    let f = org_files();
+    let t2 = envelope(&targets_signed(1, FAR, &f), &[&new_targets]);
+    let rotated = post(&s, &body_raw("org", &t2, &f, &[v2])).unwrap();
+    let before = post(&s, &body("org", ORG_KEYS, 9, FAR, &f, &[])).unwrap();
+    s.apply_trust_update(rotated).unwrap();
+    assert_eq!(
+        s.apply_trust_update(before).unwrap_err().code,
+        "trust.stale"
+    );
+    assert_eq!(s.lists["org"].root.version, 2);
+}
+
+#[test]
+fn an_expired_list_releases_nothing() {
+    let mut s = solo_dev();
+    assert_allow(&drone_with(&s, DIGEST));
+    s.lists.get_mut("org").unwrap().targets_expires = NOW;
+    assert_deny(&drone_with(&s, DIGEST), "list.expired");
+    // Only its own entries stop: the list of one's own still releases its image.
+    let (name, mut f) = free(&s, Role::Drone);
+    f.image = pinned(OWN_IMAGE);
+    let v = view(&s);
+    let verdict = create(&s, &v, &name, &render_value(&s, &f));
+    assert_allow(&verdict);
+    // Packages of an expired list are refused as well.
+    s.packages.push(policy::state::PackageRule {
+        file: "base-mail-1.0.tar.gz".into(),
+        sha256: sha(b"gz"),
+        length: 2,
+        source: Source::Org,
+    });
+    let a = build_archive("base-mail-1.0.tar.gz", 0o444, 0, 0, b"gz");
+    assert_eq!(
+        check_archive(&s, ArchiveTarget::Pkg, &a).unwrap_err().code,
+        "list.expired"
+    );
+}
+
+#[test]
+fn own_list_cannot_name_a_package_file_of_org_again() {
+    let mut s = solo_dev();
+    // i3cm-org lists `acme-tools-1.0` outside its reserved prefixes.
+    let mut org = org_files();
+    org.insert(
+        "modules/acme-tools/1.0.json".into(),
+        package_file("module", "acme-tools", "1.0", b"org build", b"org sig"),
+    );
+    let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org, &[])).unwrap();
+    s.apply_trust_update(u).unwrap();
+    let mut own = Files::new();
+    own.insert(
+        "modules/acme-tools/1.0.json".into(),
+        package_file("module", "acme-tools", "1.0", b"other build", b"other sig"),
+    );
+    let u = post(&s, &body("acme", ACME_KEYS, 1, FAR, &own, &[])).unwrap();
+    assert_eq!(u.dropped[0].code, "list.shadowed");
+    assert!(u.packages.is_empty());
+    s.apply_trust_update(u).unwrap();
+    let a = build_archive("acme-tools-1.0.tar.gz", 0o444, 0, 0, b"other build");
+    assert_eq!(
+        check_archive(&s, ArchiveTarget::Pkg, &a).unwrap_err().code,
+        "archive.package"
+    );
+}
+
+#[test]
+fn own_list_listed_first_loses_its_file_when_org_lists_it() {
+    let mut s = solo_dev();
+    let mut own = Files::new();
+    own.insert(
+        "modules/acme-tools/1.0.json".into(),
+        package_file("module", "acme-tools", "1.0", b"other build", b"other sig"),
+    );
+    let u = post(&s, &body("acme", ACME_KEYS, 1, FAR, &own, &[])).unwrap();
+    s.apply_trust_update(u).unwrap();
+    let mut org = org_files();
+    org.insert(
+        "modules/acme-tools/1.0.json".into(),
+        package_file("module", "acme-tools", "1.0", b"org build", b"org sig"),
+    );
+    let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org, &[])).unwrap();
+    let dropped = s.apply_trust_update(u).unwrap();
+    assert!(dropped.iter().any(|d| d.path == "acme-tools-1.0.tar.gz"));
+    assert!(s
+        .packages
+        .iter()
+        .filter(|p| p.file == "acme-tools-1.0.tar.gz")
+        .all(|p| p.source == Source::Org));
+}
+
+#[test]
+fn overlapping_own_prefix_releases_no_packages_but_blocks_dev_install() {
+    let mut s = solo_dev();
+    // i3cm-org reserves `acme-crm-`, inside the own prefix `acme-`.
+    let mut org = org_files();
+    org.insert(
+        "reserved.json".into(),
+        reserved_file(&[], &["base-", "acme-crm-"]),
+    );
+    let u = post(&s, &body("org", ORG_KEYS, 7, FAR, &org, &[])).unwrap();
+    s.apply_trust_update(u).unwrap();
+    let mut own = Files::new();
+    own.insert(
+        "modules/acme-mail/0.1.json".into(),
+        package_file("module", "acme-mail", "0.1", b"mail", b"mail sig"),
+    );
+    let u = post(&s, &body("acme", ACME_KEYS, 1, FAR, &own, &[])).unwrap();
+    assert!(u.packages.is_empty());
+    assert!(u.dropped.iter().all(|d| d.code == "list.shadowed"));
+    s.apply_trust_update(u).unwrap();
+    assert!(s.under_module_prefix("acme-mail"));
 }

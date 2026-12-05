@@ -97,7 +97,7 @@ pub fn named_state(instance: &str) -> ProxyState {
         ListTrust {
             root: trusted_root(ORG_KEYS),
             targets_version: 0,
-            targets_expires: 0,
+            targets_expires: trustcheck::time::parse(FAR).unwrap(),
             module_prefix: None,
         },
     );
@@ -106,7 +106,7 @@ pub fn named_state(instance: &str) -> ProxyState {
         ListTrust {
             root: trusted_root(ACME_KEYS),
             targets_version: 0,
-            targets_expires: 0,
+            targets_expires: trustcheck::time::parse(FAR).unwrap(),
             module_prefix: Some("acme".into()),
         },
     );

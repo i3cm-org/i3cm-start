@@ -17,6 +17,12 @@ pub const MAX_ROOT_CHAIN: usize = 32;
 /// Largest number of delegated roles.
 pub const MAX_DELEGATIONS: usize = 32;
 
+// The envelope (`signatures`, `signed`) and the signature objects are read strictly. Inside
+// `signed` of root and targets, fields this crate does not know are accepted and ignored, as
+// TUF requires and python-tuf does (it keeps them as `unrecognized_fields`, tooling adds `x-…`
+// fields). They are still covered by the signatures, because they are part of the canonical
+// bytes of `signed`. The fields that would restrict trust and are not supported
+// (`path_hash_prefixes`) are refused explicitly. Our own target files stay strict.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -32,32 +38,24 @@ struct SignatureDoc {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct KeyDoc {
     keytype: String,
     scheme: String,
     keyval: KeyVal,
-    // ASSUMPTION: older TUF tooling writes this field; it is accepted and ignored.
-    #[serde(default)]
-    #[allow(dead_code)]
-    keyid_hash_algorithms: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct KeyVal {
     public: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RoleDoc {
     keyids: Vec<String>,
     threshold: u32,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RootSigned {
     #[serde(rename = "_type")]
     typ: String,
@@ -71,7 +69,6 @@ struct RootSigned {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TargetsSigned {
     #[serde(rename = "_type")]
     typ: String,
@@ -84,7 +81,6 @@ struct TargetsSigned {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TargetDoc {
     length: u64,
     hashes: BTreeMap<String, String>,
@@ -94,14 +90,12 @@ struct TargetDoc {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Delegations {
     keys: BTreeMap<String, KeyDoc>,
     roles: Vec<DelegatedRoleDoc>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DelegatedRoleDoc {
     name: String,
     keyids: Vec<String>,
@@ -286,8 +280,11 @@ fn check_threshold(
         let Ok(vk) = VerifyingKey::from_bytes(public) else {
             continue;
         };
+        // The key id is not recomputed from the key: the `keys` map is part of the signed
+        // metadata, so an id is a label bound by the signature, and tooling differs in how it
+        // derives ids. What counts toward the threshold is the key bytes: the same public key
+        // under two ids counts once.
         if vk.verify_strict(msg, &Signature::from_bytes(&sig)).is_ok() {
-            // The same public key under two ids counts once.
             good.insert(*public);
         }
     }

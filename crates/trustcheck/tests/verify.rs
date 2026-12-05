@@ -352,18 +352,100 @@ fn duplicate_keys_in_metadata_are_refused() {
 }
 
 #[test]
-fn unknown_fields_in_metadata_are_refused() {
+fn unknown_fields_in_signed_are_accepted_and_still_signed() {
     let r = repo();
     let f = files();
     let mut signed = targets_signed(5, FAR, &f);
-    signed["extra"] = json!(1);
+    signed["x-tuf-on-ci-expiry-period"] = json!(180);
+    signed["unrecognized"] = json!({"a": [1, 2]});
+    signed["targets"]["reserved.json"]["custom"] = json!({"x-note": "kept"});
     let t = envelope(&signed, &[&r.targets_key]);
+    assert!(verify_update(&trusted(&r), 0, NOW, &input(&t, &f)).is_ok());
+    // The unknown field is part of the signed bytes: changing it breaks the signature.
+    let mut v: Value = serde_json::from_slice(&t).unwrap();
+    v["signed"]["unrecognized"]["a"][0] = json!(9);
+    let t2 = serde_json::to_vec(&v).unwrap();
+    assert_eq!(
+        verify_update(&trusted(&r), 0, NOW, &input(&t2, &f))
+            .unwrap_err()
+            .code,
+        "trust.signature"
+    );
+}
+
+#[test]
+fn unknown_fields_in_the_envelope_are_refused() {
+    let r = repo();
+    let f = files();
+    let t = targets(&r, 5, FAR, &f);
+    let mut v: Value = serde_json::from_slice(&t).unwrap();
+    v["extra"] = json!(1);
+    let t = serde_json::to_vec(&v).unwrap();
     assert_eq!(
         verify_update(&trusted(&r), 0, NOW, &input(&t, &f))
             .unwrap_err()
             .code,
         "trust.invalid"
     );
+}
+
+#[test]
+fn same_key_bytes_under_two_ids_count_once() {
+    let r = repo();
+    let k = key(5);
+    let mut signed = root_signed(1, FAR, &[&r.root_key], &[&r.targets_key]);
+    // The same public key once more under another id; the root role needs two keys.
+    signed["keys"]["alias"] = k.key_doc();
+    signed["keys"][k.keyid()] = k.key_doc();
+    signed["roles"]["root"] = json!({"keyids": [k.keyid(), "alias"], "threshold": 2});
+    let sig = k.sign(&signed);
+    let mut alias = sig.clone();
+    alias["keyid"] = json!("alias");
+    let doc = serde_json::to_vec(&json!({"signatures": [sig, alias], "signed": signed})).unwrap();
+    assert_eq!(
+        TrustedRoot::from_trusted_bytes(&doc).unwrap_err().code,
+        "trust.signature"
+    );
+}
+
+#[test]
+fn key_id_without_key_and_threshold_above_key_count() {
+    let r = repo();
+    let mut signed = root_signed(1, FAR, &[&r.root_key], &[&r.targets_key]);
+    signed["roles"]["root"]["keyids"] = json!([r.root_key.keyid(), "missing"]);
+    signed["roles"]["root"]["threshold"] = json!(2);
+    let doc = envelope(&signed, &[&r.root_key]);
+    assert_eq!(
+        TrustedRoot::from_trusted_bytes(&doc).unwrap_err().code,
+        "trust.signature"
+    );
+}
+
+#[test]
+fn root_rotation_with_a_changed_threshold() {
+    let r = repo();
+    let (a, b) = (key(11), key(12));
+    // Version 2 needs two of {a, b}; it must be signed by the old root (1 of 1) and by
+    // two of its own keys.
+    let mut signed = root_signed(2, FAR, &[&a, &b], &[&r.targets_key]);
+    signed["roles"]["root"]["threshold"] = json!(2);
+    let one = envelope(&signed, &[&r.root_key, &a]);
+    assert_eq!(
+        update_root(&trusted(&r), &[&one], NOW).unwrap_err().code,
+        "trust.signature"
+    );
+    let two = envelope(&signed, &[&r.root_key, &a, &b]);
+    let v2 = update_root(&trusted(&r), &[&two], NOW).unwrap();
+    assert_eq!(v2.root_role().threshold, 2);
+    // Version 3 back to threshold 1 still needs two signatures of version 2.
+    let s3 = root_signed(3, FAR, &[&a], &[&r.targets_key]);
+    let weak = envelope(&s3, &[&a]);
+    assert_eq!(
+        update_root(&v2, &[&weak], NOW).unwrap_err().code,
+        "trust.signature"
+    );
+    let strong = envelope(&s3, &[&a, &b]);
+    assert_eq!(update_root(&v2, &[&strong], NOW).unwrap().version, 3);
 }
 
 #[test]

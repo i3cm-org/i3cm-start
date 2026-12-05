@@ -23,8 +23,7 @@ pub const POSTGRES_UID: u32 = 999;
 /// UID of the kernel, the drone and the helpers.
 pub const SERVICE_UID: u32 = 10001;
 /// UID of nginx in the UI image.
-// ASSUMPTION: the UI image runs nginx as the unprivileged user of the official image (101)
-// and listens on 8080 inside the container; the specification only says "not as root".
+// nginx runs as 101 and listens on 8080 inside the container (build rules of the specification).
 pub const NGINX_UID: u32 = 101;
 /// Port of nginx inside the UI container.
 pub const UI_CONTAINER_PORT: u16 = 8080;
@@ -39,7 +38,7 @@ pub const PROXY_FIXED_ENV: [&str; 2] = ["XDG_DATA_HOME=/certs", "XDG_CONFIG_HOME
 /// The one sysctl the proxy accepts: `80` for `proxy`, `443` for `egress`.
 pub const UNPRIVILEGED_PORT_SYSCTL: &str = "net.ipv4.ip_unprivileged_port_start";
 /// Mount point of the result volume of the kernel command line.
-// ASSUMPTION: the specification names the volume `P-basis-out` but not its mount point.
+// Value from the build rules of the specification.
 pub const OUT_DIR: &str = "/i3cm/out";
 /// Mount point of a volume being filled by `runner` or `assets`.
 pub const TARGET_DIR: &str = "/target";
@@ -50,7 +49,7 @@ pub const ASSETS_DIR: &str = "/i3cm/assets";
 /// Mount point of a drone's data volume.
 pub const DRONE_DATA_DIR: &str = "/data";
 /// Size of `/tmp` where the template has one, except the drone's.
-// ASSUMPTION: the specification fixes 8 MiB only for the drone; other roles get 64 MiB.
+// 64 MiB; 8 MiB in the drone (build rules of the specification).
 pub const TMP_SIZE: u64 = 64 * 1024 * 1024;
 /// Size of the drone's `/tmp`.
 pub const DRONE_TMP_SIZE: u64 = 8 * 1024 * 1024;
@@ -164,15 +163,13 @@ pub fn tmpfs_options(size: u64) -> String {
 }
 
 /// Options of `/work` in a tool container.
-// ASSUMPTION: the concept exempts `/work` from "noexec,nosuid,nodev"; we drop only `noexec`
-// (the runner executes there) and keep `nosuid,nodev`.
+// Without `noexec` (the runner executes there), with `nosuid,nodev` (build rules of the specification).
 pub fn work_tmpfs_options(size: u64) -> String {
     format!("rw,nosuid,nodev,mode=711,size={size}")
 }
 
 /// Limit of open files per role.
-// ASSUMPTION: the specification fixes `nofile` 4096 for `egress` only. We use 4096 for
-// `egress`, `relay` (same program), `kernel` and `db`, and 1024 for every other role.
+// 4096 for `egress`, `relay`, `kernel` and `db`; 1024 otherwise (build rules of the specification).
 pub fn nofile(role: Role) -> i64 {
     match role {
         Role::Egress | Role::Relay | Role::Kernel | Role::Db => 4096,
@@ -261,8 +258,7 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
         }
     };
     let class = match role {
-        // ASSUMPTION: helpers and the outbound path have a fixed class S; the specification
-        // only says the proxy accepts values from a fixed selection.
+        // Helpers and the outbound path have the fixed class S (build rules of the specification).
         Role::Pkg | Role::Secret | Role::Runner | Role::Assets | Role::Egress | Role::Relay => {
             SizeClass::S
         }
@@ -295,18 +291,18 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
             hard: nofile(role),
         }]),
         log_config: Some(log_config(state, role)),
-        // ASSUMPTION: where the runtime accepts blocks, every role carries its block (block 0
-        // for the base set); elsewhere no role sets `UsernsMode`.
+        // Where the runtime accepts blocks, every role carries its block; elsewhere no role
+        // sets `UsernsMode`.
         userns_mode: state.userns_blocks.then(|| userns_value(free.block)),
         ..HostConfig::default()
     };
     let mut mounts: Vec<Mount> = Vec::new();
-    // ASSUMPTION: tmpfs mounts go through `HostConfig.Tmpfs` with explicit options (the
-    // `Mounts` form cannot say noexec/nosuid/nodev on every runtime); `Mounts` holds volumes.
+    // tmpfs mounts go through `HostConfig.Tmpfs` with explicit options; `Mounts` holds
+    // volumes (build rules of the specification).
     let mut tmpfs: BTreeMap<String, String> = BTreeMap::new();
     // (network, aliases); the first one is also NetworkMode.
-    // ASSUMPTION: aliases in the inner network: `drone`, `egress`, `kern` (relay) and the
-    // tool's logical name; no aliases elsewhere (containers resolve by name).
+    // Aliases only in the inner network: `drone`, `egress`, `kern` (relay) and the tool's
+    // logical name (build rules of the specification).
     let mut nets: Vec<(String, Vec<String>)> = Vec::new();
     let mut ports: BTreeMap<String, Vec<PortBinding>> = BTreeMap::new();
 
@@ -418,7 +414,7 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
         }
         Role::Ui => {
             spec.user = Some(NGINX_UID.to_string());
-            // ASSUMPTION: the variable that carries the fixed upstream into the nginx template.
+            // The fixed upstream for the nginx template (build rules of the specification).
             spec.env = Some(vec![format!(
                 "I3CM_UPSTREAM={p}-basis-kernel:{KERNEL_PORT}"
             )]);
@@ -601,8 +597,7 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
 
 /// The value of the `i3cm.spec` label: SHA-256 (hex) of the rendered template with the spec
 /// label itself set to the empty string.
-// ASSUMPTION: the specification says "hash over the filled-in template" without fixing the
-// bytes; we hash the JSON body this library renders, with an empty spec label.
+// SHA-256 over the JSON body this library renders, with an empty spec label (build rules of the specification).
 pub fn spec_hash(state: &ProxyState, free: &FreeValues) -> Check<String> {
     use sha2::{Digest, Sha256};
     let mut f = free.clone();
