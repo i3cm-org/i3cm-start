@@ -62,10 +62,10 @@ pub fn unblock_all() -> io::Result<()> {
 /// Waits up to `timeout` for one of the blocked `signals`; `None` on timeout or interruption.
 pub fn wait_signal(signals: &[i32], timeout: Duration) -> Option<i32> {
     let set = set_of(signals);
-    let ts = libc::timespec {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_nsec: timeout.subsec_nanos() as libc::c_long,
-    };
+    // SAFETY: timespec is plain data; zero is a valid value.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    ts.tv_sec = timeout.as_secs() as _;
+    ts.tv_nsec = timeout.subsec_nanos() as _;
     // SAFETY: valid set and timespec; no siginfo wanted.
     let r = unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &ts) };
     (r > 0).then_some(r)

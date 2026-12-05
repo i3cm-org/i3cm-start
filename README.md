@@ -166,16 +166,22 @@ an object with a type and a history from the first line.
 
 ## Building
 
-The source is a Cargo workspace with five crates so far: `policy` (`crates/policy`), the rules
-the socket proxy applies to every runtime call; `trustcheck` (`crates/trustcheck`), the offline
-verification of signed lists (no network, no TLS); `proxyd` (`crates/proxyd`), the socket proxy
-itself (standard library only, Unix sockets); `tuf` (`crates/tuf`), the controller's TUF client;
-and `cosign` (`crates/cosign`), the check of image signatures made with a fixed key. The HTTPS
-transports of the last two sit behind the feature `https`. With a current Rust toolchain:
-`cargo build`, `cargo test --all-features`, `cargo clippy --all-features -- -D warnings` and
-`cargo fmt --check`. Besides their own signing helpers, the tests check against independent
-vectors: RFC 8032 and Wycheproof (ed25519, ECDSA P-256), an OpenSSL signature and a signature
-object written by the real `cosign` tool.
+The source is a Cargo workspace with six crates so far: `i3cm-start` (`crates/i3cm-start`), the
+one program of the image (PID 1, the roles `proxyd` and `controld`, and the commands); `policy`
+(`crates/policy`), the rules the socket proxy applies to every runtime call; `trustcheck`
+(`crates/trustcheck`), the offline verification of signed lists (no network, no TLS); `proxyd`
+(`crates/proxyd`), the socket proxy itself (standard library only, Unix sockets); `tuf`
+(`crates/tuf`), the controller's TUF client; and `cosign` (`crates/cosign`), the check of image
+signatures made with a fixed key. The HTTPS transports of the last two sit behind the feature
+`https`. With a current Rust toolchain: `cargo build`, `cargo test --all-features`, `cargo
+clippy --all-features -- -D warnings` and `cargo fmt --check`. Besides their own signing
+helpers, the tests check against independent vectors: RFC 8032 and Wycheproof (ed25519, ECDSA
+P-256), an OpenSSL signature and a signature object written by the real `cosign` tool.
+
+The image is built from `Containerfile` (`FROM scratch`, one static musl binary for
+`linux/amd64` and `linux/arm64`): `podman build -f Containerfile .` with the trust anchors
+`root.json`, `registries` and `wasm-keys` in `trust/` of the build context. A local
+`cargo build` needs no musl target.
 
 ## License
 
