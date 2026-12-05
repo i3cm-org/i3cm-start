@@ -1,0 +1,738 @@
+//! Checks of HTTP requests to the proxy: path normalization, the list of allowed endpoints,
+//! query parameters, headers and bodies.
+
+use crate::archive::{check_archive, ArchiveTarget};
+use crate::create::check_create;
+use crate::image::parse_pinned;
+use crate::json;
+use crate::names::{
+    check_label_keys, classify_network, classify_volume, parse_block, Deployment, NetworkKind,
+    VolumeKind, LABEL_BLOCK, LABEL_DEPLOYMENT, LABEL_HOST, LABEL_INSTANCE,
+};
+use crate::role::Role;
+use crate::spec::{ContainerSpec, MAX_JSON_BODY};
+use crate::state::{ContainerInfo, Mode, ProxyState, RuntimeView};
+use crate::{deny, Check, Verdict};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// The one accepted API version prefix.
+// ASSUMPTION: `v1.44`, the first version of the compatible API that accepts several networks
+// in `EndpointsConfig` at create time (the kernel needs four, and `networks/connect` is
+// closed). Podman's compatible API accepts any version prefix.
+pub const API_VERSION: &str = "v1.44";
+
+/// Path of the proxy's own operation `self_connect` (no Docker path; built by the proxy).
+pub const SELF_CONNECT_PATH: &str = "/i3cm/self-connect";
+/// Path of the proxy's own operation `take_file` (no Docker path; built by the proxy).
+pub const TAKE_FILE_PATH: &str = "/i3cm/take-file";
+
+/// Highest `tail` for logs.
+// ASSUMPTION: the specification says "limited" without a number.
+pub const MAX_LOG_TAIL: u64 = 10_000;
+/// Highest stop grace in seconds (the manifest allows `stopGrace` up to 600).
+pub const MAX_STOP_GRACE: u64 = 600;
+
+/// Headers a request may carry.
+// ASSUMPTION: the specification says "what is not listed is denied" also for headers
+// without listing any; these are the ones an HTTP/1.1 client needs.
+pub const ALLOWED_HEADERS: [&str; 7] = [
+    "host",
+    "user-agent",
+    "accept",
+    "accept-encoding",
+    "content-type",
+    "content-length",
+    "connection",
+];
+
+/// An HTTP request as the proxy received it from the control process.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// Method, upper case.
+    pub method: &'a str,
+    /// Request target: path and optional query.
+    pub target: &'a str,
+    /// Header names and values.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// Body.
+    pub body: &'a [u8],
+}
+
+/// Checks a request.
+pub fn check_request(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Verdict {
+    check(state, view, req).into()
+}
+
+type Query = BTreeMap<String, String>;
+
+fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
+    for (name, _) in req.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "x-registry-auth" || lower == "x-registry-config" {
+            return deny(
+                "header.registry_auth",
+                "registry credentials are never forwarded",
+            );
+        }
+        if !ALLOWED_HEADERS.contains(&lower.as_str()) {
+            return deny(
+                "header.not_allowed",
+                format!("header {name} is not allowed"),
+            );
+        }
+    }
+    let (path, query) = match req.target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (req.target, None),
+    };
+    let query = parse_query(query)?;
+
+    // The proxy's own operations.
+    if path == SELF_CONNECT_PATH || path == TAKE_FILE_PATH {
+        if req.method != "POST" || !query.is_empty() || !req.body.is_empty() {
+            return deny("endpoint.not_allowed", "own operations take no arguments");
+        }
+        return if path == SELF_CONNECT_PATH {
+            self_connect(state, view)
+        } else {
+            take_file(state, view)
+        };
+    }
+
+    let segs = normalize_path(path)?;
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let method = req.method;
+
+    let no_body = || -> Check {
+        if req.body.is_empty() {
+            Ok(())
+        } else {
+            deny("body.not_allowed", "this call takes no body")
+        }
+    };
+
+    match (method, segs.as_slice()) {
+        ("GET", ["_ping"] | ["version"] | ["info"]) => {
+            only_keys(&query, &[])?;
+            no_body()
+        }
+        ("GET", ["containers", "json"]) => {
+            only_keys(&query, &["all", "filters"])?;
+            no_body()
+        }
+        ("POST", ["containers", "create"]) => {
+            only_keys(&query, &["name"])?;
+            let Some(name) = query.get("name") else {
+                return deny("query.name", "a container name is required");
+            };
+            let spec = ContainerSpec::from_json(req.body)?;
+            check_create(state, view, name, &spec).map(|_| ())
+        }
+        ("GET", ["containers", id, "json"]) => {
+            only_keys(&query, &[])?;
+            no_body()?;
+            own_container(state, view, id).map(|_| ())
+        }
+        ("GET", ["containers", id, "logs"]) => {
+            only_keys(
+                &query,
+                &[
+                    "stdout",
+                    "stderr",
+                    "timestamps",
+                    "tail",
+                    "since",
+                    "until",
+                    "follow",
+                ],
+            )?;
+            no_body()?;
+            let c = own_container(state, view, id)?;
+            if query.get("follow").is_some_and(|v| !is_false(v)) {
+                return deny("logs.follow", "logs are read without follow");
+            }
+            match query.get("tail") {
+                Some(t) if t.parse::<u64>().is_ok_and(|n| n <= MAX_LOG_TAIL) => {}
+                _ => return deny("logs.limit", "logs need a numeric tail within the limit"),
+            }
+            if c.role() == Some(Role::KernelCli) && c.logs_taken {
+                return deny(
+                    "logs.once",
+                    "logs of a kernel-cli container are read only once",
+                );
+            }
+            Ok(())
+        }
+        ("GET", ["containers", id, "stats"]) => {
+            only_keys(&query, &["stream", "one-shot"])?;
+            no_body()?;
+            own_container(state, view, id)?;
+            match query.get("stream") {
+                Some(v) if is_false(v) => Ok(()),
+                _ => deny("stats.stream", "stats are read with stream=false"),
+            }
+        }
+        ("GET", ["containers", id, "top"]) => {
+            only_keys(&query, &["ps_args"])?;
+            no_body()?;
+            own_container(state, view, id)?;
+            if query.get("ps_args").map(String::as_str) != Some("-eo huser,hgroup,pid") {
+                return deny("top.args", "top only with the fixed arguments");
+            }
+            Ok(())
+        }
+        ("POST", ["containers", id, "start"]) => {
+            only_keys(&query, &[])?;
+            no_body()?;
+            let c = own_container(state, view, id)?;
+            match c.role() {
+                Some(r) if r.never_started() => deny(
+                    "start.never",
+                    format!("containers of role {r} are never started"),
+                ),
+                Some(_) => Ok(()),
+                None => deny("label.role", "container without a role"),
+            }
+        }
+        ("POST", ["containers", id, "stop"]) => {
+            only_keys(&query, &["t"])?;
+            no_body()?;
+            own_container(state, view, id)?;
+            if let Some(t) = query.get("t") {
+                if !t.parse::<u64>().is_ok_and(|n| n <= MAX_STOP_GRACE) {
+                    return deny("query.invalid", "stop grace out of range");
+                }
+            }
+            Ok(())
+        }
+        ("DELETE", ["containers", id]) => {
+            // ASSUMPTION: no `force` and no `v`: containers are stopped first, and named
+            // volumes are removed only through the volume endpoint.
+            only_keys(&query, &[])?;
+            no_body()?;
+            own_container(state, view, id).map(|_| ())
+        }
+        ("PUT", ["containers", id, "archive"]) => {
+            only_keys(&query, &["path"])?;
+            let c = own_container(state, view, id)?;
+            let target = match (c.role(), c.deployment()) {
+                (Some(Role::Pkg), Some("basis")) => ArchiveTarget::Pkg,
+                (Some(Role::Secret), Some("basis")) => ArchiveTarget::BasisSecret,
+                (Some(Role::Secret), Some(_)) => ArchiveTarget::DeploymentSecret,
+                _ => {
+                    return deny(
+                        "archive.role",
+                        "archives go only into secret and pkg helpers",
+                    )
+                }
+            };
+            if !c.never_started {
+                return deny("archive.started", "the helper must never have been started");
+            }
+            if query.get("path").map(String::as_str) != Some(target.path()) {
+                return deny("archive.path", "the archive path is fixed");
+            }
+            check_archive(state, target, req.body).map(|_| ())
+        }
+        ("GET" | "HEAD", ["containers", _, "archive"]) => deny(
+            "archive.read",
+            "reading archives is never allowed (only the proxy's own take_file)",
+        ),
+        ("POST", ["images", "create"]) => {
+            for k in query.keys() {
+                if k != "fromImage" {
+                    return deny(
+                        "query.not_allowed",
+                        format!("query parameter {k} is not allowed"),
+                    );
+                }
+            }
+            no_body()?;
+            let Some(from) = query.get("fromImage") else {
+                return deny("query.missing", "fromImage is required");
+            };
+            check_pull(state, from)
+        }
+        ("GET", ["images", "json"]) => {
+            only_keys(&query, &["all", "filters", "digests"])?;
+            no_body()
+        }
+        ("GET", ["images", rest @ .., "json"]) if !rest.is_empty() => {
+            only_keys(&query, &[])?;
+            no_body()
+        }
+        ("DELETE", ["images", rest @ ..]) if !rest.is_empty() => {
+            no_body()?;
+            only_keys(&query, &["force", "noprune"])?;
+            if query.get("force").is_some_and(|v| !is_false(v)) {
+                return deny("image.force", "images are deleted without force");
+            }
+            if query.get("noprune").is_some_and(|v| !is_false(v)) {
+                return deny("query.not_allowed", "noprune is not allowed");
+            }
+            Ok(())
+        }
+        ("POST", ["networks", "create"]) => {
+            only_keys(&query, &[])?;
+            check_network_create(state, req.body)
+        }
+        ("GET", ["networks"]) => {
+            only_keys(&query, &["filters"])?;
+            no_body()
+        }
+        ("DELETE", ["networks", id]) => {
+            only_keys(&query, &[])?;
+            no_body()?;
+            match view.network(id) {
+                Some(n) if state.owns(&n.labels) => Ok(()),
+                _ => deny(
+                    "network.foreign",
+                    "network does not belong to this instance",
+                ),
+            }
+        }
+        ("POST", ["networks", _, "connect" | "disconnect"]) => deny(
+            "network.connect",
+            "networks/connect is closed; the proxy connects only itself (self_connect)",
+        ),
+        ("POST", ["volumes", "create"]) => {
+            only_keys(&query, &[])?;
+            check_volume_create(state, req.body)
+        }
+        ("GET", ["volumes"]) => {
+            only_keys(&query, &["filters"])?;
+            no_body()
+        }
+        ("DELETE", ["volumes", name]) => {
+            only_keys(&query, &[])?;
+            no_body()?;
+            check_volume_delete(state, view, name)
+        }
+        (_, [first, ..]) => deny(
+            "endpoint.not_allowed",
+            format!("{method} /{first}/... is not an allowed call"),
+        ),
+        _ => deny("endpoint.not_allowed", "not an allowed call"),
+    }
+}
+
+fn is_false(v: &str) -> bool {
+    matches!(v, "0" | "false" | "False" | "FALSE")
+}
+
+fn only_keys(query: &Query, allowed: &[&str]) -> Check {
+    for k in query.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return deny(
+                "query.not_allowed",
+                format!("query parameter {k} is not allowed"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Splits and checks the path: exactly the version prefix, no `//`, no `.` or `..`, no
+/// percent encoding, never `/libpod/`.
+pub fn normalize_path(path: &str) -> Check<Vec<String>> {
+    if !path.starts_with('/') {
+        return deny("path.invalid", "path must be absolute");
+    }
+    if path.contains('%') {
+        return deny(
+            "path.encoded",
+            "percent encoding is not accepted in the path",
+        );
+    }
+    if path.contains('#') || path.contains('\\') {
+        return deny("path.invalid", "invalid character in path");
+    }
+    let segs: Vec<&str> = path[1..].split('/').collect();
+    if segs.iter().any(|s| s.is_empty()) {
+        return deny("path.invalid", "empty path segment (// or trailing /)");
+    }
+    if segs.iter().any(|s| *s == "." || *s == "..") {
+        return deny("path.dots", "dot segments are not accepted");
+    }
+    if segs.iter().any(|s| s.eq_ignore_ascii_case("libpod")) {
+        return deny("path.libpod", "the libpod API is closed");
+    }
+    if segs.first() != Some(&API_VERSION) {
+        return deny(
+            "path.version",
+            format!("path must start with /{API_VERSION}/"),
+        );
+    }
+    if segs.len() < 2 {
+        return deny("path.invalid", "path has no endpoint");
+    }
+    Ok(segs[1..].iter().map(|s| s.to_string()).collect())
+}
+
+/// Parses the query: `key=value` pairs, percent and `+` decoded, no duplicate keys.
+pub fn parse_query(query: Option<&str>) -> Check<Query> {
+    let mut out = Query::new();
+    let Some(q) = query else { return Ok(out) };
+    if q.is_empty() {
+        return Ok(out);
+    }
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = decode(k)?;
+        let v = decode(v)?;
+        if k.is_empty() {
+            return deny("query.invalid", "empty query key");
+        }
+        if out.insert(k.clone(), v).is_some() {
+            return deny(
+                "query.duplicate",
+                format!("query parameter {k} given twice"),
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn decode(s: &str) -> Check<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = b
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok());
+                let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+                    return deny("query.invalid", "invalid percent encoding in query");
+                };
+                out.push(v);
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    let s = String::from_utf8(out).map_err(|_| crate::Denial {
+        code: "query.invalid",
+        detail: "query is not UTF-8".into(),
+    })?;
+    if s.chars().any(char::is_control) {
+        return deny("query.invalid", "control character in query");
+    }
+    Ok(s)
+}
+
+// ASSUMPTION: `{id}` must be the exact full id or exact name of a container of this
+// instance; the proxy forwards the resolved full id, so id prefixes never reach the runtime.
+fn own_container<'v>(
+    state: &ProxyState,
+    view: &'v RuntimeView,
+    id: &str,
+) -> Check<&'v ContainerInfo> {
+    match view.container(id) {
+        Some(c) if state.owns(&c.labels) => Ok(c),
+        _ => deny(
+            "container.foreign",
+            "container does not belong to this instance",
+        ),
+    }
+}
+
+fn check_pull(state: &ProxyState, from: &str) -> Check {
+    let image = parse_pinned(from)?;
+    let Some(reg) = state.registry_for(&image.name) else {
+        return deny(
+            "image.untrusted_registry",
+            format!("{} is not under a trusted registry prefix", image.name),
+        );
+    };
+    if reg.source == crate::state::Source::Org && !state.images.iter().any(|r| r.name == image.name)
+    {
+        return deny(
+            "image.unknown",
+            "the image is not in the trusted release data",
+        );
+    }
+    Ok(())
+}
+
+fn self_connect(state: &ProxyState, view: &RuntimeView) -> Check {
+    let name = crate::names::network_name(&state.prefix(), &NetworkKind::Ctl);
+    match view.network(&name) {
+        Some(n)
+            if state.owns(&n.labels)
+                && n.internal
+                && n.labels.get(LABEL_DEPLOYMENT).map(String::as_str) == Some("basis") =>
+        {
+            Ok(())
+        }
+        _ => deny(
+            "self_connect.no_network",
+            "the internal control network does not exist",
+        ),
+    }
+}
+
+fn take_file(state: &ProxyState, view: &RuntimeView) -> Check {
+    if !state.features.cli_out {
+        return deny("take_file.unavailable", "the kernel has no result files");
+    }
+    if !view.out_file_ready {
+        return deny(
+            "take_file.empty",
+            "there is no result file to take (taken already?)",
+        );
+    }
+    Ok(())
+}
+
+fn parse_strict<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Check<T> {
+    if body.len() > MAX_JSON_BODY {
+        return deny("body.too_large", "request body exceeds 64 KiB");
+    }
+    json::check_no_duplicate_keys(body).map_err(|e| crate::Denial {
+        code: "body.invalid",
+        detail: e,
+    })?;
+    serde_json::from_slice(body).map_err(|e| crate::Denial {
+        code: "body.invalid",
+        detail: e.to_string(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+struct NetworkCreate {
+    name: String,
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    internal: Option<bool>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    check_duplicate: Option<bool>,
+    #[serde(default, rename = "EnableIPv6")]
+    enable_ipv6: Option<bool>,
+    #[serde(default, rename = "IPAM")]
+    ipam: Option<Ipam>,
+    #[serde(default)]
+    options: Option<Value>,
+    #[serde(default)]
+    attachable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+struct Ipam {
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    config: Option<Vec<IpamConfig>>,
+    #[serde(default)]
+    options: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+struct IpamConfig {
+    subnet: String,
+}
+
+fn check_object_labels(
+    state: &ProxyState,
+    labels: &Option<BTreeMap<String, String>>,
+    owner: &Deployment,
+    block_required: bool,
+) -> Check {
+    let Some(labels) = labels else {
+        return deny("label.missing", "the object carries no labels");
+    };
+    // ASSUMPTION: networks and volumes carry instance, host and deployment; volumes of a
+    // deployment also carry the block. Role and spec hash belong to containers only.
+    if block_required {
+        check_label_keys(
+            labels,
+            &[LABEL_INSTANCE, LABEL_HOST, LABEL_DEPLOYMENT, LABEL_BLOCK],
+            &[],
+        )?;
+    } else {
+        check_label_keys(labels, &[LABEL_INSTANCE, LABEL_HOST, LABEL_DEPLOYMENT], &[])?;
+    }
+    if labels[LABEL_INSTANCE] != state.instance.as_str() {
+        return deny(
+            "label.instance",
+            "the instance label names another instance",
+        );
+    }
+    if labels[LABEL_HOST] != state.host_label() {
+        return deny("label.host", "the host label does not match the host");
+    }
+    if labels[LABEL_DEPLOYMENT] != owner.as_str() {
+        return deny(
+            "label.deployment",
+            "the deployment label does not match the name",
+        );
+    }
+    if let Deployment::Id(e) = owner {
+        let Some(known) = state.block_of(e) else {
+            return deny(
+                "deployment.unknown",
+                "the deployment is not known to the proxy",
+            );
+        };
+        if block_required && labels.get(LABEL_BLOCK).and_then(|b| parse_block(b)) != Some(known) {
+            return deny(
+                "block.mismatch",
+                "the block label does not belong to this deployment",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_network_create(state: &ProxyState, body: &[u8]) -> Check {
+    let n: NetworkCreate = parse_strict(body)?;
+    let Some(kind) = classify_network(&state.prefix(), &n.name) else {
+        return deny(
+            "network.name",
+            format!("{:?} is not a network name of this instance", n.name),
+        );
+    };
+    check_object_labels(state, &n.labels, &kind.owner(), false)?;
+    if n.driver.as_deref().unwrap_or("bridge") != "bridge" {
+        return deny("network.driver", "only the bridge driver is allowed");
+    }
+    if n.options.as_ref().is_some_and(|o| !json::is_empty(o)) {
+        return deny("network.options", "driver options are not allowed");
+    }
+    if n.enable_ipv6 == Some(true) || n.attachable == Some(true) {
+        return deny(
+            "network.options",
+            "EnableIPv6 and Attachable are not allowed",
+        );
+    }
+    let _ = n.check_duplicate;
+    if n.internal.unwrap_or(false) != kind.internal() {
+        return deny(
+            "network.internal",
+            format!(
+                "network {} must {}be internal",
+                n.name,
+                if kind.internal() { "" } else { "not " }
+            ),
+        );
+    }
+    if let Some(ipam) = &n.ipam {
+        // ASSUMPTION: small subnets may be requested: default IPAM driver, private IPv4
+        // subnets from /24 to /29, nothing else.
+        if ipam.driver.as_deref().unwrap_or("default") != "default"
+            || ipam.options.as_ref().is_some_and(|o| !json::is_empty(o))
+        {
+            return deny(
+                "network.ipam",
+                "only the default IPAM driver without options",
+            );
+        }
+        for c in ipam.config.iter().flatten() {
+            if !is_private_subnet(&c.subnet) {
+                return deny("network.ipam", "subnet must be a private IPv4 /24 to /29");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_private_subnet(s: &str) -> bool {
+    let Some((addr, len)) = s.split_once('/') else {
+        return false;
+    };
+    let Ok(len) = len.parse::<u8>() else {
+        return false;
+    };
+    let Ok(ip) = addr.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    (24..=29).contains(&len) && ip.is_private()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+struct VolumeCreate {
+    name: String,
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    driver_opts: Option<Value>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+}
+
+fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check {
+    let v: VolumeCreate = parse_strict(body)?;
+    if v.driver.as_deref().unwrap_or("local") != "local" {
+        return deny("volume.driver", "only the local driver is allowed");
+    }
+    if v.driver_opts.as_ref().is_some_and(|o| !json::is_empty(o)) {
+        return deny(
+            "volume.options",
+            "driver options are never allowed (host directories)",
+        );
+    }
+    let Some(kind) = classify_volume(&state.prefix(), &v.name) else {
+        return deny(
+            "volume.name",
+            format!("{:?} is not a volume name of this instance", v.name),
+        );
+    };
+    let owner = kind.owner();
+    let block_required = matches!(owner, Deployment::Id(_));
+    check_object_labels(state, &v.labels, &owner, block_required)?;
+    match &kind {
+        VolumeKind::BasisOut if !state.features.cli_out => deny(
+            "volume.not_available",
+            "the result volume needs the kernel's --out",
+        ),
+        VolumeKind::Certs if !state.has_mode(Mode::Backend) => deny(
+            "volume.not_available",
+            "certificates exist only in a backend",
+        ),
+        VolumeKind::Assets(_) if !state.features.assets => {
+            deny("role.assets_open", "asset volumes are not decided yet")
+        }
+        // ASSUMPTION: only one backup is written at a time; the proxy records the new
+        // volume as the open one after this call.
+        VolumeKind::Backup(_) if state.backup_open.is_some() => {
+            deny("backup.open", "another backup volume is still open")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_volume_delete(state: &ProxyState, view: &RuntimeView, name: &str) -> Check {
+    let Some(v) = view.volume(name).filter(|v| state.owns(&v.labels)) else {
+        return deny("volume.foreign", "volume does not belong to this instance");
+    };
+    let Some(kind) = classify_volume(&state.prefix(), &v.name) else {
+        return deny("volume.foreign", "not a volume of this instance");
+    };
+    if kind.never_deleted() {
+        return deny(
+            "volume.protected",
+            "data, package and certificate volumes are never deleted",
+        );
+    }
+    if let VolumeKind::Backup(_) = kind {
+        if state.backup_open.as_deref() != Some(name) {
+            return deny(
+                "volume.protected",
+                "backups are never deleted, except the open one",
+            );
+        }
+    }
+    Ok(())
+}

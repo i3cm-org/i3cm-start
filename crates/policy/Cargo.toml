@@ -1,0 +1,13 @@
+[package]
+name = "policy"
+version = "0.1.0"
+description = "Rules of the i3cm-start socket proxy: which runtime calls are allowed, per role template"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

@@ -137,6 +137,12 @@ only from you, and stop instead of improvising when something is missing.
 Nothing forces the second way to its end: a wiki in i3cm can stay a wiki. Every file in it is
 an object with a type and a history from the first line.
 
+## Building
+
+The source is a Cargo workspace; so far it holds the crate `policy` (`crates/policy`), the rules
+the socket proxy applies to every runtime call. With a current Rust toolchain:
+`cargo build`, `cargo test`, `cargo clippy -- -D warnings` and `cargo fmt --check`.
+
 ## License
 
 Apache License 2.0, see `LICENSE`.
