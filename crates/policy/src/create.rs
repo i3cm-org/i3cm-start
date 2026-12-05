@@ -20,7 +20,7 @@ use crate::spec::{ContainerSpec, HostConfig};
 use crate::state::{Mode, ProxyState, RuntimeView, Source};
 use crate::template::{
     render, userns_value, FreeValues, SizeClass, VolumeChoice, ASSETS_DIR, DRONE_DATA_DIR,
-    KERNEL_PORT, OUT_DIR, RUNNER_DIR, TARGET_DIR, UI_CONTAINER_PORT,
+    KERNEL_PORT, OUT_DIR, RUNNER_DIR, TARGET_DIR, UI_CONTAINER_PORT, UNPRIVILEGED_PORT_SYSCTL,
 };
 use crate::{deny, Check, Verdict};
 use serde_json::Value;
@@ -123,7 +123,7 @@ pub fn check_create(
     let image = check_image(state, spec, role)?;
 
     // UID block.
-    check_block(state, view, &deployment, block, &hc)?;
+    check_block(state, view, &deployment, role, block, &hc)?;
 
     // Size class.
     let class = SizeClass::from_memory(hc.memory.unwrap_or(0)).ok_or_else(|| crate::Denial {
@@ -499,17 +499,29 @@ pub(crate) fn check_released<'s>(
             format!("{} is not under a trusted registry prefix", image.name),
         );
     };
-    let Some(rule) = state.image_rule(&image.name) else {
-        return deny(
-            "image.unknown",
-            format!("{} is not in a verified list", image.name),
-        );
+    let rule = match state.image_rule(&image.name, &image.digest) {
+        Ok(rule) => rule,
+        Err(false) => {
+            return deny(
+                "image.unknown",
+                format!("{} is not in a verified list", image.name),
+            )
+        }
+        Err(true) => {
+            return deny(
+                "image.digest",
+                format!(
+                    "this digest of {} is not released in a verified list",
+                    image.name
+                ),
+            )
+        }
     };
-    if !rule.digests.contains(&image.digest) {
+    if rule.source != reg.source {
         return deny(
-            "image.digest",
+            "image.untrusted_registry",
             format!(
-                "this digest of {} is not released in a verified list",
+                "{} is released by a list that does not own its registry",
                 image.name
             ),
         );
@@ -528,9 +540,8 @@ fn check_image(
     let image = parse_pinned(reference)?;
     let (reg, rule) = check_released(state, &image)?;
     let allowed = match &reg.source {
-        // ASSUMPTION: until asset volumes are decided, an image of a list of one's own never
-        // takes the role `assets` (it would run in block 0, shared with the base set and the
-        // container holding the runtime socket).
+        // Until asset volumes are decided, an image of a list of one's own never takes the
+        // role `assets`.
         Source::List(_) => role.allowed_for_own_list() && role != Role::Assets,
         Source::Org => true,
     } && rule.roles.contains(&role);
@@ -543,10 +554,24 @@ fn check_image(
     Ok(image)
 }
 
+/// Block 0 carries the base set; block 1 the fillers `runner` and `assets`.
+fn basis_block(role: Role) -> u32 {
+    match role {
+        Role::Runner | Role::Assets => FILLER_BLOCK,
+        _ => 0,
+    }
+}
+
+/// Block of the fillers `runner` and `assets` (deployment `basis`).
+pub const FILLER_BLOCK: u32 = 1;
+/// Lowest block of a deployment.
+pub const FIRST_DEPLOYMENT_BLOCK: u32 = 2;
+
 fn check_block(
     state: &ProxyState,
     view: &RuntimeView,
     deployment: &Deployment,
+    role: Role,
     block: u32,
     hc: &HostConfig,
 ) -> Check {
@@ -558,8 +583,12 @@ fn check_block(
     }
     match deployment {
         Deployment::Basis => {
-            if block != 0 {
-                return deny("block.mismatch", "the base set uses block 0");
+            let want = basis_block(role);
+            if block != want {
+                return deny(
+                    "block.mismatch",
+                    format!("role {role} of the base set uses block {want}"),
+                );
             }
         }
         Deployment::Id(e) => {
@@ -569,7 +598,7 @@ fn check_block(
                     "the deployment is not known to the proxy",
                 );
             };
-            if block == 0 || block != known {
+            if block < FIRST_DEPLOYMENT_BLOCK || block != known {
                 return deny(
                     "block.mismatch",
                     "the block does not belong to this deployment",
@@ -606,21 +635,27 @@ fn check_block(
     Ok(())
 }
 
+/// Exactly two sysctls exist: `ip_unprivileged_port_start=80` for `proxy` and `=443` for
+/// `egress`, each alone. Everything else is denied.
 fn check_sysctls(role: Role, hc: &HostConfig) -> Check {
     let Some(s) = &hc.sysctls else { return Ok(()) };
     if s.is_empty() {
         return Ok(());
     }
-    let only_the_one = s.len() == 1
-        && s.get("net.ipv4.ip_unprivileged_port_start")
-            .map(String::as_str)
-            == Some("443");
-    if role == Role::Egress && only_the_one {
+    let want = match role {
+        Role::Proxy => Some("80"),
+        Role::Egress => Some("443"),
+        _ => None,
+    };
+    let ok = want.is_some_and(|w| {
+        s.len() == 1 && s.get(UNPRIVILEGED_PORT_SYSCTL).map(String::as_str) == Some(w)
+    });
+    if ok {
         Ok(())
     } else {
         deny(
             "sysctl.not_allowed",
-            format!("sysctls are not allowed for role {role} (only the one for egress)"),
+            format!("sysctls are not allowed for role {role} (only the port sysctl for proxy and egress)"),
         )
     }
 }
@@ -702,8 +737,7 @@ const KERNEL_FREE_ENV: [&str; 4] = [
     "I3CM_TIMEZONE",
 ];
 
-// ASSUMPTION: the specification says the reverse proxy gets "the public name" as a free
-// environment value without naming the variable.
+/// The free environment value of the reverse proxy: its public name.
 const PROXY_NAME_ENV: &str = "I3CM_PUBLIC_NAME";
 
 fn check_env(

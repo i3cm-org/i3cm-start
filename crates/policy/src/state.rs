@@ -52,6 +52,20 @@ pub enum Source {
     List(String),
 }
 
+impl Source {
+    /// The source of a list by its short name (`org` is the list of i3cm-org).
+    pub fn of_list(name: &str) -> Source {
+        if name == ORG_LIST {
+            Source::Org
+        } else {
+            Source::List(name.to_string())
+        }
+    }
+}
+
+/// Short name of the list of i3cm-org.
+pub const ORG_LIST: &str = "org";
+
 /// A trusted registry prefix (canonical, ends with `/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedRegistry {
@@ -63,12 +77,9 @@ pub struct TrustedRegistry {
 
 /// An image of a verified list: the roles it may take ("the image decides the role") and the
 /// digests that are released for it.
-// ASSUMPTION: the proxy state in the specification lists trusted registry prefixes but no
-// table from image name to roles and digests, although the image must decide the role and
-// only a digest named in the signed list is released. The table is part of the proxy state;
-// it is filled from the verified lists (the control process verifies them, the proxy keeps
-// the result). Withdrawn digests are simply not listed. Images of lists of one's own need an
-// entry as well.
+///
+/// The proxy fills this table itself from lists it verified (see [`crate::trust`]); the
+/// control process never writes it. Withdrawn images are not listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRule {
     /// Canonical image name without digest.
@@ -77,6 +88,36 @@ pub struct ImageRule {
     pub roles: Vec<Role>,
     /// Released digests (64 lowercase hex digits each).
     pub digests: Vec<String>,
+    /// The list that released it.
+    pub source: Source,
+}
+
+/// A package file of a verified list: the only files `pkg` accepts besides approved
+/// development packages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageRule {
+    /// File name: `<name>-<version>.tar.gz` or `<name>-<version>.tar.gz.sig`.
+    pub file: String,
+    /// SHA-256, 64 lowercase hex digits.
+    pub sha256: String,
+    /// Length in bytes.
+    pub length: u64,
+    /// The list that released it.
+    pub source: Source,
+}
+
+/// What the proxy keeps per trusted list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListTrust {
+    /// The trusted root of the list; advanced only through a verified root chain.
+    pub root: trustcheck::TrustedRoot,
+    /// Version of the last accepted `targets` (0 before the first update).
+    pub targets_version: u64,
+    /// Expiry of the last accepted `targets`, Unix seconds (0 before the first update).
+    pub targets_expires: i64,
+    /// For a list of one's own: its module prefix from `confirm-cert` (with or without the
+    /// final `-`). `None` for the list of i3cm-org, whose prefixes come from `reserved.json`.
+    pub module_prefix: Option<String>,
 }
 
 /// A package name prefix of a trusted list.
@@ -196,11 +237,17 @@ pub struct ProxyState {
     pub invite_once: Vec<Person>,
     /// Trusted registry prefixes.
     pub registries: Vec<TrustedRegistry>,
+    /// Trusted lists by short name (`org` for the list of i3cm-org).
+    pub lists: BTreeMap<String, ListTrust>,
     /// Roles and released digests per image of the verified lists.
     pub images: Vec<ImageRule>,
+    /// Package files of the verified lists.
+    pub packages: Vec<PackageRule>,
     /// Digests of images this instance pulled and may delete again.
     pub pulled_digests: Vec<String>,
-    /// Package name prefixes of the trusted lists (i3cm-org and lists of one's own).
+    /// Module name prefixes: from `reserved.json` of i3cm-org and the prefixes of the lists of
+    /// one's own. They only block `dev-install`: a name under one of them is never a
+    /// development package.
     pub module_prefixes: Vec<ModulePrefix>,
     /// Networks and routes of the host; no subnet of the instance may overlap them.
     pub host_routes: Vec<Ipv4Net>,
@@ -218,6 +265,11 @@ pub struct ProxyState {
     pub deployments: Vec<KnownDeployment>,
     /// Optional features.
     pub features: Features,
+    /// Clock of the host, Unix seconds, read by the proxy for this decision.
+    pub now: i64,
+    /// Highest time the proxy has seen so far (clock values and accepted metadata); a clock
+    /// set back does not revive expired metadata.
+    pub highest_time: i64,
 }
 
 impl ProxyState {
@@ -279,9 +331,17 @@ impl ProxyState {
             .max_by_key(|r| r.prefix.len())
     }
 
-    /// The rule of a canonical image name.
-    pub fn image_rule(&self, name: &str) -> Option<&ImageRule> {
-        self.images.iter().find(|r| r.name == name)
+    /// The rule that releases this digest of a canonical image name; `Err(true)` if the
+    /// name is known with other digests only, `Err(false)` if the name is unknown.
+    pub fn image_rule(&self, name: &str, digest: &str) -> Result<&ImageRule, bool> {
+        let mut known = false;
+        for r in self.images.iter().filter(|r| r.name == name) {
+            known = true;
+            if r.digests.iter().any(|d| d == digest) {
+                return Ok(r);
+            }
+        }
+        Err(known)
     }
 
     /// Whether a digest is released in a verified list or was pulled by this instance.
@@ -293,26 +353,25 @@ impl ProxyState {
                 .any(|r| r.digests.iter().any(|d| d == digest))
     }
 
-    /// The trusted module prefix that covers a package name, at a `-` boundary. Prefixes of
-    /// lists of one's own that overlap a prefix of i3cm-org are ignored.
-    pub fn module_prefix_for(&self, package: &str) -> Option<&ModulePrefix> {
-        let org: Vec<String> = self
-            .module_prefixes
-            .iter()
-            .filter(|p| p.source == Source::Org)
-            .map(ModulePrefix::bounded)
-            .collect();
+    /// Whether a package name lies under any module prefix (at a `-` boundary).
+    pub fn under_module_prefix(&self, package: &str) -> bool {
         self.module_prefixes
             .iter()
             .filter(|p| !p.prefix.trim_end_matches('-').is_empty())
-            .filter(|p| {
-                p.source == Source::Org || {
-                    let b = p.bounded();
-                    !org.iter().any(|o| o.starts_with(&b) || b.starts_with(o))
-                }
-            })
-            .filter(|p| package.starts_with(&p.bounded()))
-            .max_by_key(|p| (p.source == Source::Org, p.prefix.len()))
+            .any(|p| package.starts_with(&p.bounded()))
+    }
+
+    /// The package entry with exactly this file name, SHA-256 and length.
+    pub fn package(&self, file: &str, sha256: &str, length: u64) -> Option<&PackageRule> {
+        self.packages
+            .iter()
+            .find(|p| p.file == file && p.sha256 == sha256 && p.length == length)
+    }
+
+    /// The time against which expiry is checked: the later of the host clock and the highest
+    /// time seen.
+    pub fn effective_time(&self) -> i64 {
+        self.now.max(self.highest_time)
     }
 }
 
@@ -331,6 +390,8 @@ pub struct ContainerInfo {
     pub logs_taken: bool,
     /// Address per network name.
     pub addresses: BTreeMap<String, String>,
+    /// Volume mounts: mount point → (volume name, read only).
+    pub mounts: BTreeMap<String, (String, bool)>,
 }
 
 impl ContainerInfo {

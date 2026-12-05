@@ -36,6 +36,7 @@ fn runtime(f: Forward) -> (String, String, Vec<u8>, bool) {
             target,
             body,
             filter_answer,
+            ..
         } => (method, target, body, filter_answer),
         Forward::Own(op) => panic!("expected a runtime call, got {op:?}"),
     }
@@ -228,7 +229,7 @@ fn network_and_volume_bodies_are_rebuilt() {
 fn container_names_are_forwarded_as_full_ids() {
     let s = solo_dev();
     let mut v = view(&s);
-    let id = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, 1);
+    let id = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, B);
     let (m, t, body, _) = runtime(fwd(
         &s,
         &v,
@@ -394,37 +395,25 @@ fn assets_from_an_own_list_never_run() {
     );
 }
 
-// --- F7: package prefixes
+// --- F7: module prefixes only block dev-install, at a `-` boundary
 
 #[test]
-fn package_prefix_at_a_boundary_and_tied_to_its_list() {
+fn module_prefix_at_a_boundary() {
     let mut s = solo_dev();
     s.module_prefixes.push(ModulePrefix {
         prefix: "zz".into(),
         source: Source::List("zz".into()),
     });
-    // A list prefix overlapping one of i3cm-org is ignored.
-    s.module_prefixes.push(ModulePrefix {
-        prefix: "base-mail-".into(),
-        source: Source::List("evil".into()),
-    });
-    let a = |n: &str| build_archive(n, 0o444, 0, 0, b"gz");
-    let e = check_archive(&s, ArchiveTarget::Pkg, &a("zz-crm-1.0.tar.gz")).unwrap();
-    assert_eq!(e.list, Some(Source::List("zz".into())));
+    assert!(s.under_module_prefix("zz-crm"));
+    assert!(!s.under_module_prefix("zzz"));
+    assert!(s.under_module_prefix("base-mail"));
+    assert!(!s.under_module_prefix("baseball"));
+    // A prefix alone never makes a package acceptable.
+    let a = build_archive("base-mail-1.0.tar.gz", 0o444, 0, 0, b"gz");
     assert_eq!(
-        check_archive(&s, ArchiveTarget::Pkg, &a("zzz-1.0.tar.gz"))
-            .unwrap_err()
-            .code,
+        check_archive(&s, ArchiveTarget::Pkg, &a).unwrap_err().code,
         "archive.package"
     );
-    assert_eq!(
-        check_archive(&s, ArchiveTarget::Pkg, &a("baseball-1.0.tar.gz"))
-            .unwrap_err()
-            .code,
-        "archive.package"
-    );
-    let e = check_archive(&s, ArchiveTarget::Pkg, &a("base-mail-1.0.tar.gz")).unwrap();
-    assert_eq!(e.list, Some(Source::Org));
 }
 
 // --- N1: registry precedence

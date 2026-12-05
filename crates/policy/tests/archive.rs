@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use policy::archive::{build_archive, check_archive, ArchiveTarget};
 use policy::role::Role;
-use policy::state::DevPackage;
+use policy::state::{DevPackage, PackageRule, Source};
 use sha2::{Digest, Sha256};
 
 fn setup() -> (
@@ -22,7 +22,7 @@ fn setup() -> (
         "i3cm-d0000000001-secret-0a1b2c3d",
         E,
         Role::Secret,
-        1,
+        B,
     );
     let basis = add_container(
         &mut v,
@@ -251,7 +251,7 @@ fn target_in_a_foreign_volume() {
 #[test]
 fn only_into_never_started_helpers() {
     let (s, mut v, secret, _, _) = setup();
-    let drone = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, 1);
+    let drone = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, B);
     assert_deny(
         &put(&s, &v, &drone, "/run/secrets", &token()),
         "archive.role",
@@ -277,15 +277,40 @@ fn fixed_path() {
     );
 }
 
+fn sha(content: &[u8]) -> String {
+    Sha256::digest(content)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn listed(s: &mut policy::ProxyState, file: &str, content: &[u8], source: Source) {
+    s.packages.push(PackageRule {
+        file: file.into(),
+        sha256: sha(content),
+        length: content.len() as u64,
+        source,
+    });
+}
+
 #[test]
 fn packages() {
-    let (s, v, _, _, pkg) = setup();
+    let (mut s, v, _, _, pkg) = setup();
+    listed(&mut s, "base-mail-1.2.3.tar.gz", b"gzip...", Source::Org);
+    listed(&mut s, "base-mail-1.2.3.tar.gz.sig", b"sig", Source::Org);
+    listed(
+        &mut s,
+        "acme-crm-0.1.tar.gz",
+        b"gzip...",
+        Source::List("acme".into()),
+    );
     let a = build_archive("base-mail-1.2.3.tar.gz", 0o444, 0, 0, b"gzip...");
     assert_allow(&put(&s, &v, &pkg, "/i3cm/pkg", &a));
     let sig = build_archive("base-mail-1.2.3.tar.gz.sig", 0o444, 0, 0, b"sig");
     assert_allow(&put(&s, &v, &pkg, "/i3cm/pkg", &sig));
     let own = build_archive("acme-crm-0.1.tar.gz", 0o444, 0, 0, b"gzip...");
-    assert_allow(&put(&s, &v, &pkg, "/i3cm/pkg", &own));
+    let entry = check_archive(&s, ArchiveTarget::Pkg, &own).unwrap();
+    assert_eq!(entry.list, Some(Source::List("acme".into())));
     let bad = build_archive("base-mail.zip", 0o444, 0, 0, b"x");
     assert_deny(&put(&s, &v, &pkg, "/i3cm/pkg", &bad), "archive.name");
     let big_sig = build_archive("base-mail-1.2.3.tar.gz.sig", 0o444, 0, 0, &[b'a'; 5000]);
@@ -293,6 +318,48 @@ fn packages() {
         &put(&s, &v, &pkg, "/i3cm/pkg", &big_sig),
         "archive.too_large",
     );
+}
+
+#[test]
+fn listed_package_must_match_name_hash_and_length() {
+    let (mut s, v, _, _, pkg) = setup();
+    listed(&mut s, "base-mail-1.2.3.tar.gz", b"gzip...", Source::Org);
+    // A module prefix alone no longer makes a package listed.
+    let other_version = build_archive("base-mail-1.2.4.tar.gz", 0o444, 0, 0, b"gzip...");
+    assert_deny(
+        &put(&s, &v, &pkg, "/i3cm/pkg", &other_version),
+        "archive.package",
+    );
+    let other_content = build_archive("base-mail-1.2.3.tar.gz", 0o444, 0, 0, b"gzip!!!");
+    assert_deny(
+        &put(&s, &v, &pkg, "/i3cm/pkg", &other_content),
+        "archive.package",
+    );
+    let longer = build_archive("base-mail-1.2.3.tar.gz", 0o444, 0, 0, b"gzip....");
+    assert_deny(&put(&s, &v, &pkg, "/i3cm/pkg", &longer), "archive.package");
+    // A signature needs its own entry.
+    let sig = build_archive("base-mail-1.2.3.tar.gz.sig", 0o444, 0, 0, b"sig");
+    assert_deny(&put(&s, &v, &pkg, "/i3cm/pkg", &sig), "archive.package");
+}
+
+#[test]
+fn development_package_never_under_a_module_prefix() {
+    let (mut s, v, _, _, pkg) = setup();
+    for file in ["base-crm-0.1.0.tar.gz", "acme-crm-0.1.0.tar.gz"] {
+        s.dev_packages.push(DevPackage {
+            file: file.into(),
+            sha256: sha(b"local"),
+        });
+        let a = build_archive(file, 0o444, 0, 0, b"local");
+        assert_deny(&put(&s, &v, &pkg, "/i3cm/pkg", &a), "archive.package");
+    }
+    // `baseball` is not under `base-`.
+    s.dev_packages.push(DevPackage {
+        file: "baseball-0.1.0.tar.gz".into(),
+        sha256: sha(b"local"),
+    });
+    let a = build_archive("baseball-0.1.0.tar.gz", 0o444, 0, 0, b"local");
+    assert_allow(&put(&s, &v, &pkg, "/i3cm/pkg", &a));
 }
 
 #[test]
@@ -316,4 +383,146 @@ fn development_package_needs_its_approval() {
     // Not on an instance without development, even with an approval.
     s.development = false;
     assert_deny(&put(&s, &v, &pkg, "/i3cm/pkg", &a), "archive.package");
+}
+
+// --- manifest.json closes the open backup
+
+const OPEN: &str = "i3cm-backup-20261205T180000Z";
+
+fn backup_setup(
+    read_only: bool,
+    volume: &str,
+) -> (policy::ProxyState, policy::RuntimeView, String) {
+    let mut s = solo_dev();
+    s.backup_open = Some(OPEN.into());
+    let mut v = view(&s);
+    let id = add_container(
+        &mut v,
+        &s,
+        "i3cm-basis-db-cli-0a1b2c3d",
+        "basis",
+        Role::DbCli,
+        0,
+    );
+    let c = v.containers.last_mut().unwrap();
+    c.never_started = true;
+    c.mounts
+        .insert("/backup".into(), (volume.to_string(), read_only));
+    (s, v, id)
+}
+
+fn manifest(content: &[u8]) -> Vec<u8> {
+    build_archive("manifest.json", 0o444, 999, 999, content)
+}
+
+const MANIFEST: &[u8] = br#"{"format":1,"instance":"i3cm","files":[],"complete":true}"#;
+
+#[test]
+fn manifest_into_the_open_backup_closes_it() {
+    let (s, v, id) = backup_setup(false, OPEN);
+    let req = policy::Request {
+        method: "PUT",
+        target: &format!("/v1.44/containers/{id}/archive?path=/backup"),
+        headers: &[],
+        body: &manifest(MANIFEST),
+    };
+    match policy::authorize(&s, &v, &req).unwrap() {
+        policy::Forward::Runtime { closes_backup, .. } => {
+            assert_eq!(closes_backup.as_deref(), Some(OPEN))
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn manifest_only_once_and_only_into_the_open_backup() {
+    // Already closed (no open backup).
+    let (mut s, v, id) = backup_setup(false, OPEN);
+    s.backup_open = None;
+    assert_deny(
+        &put(&s, &v, &id, "/backup", &manifest(MANIFEST)),
+        "archive.backup",
+    );
+    // The helper carries another (closed) backup.
+    let (s, v, id) = backup_setup(false, "i3cm-backup-20261204T180000Z");
+    assert_deny(
+        &put(&s, &v, &id, "/backup", &manifest(MANIFEST)),
+        "archive.backup",
+    );
+    // Read only.
+    let (s, v, id) = backup_setup(true, OPEN);
+    assert_deny(
+        &put(&s, &v, &id, "/backup", &manifest(MANIFEST)),
+        "archive.backup",
+    );
+}
+
+#[test]
+fn manifest_name_owner_mode_and_content() {
+    let (s, v, id) = backup_setup(false, OPEN);
+    assert_deny(
+        &put(&s, &v, &id, "/run/secrets", &manifest(MANIFEST)),
+        "archive.path",
+    );
+    let other = build_archive("db.dump", 0o444, 999, 999, b"x");
+    assert_deny(&put(&s, &v, &id, "/backup", &other), "archive.name");
+    let root = build_archive("manifest.json", 0o444, 0, 0, MANIFEST);
+    assert_deny(&put(&s, &v, &id, "/backup", &root), "archive.owner");
+    let writable = build_archive("manifest.json", 0o644, 999, 999, MANIFEST);
+    assert_deny(&put(&s, &v, &id, "/backup", &writable), "archive.mode");
+    for bad in [
+        &br#"{"format":1,"complete":false}"#[..],
+        br#"{"format":2,"complete":true}"#,
+        br#"{"format":1}"#,
+        br#"{"format":1,"complete":true,"complete":true}"#,
+        b"not json",
+    ] {
+        assert_deny(
+            &put(&s, &v, &id, "/backup", &manifest(bad)),
+            "archive.content",
+        );
+    }
+    let big = format!(
+        r#"{{"format":1,"complete":true,"x":"{}"}}"#,
+        "a".repeat(70_000)
+    );
+    assert_deny(
+        &put(&s, &v, &id, "/backup", &manifest(big.as_bytes())),
+        "archive.too_large",
+    );
+}
+
+#[test]
+fn manifest_needs_a_never_started_db_cli() {
+    let (s, mut v, id) = backup_setup(false, OPEN);
+    v.containers.last_mut().unwrap().never_started = false;
+    assert_deny(
+        &put(&s, &v, &id, "/backup", &manifest(MANIFEST)),
+        "archive.started",
+    );
+    // Not into a kernel-cli container.
+    let (s, mut v, _) = backup_setup(false, OPEN);
+    let k = add_container(
+        &mut v,
+        &s,
+        "i3cm-basis-kernel-cli-0a1b2c3d",
+        "basis",
+        Role::KernelCli,
+        0,
+    );
+    assert_deny(
+        &put(&s, &v, &k, "/backup", &manifest(MANIFEST)),
+        "archive.role",
+    );
+}
+
+#[test]
+fn helpers_are_never_started() {
+    let (s, v, secret, basis, pkg) = setup();
+    for id in [secret, basis, pkg] {
+        assert_deny(
+            &call(&s, &v, "POST", &format!("/v1.44/containers/{id}/start")),
+            "start.never",
+        );
+    }
 }

@@ -77,10 +77,8 @@ impl Role {
         ALL_ROLES.iter().copied().find(|r| r.as_str() == s)
     }
 
-    /// Roles that belong to the base set (`i3cm.deployment=basis`).
-    // ASSUMPTION: `runner` and `assets` fill volumes that are shared by all deployments of the
-    // instance; the specification gives them no deployment. We treat them as base-set roles
-    // (deployment `basis`, block 0).
+    /// Roles that belong to the base set (`i3cm.deployment=basis`). The fillers `runner` and
+    /// `assets` belong to it too, but run in their own UID block 1.
     pub fn allowed_in_basis(self) -> bool {
         matches!(
             self,

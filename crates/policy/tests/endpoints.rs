@@ -127,7 +127,7 @@ fn body_on_a_get() {
 fn never_allowed_calls() {
     let s = solo_dev();
     let mut v = view(&s);
-    let id = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, 1);
+    let id = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, B);
     for (m, t) in [
         ("POST", format!("/v1.44/containers/{id}/exec")),
         ("POST", format!("/v1.44/containers/{id}/attach")),
@@ -171,7 +171,7 @@ fn import_via_images_create() {
 fn networks_connect_is_closed() {
     let s = solo_dev();
     let mut v = view(&s);
-    let id = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, 1);
+    let id = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, B);
     let body = serde_json::to_vec(&json!({"Container": id})).unwrap();
     let r = call_body(&s, &v, "POST", "/v1.44/networks/i3cm-db/connect", &body);
     assert_deny(&r, "network.connect");
@@ -184,7 +184,7 @@ fn networks_connect_is_closed() {
 fn with_containers() -> (policy::ProxyState, policy::RuntimeView, Vec<String>) {
     let s = solo_dev();
     let mut v = view(&s);
-    let drone = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, 1);
+    let drone = add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, B);
     let secret = add_container(
         &mut v,
         &s,
@@ -698,7 +698,7 @@ fn create_volumes() {
         &s,
         json!({"Name": format!("i3cm-runner-{}", &DIGEST[..12]), "Labels": l}),
     ));
-    let le = serde_json::to_value(labels(&s, E, Some(1))).unwrap();
+    let le = serde_json::to_value(labels(&s, E, Some(B))).unwrap();
     assert_allow(&vol_create(
         &s,
         json!({"Name": "i3cm-d0000000001-secret", "Labels": le}),
@@ -739,7 +739,7 @@ fn create_volume_denials() {
         &vol_create(&s, json!({"Name": "i3cm-d0000000001-data", "Labels": le})),
         "label.missing",
     );
-    let wrong = serde_json::to_value(labels(&s, E, Some(2))).unwrap();
+    let wrong = serde_json::to_value(labels(&s, E, Some(B2))).unwrap();
     assert_deny(
         &vol_create(
             &s,

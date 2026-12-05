@@ -8,12 +8,15 @@ use policy::names::{
 };
 use policy::role::Role;
 use policy::state::{
-    ContainerInfo, Features, ImageRule, Ipv4Net, KnownDeployment, Mode, ModulePrefix, NetworkInfo,
-    Person, ProxyState, RuntimeKind, RuntimeView, Source, TrustedRegistry, VolumeInfo,
+    ContainerInfo, Features, ImageRule, Ipv4Net, KnownDeployment, ListTrust, Mode, ModulePrefix,
+    NetworkInfo, Person, ProxyState, RuntimeKind, RuntimeView, Source, TrustedRegistry, VolumeInfo,
 };
 use policy::template::{render_with_hash, FreeValues, SizeClass, VolumeChoice};
 use policy::{check_request, ContainerSpec, Request, Verdict};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use trustcheck::testing::{envelope, root_signed, TestKey};
+use trustcheck::TrustedRoot;
 
 pub const E: &str = "d0000000001";
 pub const E2: &str = "d0000000002";
@@ -31,6 +34,34 @@ pub const TOOL_IMAGE: &str = "docker.io/jbarlow83/ocrmypdf";
 pub const ASSETS_IMAGE: &str = "ghcr.io/i3cm-org/docling-models";
 pub const OWN_IMAGE: &str = "registry.acme.example/i3cm/mailer";
 pub const EGRESS_IP: &str = "10.89.5.2";
+/// UID block of deployment `E`.
+pub const B: u32 = 2;
+/// UID block of deployment `E2`.
+pub const B2: u32 = 3;
+/// 2026-12-05T18:00:00Z
+pub const NOW: i64 = 1_796_493_600;
+pub const FAR: &str = "2030-01-01T00:00:00Z";
+
+/// A test key generated here from a small number; never a real key.
+pub fn test_key(n: u8) -> TestKey {
+    let mut seed = [0x5au8; 32];
+    seed[0] = n;
+    TestKey::from_seed(seed)
+}
+
+/// Root key and targets key of a test list: `test_key(n)` and `test_key(n + 1)`.
+pub fn root_bytes(n: u8, version: u64) -> Vec<u8> {
+    let (rk, tk) = (test_key(n), test_key(n + 1));
+    envelope(&root_signed(version, FAR, &[&rk], &[&tk]), &[&rk])
+}
+
+pub fn trusted_root(n: u8) -> TrustedRoot {
+    TrustedRoot::from_trusted_bytes(&root_bytes(n, 1)).unwrap()
+}
+
+/// Key number of the list of i3cm-org and of the list `acme`.
+pub const ORG_KEYS: u8 = 1;
+pub const ACME_KEYS: u8 = 3;
 
 pub fn pinned(name: &str) -> String {
     format!("{name}@sha256:{DIGEST}")
@@ -54,7 +85,31 @@ pub fn named_state(instance: &str) -> ProxyState {
         name: name.to_string(),
         roles: roles.to_vec(),
         digests: vec![DIGEST.to_string()],
+        source: if name == OWN_IMAGE {
+            Source::List("acme".into())
+        } else {
+            Source::Org
+        },
     };
+    let mut lists = BTreeMap::new();
+    lists.insert(
+        "org".to_string(),
+        ListTrust {
+            root: trusted_root(ORG_KEYS),
+            targets_version: 0,
+            targets_expires: 0,
+            module_prefix: None,
+        },
+    );
+    lists.insert(
+        "acme".to_string(),
+        ListTrust {
+            root: trusted_root(ACME_KEYS),
+            targets_version: 0,
+            targets_expires: 0,
+            module_prefix: Some("acme".into()),
+        },
+    );
     ProxyState {
         instance: InstanceName::new(instance).unwrap(),
         host_id: None,
@@ -86,6 +141,8 @@ pub fn named_state(instance: &str) -> ProxyState {
                 source: Source::List("acme".into()),
             },
         ],
+        lists,
+        packages: vec![],
         images: vec![
             rule(KERNEL_IMAGE, &[Role::Kernel, Role::KernelCli, Role::Pkg]),
             rule(PG_IMAGE, &[Role::Db, Role::DbCli]),
@@ -127,14 +184,16 @@ pub fn named_state(instance: &str) -> ProxyState {
         deployments: vec![
             KnownDeployment {
                 id: did(E),
-                block: 1,
+                block: B,
             },
             KnownDeployment {
                 id: did(E2),
-                block: 2,
+                block: B2,
             },
         ],
         features: Features::default(),
+        now: NOW,
+        highest_time: NOW,
     }
 }
 
@@ -185,7 +244,7 @@ pub fn view(state: &ProxyState) -> RuntimeView {
     add_net(NetworkKind::Basis, "basis");
     add_net(NetworkKind::Ctl, "basis");
     add_net(NetworkKind::Relay, "basis");
-    for (e, _) in [(E, 1), (E2, 2)] {
+    for e in [E, E2] {
         add_net(NetworkKind::Inner(did(e)), e);
         add_net(NetworkKind::Outer(did(e)), e);
     }
@@ -210,7 +269,7 @@ pub fn view(state: &ProxyState) -> RuntimeView {
     ] {
         add_vol(k, "basis", None);
     }
-    for (e, b) in [(E, 1), (E2, 2)] {
+    for (e, b) in [(E, B), (E2, B2)] {
         add_vol(VolumeKind::DeploymentSecret(did(e)), e, Some(b));
         add_vol(VolumeKind::DeploymentData(did(e)), e, Some(b));
     }
@@ -234,6 +293,7 @@ pub fn add_container(
         never_started: role.never_started(),
         logs_taken: false,
         addresses: Default::default(),
+        mounts: Default::default(),
     });
     id
 }
@@ -247,7 +307,7 @@ pub fn view_with_egress(state: &ProxyState) -> RuntimeView {
         &format!("{}-{E}-egress", state.prefix()),
         E,
         Role::Egress,
-        1,
+        B,
     );
     let inner = format!("{}-{E}-innen", state.prefix());
     v.containers
@@ -284,7 +344,7 @@ pub fn free(state: &ProxyState, role: Role) -> (String, FreeValues) {
     };
     let dep = |r: Role| FreeValues {
         deployment: Deployment::Id(did(E)),
-        block: 1,
+        block: B,
         class: SizeClass::S,
         ..basis(r)
     };
@@ -369,6 +429,7 @@ pub fn free(state: &ProxyState, role: Role) -> (String, FreeValues) {
             FreeValues {
                 image: pinned(RUNNER_IMAGE),
                 class: SizeClass::S,
+                block: 1,
                 volumes: vec![VolumeChoice {
                     source: format!("{p}-runner-{}", &DIGEST[..12]),
                     target: "/target".into(),
@@ -381,6 +442,7 @@ pub fn free(state: &ProxyState, role: Role) -> (String, FreeValues) {
             FreeValues {
                 image: pinned(ASSETS_IMAGE),
                 class: SizeClass::S,
+                block: 1,
                 volumes: vec![VolumeChoice {
                     source: format!("{p}-assets-{}", &DIGEST[..12]),
                     target: "/target".into(),

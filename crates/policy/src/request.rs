@@ -12,15 +12,15 @@ use crate::names::{
 use crate::role::Role;
 use crate::spec::{ContainerSpec, MAX_JSON_BODY};
 use crate::state::{ContainerInfo, Mode, ProxyState, RuntimeView};
+use crate::trust::{check_trust_update, TrustUpdate, TRUST_UPDATE_PATH};
 use crate::{deny, Check, Verdict};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// The one accepted API version prefix.
-// ASSUMPTION: `v1.44`, the first version of the compatible API that accepts several networks
-// in `EndpointsConfig` at create time (the kernel needs four, and `networks/connect` is
-// closed). Podman's compatible API accepts any version prefix.
+/// The one accepted API version prefix: `v1.44`, the first version of the compatible API that
+/// accepts several networks in `EndpointsConfig` at create time (the kernel needs four, and
+/// `networks/connect` is closed). Podman's compatible API accepts any version prefix.
 pub const API_VERSION: &str = "v1.44";
 
 /// Path of the proxy's own operation `self_connect` (no Docker path; built by the proxy).
@@ -82,16 +82,21 @@ pub enum Forward {
         /// the instance label (see [`ProxyState::owns`]), in addition to the label filter
         /// set in `target`.
         filter_answer: bool,
+        /// After a successful answer, the proxy clears `backupOpen` (this call wrote
+        /// `manifest.json` into the named backup volume; one way, never undone).
+        closes_backup: Option<String>,
     },
 }
 
 /// The proxy's own operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnOperation {
     /// Connect the proxy's own container to `P-ctl`.
     SelfConnect,
     /// Read the one result file from `P-basis-out` once.
     TakeFile,
+    /// Take over a verified list; apply with [`ProxyState::apply_trust_update`].
+    TrustUpdate(Box<TrustUpdate>),
 }
 
 /// Checks a request.
@@ -139,6 +144,16 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
             take_file(state, view).map(|_| Forward::Own(OwnOperation::TakeFile))
         };
     }
+    if path == TRUST_UPDATE_PATH {
+        if req.method != "POST" || !query.is_empty() {
+            return deny(
+                "endpoint.not_allowed",
+                "trust-update is a POST without query",
+            );
+        }
+        return check_trust_update(state, req.body)
+            .map(|u| Forward::Own(OwnOperation::TrustUpdate(Box::new(u))));
+    }
 
     let segs = normalize_path(path)?;
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
@@ -148,6 +163,7 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
     let mut segs_out: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
     let mut query_out = query.clone();
     let mut filter_answer = false;
+    let mut closes_backup: Option<String> = None;
     let instance_filter = || -> String {
         // ASSUMPTION: list calls get exactly this filter; a filter the caller sent is
         // replaced, never merged or passed through.
@@ -274,10 +290,11 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
                 (Some(Role::Pkg), Some("basis")) => ArchiveTarget::Pkg,
                 (Some(Role::Secret), Some("basis")) => ArchiveTarget::BasisSecret,
                 (Some(Role::Secret), Some(_)) => ArchiveTarget::DeploymentSecret,
+                (Some(Role::DbCli), Some("basis")) => ArchiveTarget::BackupManifest,
                 _ => {
                     return deny(
                         "archive.role",
-                        "archives go only into secret and pkg helpers",
+                        "archives go only into secret, pkg and db-cli helpers",
                     )
                 }
             };
@@ -286,6 +303,19 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
             }
             if query.get("path").map(String::as_str) != Some(target.path()) {
                 return deny("archive.path", "the archive path is fixed");
+            }
+            if target == ArchiveTarget::BackupManifest {
+                // Only into the open backup volume, mounted writable at the backup path.
+                let Some(open) = &state.backup_open else {
+                    return deny("archive.backup", "no backup is open");
+                };
+                if c.mounts.get(target.path()) != Some(&(open.clone(), false)) {
+                    return deny(
+                        "archive.backup",
+                        "the helper does not carry the open backup volume writable",
+                    );
+                }
+                closes_backup = Some(open.clone());
             }
             body_out = check_archive(state, target, req.body)?.archive;
             Ok(())
@@ -402,6 +432,7 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
         target,
         body: body_out,
         filter_answer,
+        closes_backup,
     })
 }
 

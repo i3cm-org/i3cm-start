@@ -129,7 +129,7 @@ fn x1_no_instance_creates_into_the_other() {
 #[test]
 fn x1_same_block_in_two_instances_is_refused() {
     let (t1, t2, mut v, _) = two_instances();
-    add_container(&mut v, &t2, "i3cm-t2-d0000000001-drone", E, Role::Drone, 1);
+    add_container(&mut v, &t2, "i3cm-t2-d0000000001-drone", E, Role::Drone, B);
     let (name, body) = valid(&t1, Role::Drone);
     assert_deny(&create(&t1, &v, &name, &body), "block.in_use");
     // Block 0 is shared by the base sets of all instances.

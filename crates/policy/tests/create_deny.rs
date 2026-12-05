@@ -592,7 +592,7 @@ fn userns_of_another_block() {
         set(
             b,
             "/HostConfig/UsernsMode",
-            json!(policy::template::userns_value(2)),
+            json!(policy::template::userns_value(B2)),
         )
     });
 }
@@ -640,7 +640,7 @@ fn no_tool_without_blocks() {
 #[test]
 fn block_label_of_another_deployment() {
     deny_after(Role::Drone, "block.mismatch", |b| {
-        set(b, "/Labels/i3cm.block", json!("2"))
+        set(b, "/Labels/i3cm.block", json!(B2.to_string()))
     });
 }
 
@@ -671,7 +671,7 @@ fn block_in_use_by_another_instance() {
         "i3cm-t2-d0000000009-drone",
         "d0000000009",
         Role::Drone,
-        1,
+        B,
     );
     let (name, body) = valid(&s, Role::Drone);
     assert_deny(&create(&s, &v, &name, &body), "block.in_use");
@@ -1199,7 +1199,7 @@ fn runner_fills_a_volume_of_another_digest() {
 fn second_drone_in_a_deployment() {
     let s = solo_dev();
     let mut v = view(&s);
-    add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, 1);
+    add_container(&mut v, &s, "i3cm-d0000000001-drone", E, Role::Drone, B);
     let (name, body) = valid(&s, Role::Drone);
     assert_deny(&create(&s, &v, &name, &body), "role.exists");
 }
@@ -1317,4 +1317,127 @@ fn create_without_name() {
         &call_body(&s, &view(&s), "POST", "/v1.44/containers/create", &bytes),
         "query.name",
     );
+}
+
+// --- Proxy: port sysctl instead of a capability; blocks of fillers and deployments
+
+fn deny_backend(role: Role, code: &str, f: impl FnOnce(&mut Value)) {
+    let s = backend();
+    let (name, mut body) = valid(&s, role);
+    f(&mut body);
+    assert_deny(&create(&s, &view(&s), &name, &body), code);
+}
+
+#[test]
+fn proxy_with_net_bind_service() {
+    deny_backend(Role::Proxy, "template.mismatch", |b| {
+        set(b, "/HostConfig/CapAdd", json!(["NET_BIND_SERVICE"]))
+    });
+}
+
+#[test]
+fn proxy_as_root() {
+    deny_backend(Role::Proxy, "template.mismatch", |b| {
+        set(b, "/User", json!("0"))
+    });
+}
+
+#[test]
+fn proxy_with_the_egress_value() {
+    deny_backend(Role::Proxy, "sysctl.not_allowed", |b| {
+        set(
+            b,
+            "/HostConfig/Sysctls/net.ipv4.ip_unprivileged_port_start",
+            json!("443"),
+        )
+    });
+}
+
+#[test]
+fn proxy_with_port_start_zero() {
+    deny_backend(Role::Proxy, "sysctl.not_allowed", |b| {
+        set(
+            b,
+            "/HostConfig/Sysctls/net.ipv4.ip_unprivileged_port_start",
+            json!("0"),
+        )
+    });
+}
+
+#[test]
+fn proxy_without_the_sysctl() {
+    deny_backend(Role::Proxy, "template.mismatch", |b| {
+        set(b, "/HostConfig/Sysctls", json!({}))
+    });
+}
+
+#[test]
+fn proxy_certs_elsewhere() {
+    deny_backend(Role::Proxy, "template.mismatch", |b| {
+        set(b, "/HostConfig/Mounts/0/Target", json!("/data"))
+    });
+}
+
+#[test]
+fn egress_with_the_proxy_value() {
+    deny_after(Role::Egress, "sysctl.not_allowed", |b| {
+        set(
+            b,
+            "/HostConfig/Sysctls/net.ipv4.ip_unprivileged_port_start",
+            json!("80"),
+        )
+    });
+}
+
+#[test]
+fn kernel_with_the_port_sysctl() {
+    deny_after(Role::Kernel, "sysctl.not_allowed", |b| {
+        set(
+            b,
+            "/HostConfig/Sysctls",
+            json!({"net.ipv4.ip_unprivileged_port_start": "80"}),
+        )
+    });
+}
+
+#[test]
+fn runner_in_block_zero() {
+    deny_after(Role::Runner, "block.mismatch", |b| {
+        set(b, "/Labels/i3cm.block", json!("0"))
+    });
+}
+
+#[test]
+fn db_in_block_of_the_fillers() {
+    deny_after(Role::Db, "block.mismatch", |b| {
+        set(b, "/Labels/i3cm.block", json!("1"))
+    });
+}
+
+#[test]
+fn deployment_in_block_of_the_fillers() {
+    let mut s = solo_dev();
+    s.deployments[0].block = 1;
+    let (name, mut f) = free(&s, Role::Drone);
+    f.block = 1;
+    let body = render_value(&s, &f);
+    assert_deny(&create(&s, &view(&s), &name, &body), "block.mismatch");
+}
+
+#[test]
+fn runner_userns_of_the_base_set() {
+    deny_after(Role::Runner, "userns.mismatch", |b| {
+        set(
+            b,
+            "/HostConfig/UsernsMode",
+            json!(policy::template::userns_value(0)),
+        )
+    });
+}
+
+#[test]
+fn podman_log_with_max_file() {
+    deny_after(Role::Drone, "template.mismatch", |b| {
+        set(b, "/HostConfig/LogConfig/Config/max-file", json!("3"))
+    });
 }

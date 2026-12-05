@@ -1,11 +1,13 @@
-//! Archives for `PUT /containers/{id}/archive` into never started helpers (`secret`, `pkg`).
+//! Archives for `PUT /containers/{id}/archive` into never started helpers: `secret`, `pkg`,
+//! and `db-cli` for the one `manifest.json` that closes a backup.
 //!
 //! An archive holds exactly one regular file in ustar format, with a name from a fixed list,
 //! no path, a fixed owner and mode and no setuid bits. Everything else is denied: links,
 //! devices, directories, extended headers, a second entry, trailing data.
 
+use crate::json;
 use crate::names::{is_lower_hex, split_package_file};
-use crate::state::ProxyState;
+use crate::state::{ProxyState, Source};
 use crate::template::{POSTGRES_UID, SERVICE_UID};
 use crate::{deny, Check};
 use sha2::{Digest, Sha256};
@@ -20,6 +22,10 @@ pub const MAX_PACKAGE_FILE: u64 = 256 * 1024 * 1024;
 pub const MAX_SIGNATURE_FILE: u64 = 4 * 1024;
 /// Name of the trusted keys file; its content is written by the proxy, never by the caller.
 pub const TRUSTED_KEYS: &str = "trusted-keys";
+/// Name of the manifest that closes a backup.
+pub const BACKUP_MANIFEST: &str = "manifest.json";
+/// Largest backup manifest (64 KiB).
+pub const MAX_MANIFEST_FILE: u64 = 64 * 1024;
 
 /// Where an archive goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +36,8 @@ pub enum ArchiveTarget {
     BasisSecret,
     /// `pkg` helper: `P_pkg` at `/i3cm/pkg`.
     Pkg,
+    /// `db-cli` helper carrying the open backup volume at `/backup`: `manifest.json` only.
+    BackupManifest,
 }
 
 impl ArchiveTarget {
@@ -38,6 +46,7 @@ impl ArchiveTarget {
         match self {
             ArchiveTarget::DeploymentSecret | ArchiveTarget::BasisSecret => "/run/secrets",
             ArchiveTarget::Pkg => "/i3cm/pkg",
+            ArchiveTarget::BackupManifest => crate::commands::BACKUP_DIR,
         }
     }
 
@@ -66,8 +75,8 @@ pub struct ArchiveEntry {
     pub size: u64,
     /// `true` for `trusted-keys`: the caller sent no content and the proxy writes it.
     pub proxy_fills: bool,
-    /// For a package file: the list whose module prefix covers it (`None` for an approved
-    /// development package and for other files).
+    /// For a package file: the list that released it (`None` for an approved development
+    /// package and for other files).
     pub list: Option<crate::state::Source>,
     /// The archive rebuilt from the checked entry; the proxy forwards this, never the
     /// caller's bytes.
@@ -139,6 +148,14 @@ fn file_rule(_state: &ProxyState, target: ArchiveTarget, name: &str) -> Check<(u
                 format!("{name:?} is not an allowed package file"),
             )
         }
+        // The dumps are written by `db-cli`, which runs as the PostgreSQL user.
+        ArchiveTarget::BackupManifest => match name {
+            BACKUP_MANIFEST => Ok((POSTGRES_UID, 0o444, MAX_MANIFEST_FILE)),
+            _ => deny(
+                "archive.name",
+                format!("{name:?}: only manifest.json goes into a backup"),
+            ),
+        },
     }
 }
 
@@ -287,14 +304,7 @@ pub fn check_archive(
         );
     }
 
-    check_content(state, target, name, content)?;
-    let list = if target == ArchiveTarget::Pkg {
-        split_package_file(name.strip_suffix(".sig").unwrap_or(name))
-            .and_then(|(pkg, _)| state.module_prefix_for(pkg))
-            .map(|p| p.source.clone())
-    } else {
-        None
-    };
+    let list = check_content(state, target, name, content)?;
     Ok(ArchiveEntry {
         name: name.to_string(),
         mode,
@@ -307,7 +317,13 @@ pub fn check_archive(
     })
 }
 
-fn check_content(state: &ProxyState, target: ArchiveTarget, name: &str, content: &[u8]) -> Check {
+/// Checks the content; for a package file returns the list that released it.
+fn check_content(
+    state: &ProxyState,
+    target: ArchiveTarget,
+    name: &str,
+    content: &[u8],
+) -> Check<Option<Source>> {
     match (target, name) {
         (ArchiveTarget::BasisSecret, "db-password") => {
             if content.len() != 32 || !content.iter().all(u8::is_ascii_alphanumeric) {
@@ -338,40 +354,62 @@ fn check_content(state: &ProxyState, target: ArchiveTarget, name: &str, content:
                 );
             }
         }
-        (ArchiveTarget::Pkg, n) if n.ends_with(".tar.gz") => check_package(state, n, content)?,
+        (ArchiveTarget::Pkg, n) if n != TRUSTED_KEYS => return check_package(state, n, content),
+        (ArchiveTarget::BackupManifest, _) => check_manifest(content)?,
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
-/// A package file is accepted when its name is under a trusted module prefix, or, on a
-/// development instance, when a one-time approval names this file with this SHA-256.
-// ASSUMPTION: the proxy cannot see the signed list; it tells listed packages from
-// development packages by the module prefixes of trusted lists (at a `-` boundary).
-fn check_package(state: &ProxyState, file: &str, content: &[u8]) -> Check {
-    let Some((name, _)) = split_package_file(file) else {
-        return deny(
-            "archive.name",
-            "package file must be <name>-<version>.tar.gz",
-        );
-    };
-    if state.module_prefix_for(name).is_some() {
-        return Ok(());
+/// `manifest.json`: strict JSON object with `format: 1` and `complete: true`. The checksums
+/// inside come from `db-cli`; the proxy does not check them.
+fn check_manifest(content: &[u8]) -> Check {
+    json::check_no_duplicate_keys(content).map_err(|e| crate::Denial {
+        code: "archive.content",
+        detail: format!("manifest.json: {e}"),
+    })?;
+    let v: serde_json::Value = serde_json::from_slice(content).map_err(|e| crate::Denial {
+        code: "archive.content",
+        detail: format!("manifest.json: {e}"),
+    })?;
+    let ok = v.get("format").and_then(serde_json::Value::as_u64) == Some(1)
+        && v.get("complete").and_then(serde_json::Value::as_bool) == Some(true);
+    if ok {
+        Ok(())
+    } else {
+        deny(
+            "archive.content",
+            "manifest.json needs format 1 and complete true",
+        )
     }
-    if state.development {
-        let digest = Sha256::digest(content);
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if state
-            .dev_packages
-            .iter()
-            .any(|d| d.file == file && d.sha256 == hex)
-        {
-            return Ok(());
+}
+
+/// A package file (or its signature) is accepted when a verified list names exactly this
+/// file with this SHA-256 and length. Otherwise, on a development instance only, an unsigned
+/// package file is accepted when a one-time approval names it with its SHA-256 and its name
+/// lies under no module prefix.
+fn check_package(state: &ProxyState, file: &str, content: &[u8]) -> Check<Option<Source>> {
+    let hex: String = Sha256::digest(content)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let Some(p) = state.package(file, &hex, content.len() as u64) {
+        return Ok(Some(p.source.clone()));
+    }
+    if state.development && !file.ends_with(".sig") {
+        if let Some((name, _)) = split_package_file(file) {
+            let approved = state
+                .dev_packages
+                .iter()
+                .any(|d| d.file == file && d.sha256 == hex);
+            if approved && !state.under_module_prefix(name) {
+                return Ok(None);
+            }
         }
     }
     deny(
         "archive.package",
-        "package is neither under a trusted module prefix nor approved with dev-install",
+        "file is neither a package of a verified list (name, SHA-256, length) nor an approved development package",
     )
 }
 

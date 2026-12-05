@@ -353,7 +353,7 @@ fn golden_drone_template() {
         "Cmd": ["--server", "http://kern:8480", "--token-file", "/run/secrets/token"],
         "Image": pinned(DRONE_IMAGE),
         "Labels": {
-            "i3cm.block": "1", "i3cm.deployment": E, "i3cm.host": "", "i3cm.instance": "i3cm",
+            "i3cm.block": "2", "i3cm.deployment": E, "i3cm.host": "", "i3cm.instance": "i3cm",
             "i3cm.role": "drone",
             "i3cm.spec": policy::template::spec_hash(&s, &free(&s, Role::Drone).1).unwrap()
         },
@@ -372,12 +372,100 @@ fn golden_drone_template() {
             "ReadonlyRootfs": true,
             "SecurityOpt": ["no-new-privileges"],
             "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=8388608"},
-            "UsernsMode": "auto:size=65536,uidmapping=0:65537:65536,gidmapping=0:65537:65536",
+            "UsernsMode": "auto:size=65536,uidmapping=0:131073:65536,gidmapping=0:131073:65536",
             "Memory": 134217728, "MemorySwap": 134217728, "NanoCpus": 500000000, "PidsLimit": 128,
             "Ulimits": [{"Name": "nofile", "Soft": 1024, "Hard": 1024}],
-            "LogConfig": {"Type": "k8s-file", "Config": {"max-file": "3", "max-size": "10m"}}
+            "LogConfig": {"Type": "k8s-file", "Config": {"max-size": "10m"}}
         },
         "NetworkingConfig": {"EndpointsConfig": {"i3cm-d0000000001-innen": {"Aliases": ["drone"]}}}
     });
     assert_eq!(body, expected);
+}
+
+// --- Round of fixes from the build: proxy, helpers, blocks, logs
+
+#[test]
+fn proxy_runs_unprivileged_with_the_port_sysctl() {
+    let s = backend();
+    let (name, body) = valid(&s, Role::Proxy);
+    assert_eq!(body["User"], "10001");
+    assert!(body["HostConfig"].get("CapAdd").is_none());
+    assert_eq!(body["HostConfig"]["CapDrop"], json!(["ALL"]));
+    assert_eq!(
+        body["HostConfig"]["Sysctls"],
+        json!({"net.ipv4.ip_unprivileged_port_start": "80"})
+    );
+    assert_eq!(body["HostConfig"]["Mounts"][0]["Target"], "/certs");
+    assert_eq!(body["HostConfig"]["Mounts"][0]["Source"], "i3cm_certs");
+    let env: Vec<&str> = body["Env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(env.contains(&"XDG_DATA_HOME=/certs"));
+    assert!(env.contains(&"XDG_CONFIG_HOME=/tmp"));
+    assert!(env.contains(&"I3CM_PUBLIC_NAME=i3cm.example.org"));
+    // Published on all interfaces of the host.
+    assert!(body["HostConfig"]["PortBindings"]["80/tcp"][0]
+        .get("HostIp")
+        .is_none());
+    assert_allow(&create(&s, &view(&s), &name, &body));
+}
+
+#[test]
+fn helper_entry_points() {
+    let s = solo_dev();
+    let (_, pkg) = valid(&s, Role::Pkg);
+    assert_eq!(pkg["Entrypoint"], json!(["i3cm-server"]));
+    assert!(pkg.get("Cmd").is_none());
+    let (_, secret) = valid(&s, Role::Secret);
+    assert_eq!(secret["Entrypoint"], json!(["/i3cm/i3cm-egress"]));
+    assert!(secret.get("Cmd").is_none());
+    let (_, runner) = valid(&s, Role::Runner);
+    assert_eq!(runner["Entrypoint"], json!(["/i3cm/i3cm-runner"]));
+    assert_eq!(runner["Cmd"], json!(["install", "/target"]));
+}
+
+#[test]
+fn fillers_run_in_block_one() {
+    let mut s = solo_dev();
+    s.features.assets = true;
+    for role in [Role::Runner, Role::Assets] {
+        let (name, body) = valid(&s, role);
+        assert_eq!(body["Labels"]["i3cm.block"], "1");
+        assert_eq!(
+            body["HostConfig"]["UsernsMode"],
+            policy::template::userns_value(1)
+        );
+        assert_allow(&create(&s, &view(&s), &name, &body));
+    }
+}
+
+#[test]
+fn log_options_per_runtime() {
+    let mut s = solo_dev();
+    let (_, podman) = valid(&s, Role::Drone);
+    assert_eq!(
+        podman["HostConfig"]["LogConfig"],
+        json!({"Type": "k8s-file", "Config": {"max-size": "10m"}})
+    );
+    let (_, podman_cli) = valid(&s, Role::DbCli);
+    assert_eq!(
+        podman_cli["HostConfig"]["LogConfig"],
+        json!({"Type": "k8s-file", "Config": {"max-size": "64k"}})
+    );
+    s.runtime = RuntimeKind::Docker;
+    s.userns_blocks = false;
+    let (name, docker) = valid(&s, Role::Db);
+    assert_eq!(
+        docker["HostConfig"]["LogConfig"],
+        json!({"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}})
+    );
+    assert_allow(&create(&s, &view(&s), &name, &docker));
+    let (_, docker_cli) = valid(&s, Role::KernelCli);
+    assert_eq!(
+        docker_cli["HostConfig"]["LogConfig"],
+        json!({"Type": "json-file", "Config": {"max-size": "64k", "max-file": "1"}})
+    );
 }

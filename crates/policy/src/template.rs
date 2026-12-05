@@ -32,6 +32,12 @@ pub const UI_CONTAINER_PORT: u16 = 8080;
 pub const KERNEL_PORT: u16 = 8480;
 /// Mount point of the secret volume.
 pub const SECRETS_DIR: &str = "/run/secrets";
+/// Mount point of the certificate volume of the reverse proxy.
+pub const CERTS_DIR: &str = "/certs";
+/// Fixed environment of the reverse proxy.
+pub const PROXY_FIXED_ENV: [&str; 2] = ["XDG_DATA_HOME=/certs", "XDG_CONFIG_HOME=/tmp"];
+/// The one sysctl the proxy accepts: `80` for `proxy`, `443` for `egress`.
+pub const UNPRIVILEGED_PORT_SYSCTL: &str = "net.ipv4.ip_unprivileged_port_start";
 /// Mount point of the result volume of the kernel command line.
 // ASSUMPTION: the specification names the volume `P-basis-out` but not its mount point.
 pub const OUT_DIR: &str = "/i3cm/out";
@@ -174,17 +180,19 @@ pub fn nofile(role: Role) -> i64 {
     }
 }
 
-/// The log configuration of a role on the given runtime.
-// ASSUMPTION: option names `max-size` and `max-file` as both runtimes accept them through
-// the compatible API; one-shot roles keep one file of 64 KiB.
+/// The log configuration of a role on the given runtime: Docker keeps `max-file` files of
+/// `max-size`; Podman's `k8s-file` knows no number of files (it keeps the current file and at
+/// most one rotated one), so only `max-size` is set there.
 pub fn log_config(state: &ProxyState, role: Role) -> LogConfig {
     let mut cfg = BTreeMap::new();
-    if role.small_log() {
-        cfg.insert("max-size".to_string(), "64k".to_string());
-        cfg.insert("max-file".to_string(), "1".to_string());
+    let (size, files) = if role.small_log() {
+        ("64k", "1")
     } else {
-        cfg.insert("max-size".to_string(), "10m".to_string());
-        cfg.insert("max-file".to_string(), "3".to_string());
+        ("10m", "3")
+    };
+    cfg.insert("max-size".to_string(), size.to_string());
+    if state.runtime == crate::state::RuntimeKind::Docker {
+        cfg.insert("max-file".to_string(), files.to_string());
     }
     LogConfig {
         r#type: Some(state.runtime.log_driver().to_string()),
@@ -361,13 +369,16 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
             let Some(public) = &state.public_name else {
                 return deny("role.not_in_mode", "proxy needs a public name");
             };
-            // ASSUMPTION: the reverse proxy runs as root inside its user namespace with the
-            // single capability NET_BIND_SERVICE to bind 80 and 443; the specification fixes
-            // neither user nor how it binds ports below 1024.
-            spec.user = Some("0".into());
-            hc.cap_add = Some(vec!["NET_BIND_SERVICE".into()]);
+            // Runs as 10001 without capabilities; binds 80 and 443 through the network sysctl
+            // in its own network namespace.
+            spec.user = Some(SERVICE_UID.to_string());
+            hc.sysctls = Some(
+                [(UNPRIVILEGED_PORT_SYSCTL.to_string(), "80".to_string())]
+                    .into_iter()
+                    .collect(),
+            );
             // ASSUMPTION: command line of the official Caddy image; ACME address and own
-            // certificate are not modelled yet.
+            // certificate are open until the reverse proxy is built.
             spec.cmd = Some(vec![
                 "caddy".into(),
                 "reverse-proxy".into(),
@@ -376,9 +387,10 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
                 "--to".into(),
                 format!("{p}-basis-kernel:{KERNEL_PORT}"),
             ]);
-            spec.env = Some(free.env.clone());
-            mounts.push(vol(volume(VolumeKind::Certs), "/data", false));
-            tmpfs.insert("/config".into(), tmpfs_options(TMP_SIZE));
+            let mut env = free.env.clone();
+            env.extend(PROXY_FIXED_ENV.iter().map(|s| s.to_string()));
+            spec.env = Some(env);
+            mounts.push(vol(volume(VolumeKind::Certs), CERTS_DIR, false));
             tmpfs.insert("/tmp".into(), tmpfs_options(TMP_SIZE));
             nets.push((net(NetworkKind::Basis), vec![]));
             spec.exposed_ports = Some(
@@ -452,14 +464,16 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
             nets.push((net(NetworkKind::Db), vec![]));
         }
         Role::Pkg => {
+            // Never started; the entry point only exists because the runtimes refuse a
+            // container without a command.
             spec.user = Some(SERVICE_UID.to_string());
+            spec.entrypoint = Some(vec!["i3cm-server".into()]);
             mounts.push(vol(volume(VolumeKind::Pkg), PKG_DIR, false));
         }
         Role::Secret => {
             spec.user = Some(SERVICE_UID.to_string());
-            // ASSUMPTION: the helper is never started, but the compatible API refuses to
-            // create a container without a command; the drone program is named for that.
-            spec.entrypoint = Some(vec!["/i3cm/i3cm-drone".into()]);
+            // Never started; `i3cm-egress` without arguments ends at once and opens nothing.
+            spec.entrypoint = Some(vec!["/i3cm/i3cm-egress".into()]);
             let source = match &e {
                 Some(e) => volume(VolumeKind::DeploymentSecret(e.clone())),
                 None => volume(VolumeKind::BasisSecret),
@@ -469,8 +483,7 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
         Role::Runner | Role::Assets => {
             spec.user = Some(SERVICE_UID.to_string());
             if role == Role::Runner {
-                // ASSUMPTION: program name inside the runner image.
-                spec.entrypoint = Some(vec!["i3cm-runner".into()]);
+                spec.entrypoint = Some(vec!["/i3cm/i3cm-runner".into()]);
                 spec.cmd = Some(vec!["install".into(), TARGET_DIR.into()]);
             }
             let Some(t) = choice(free, TARGET_DIR) else {
@@ -534,12 +547,9 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
             spec.entrypoint = Some(vec!["/i3cm/i3cm-egress".into()]);
             spec.cmd = Some(free.cmd.clone());
             hc.sysctls = Some(
-                [(
-                    "net.ipv4.ip_unprivileged_port_start".to_string(),
-                    "443".to_string(),
-                )]
-                .into_iter()
-                .collect(),
+                [(UNPRIVILEGED_PORT_SYSCTL.to_string(), "443".to_string())]
+                    .into_iter()
+                    .collect(),
             );
             nets.push((net(NetworkKind::Inner(e.clone())), vec!["egress".into()]));
             nets.push((net(NetworkKind::Outer(e)), vec![]));

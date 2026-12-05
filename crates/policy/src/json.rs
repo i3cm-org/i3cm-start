@@ -1,71 +1,10 @@
 //! Strict JSON helpers: duplicate keys, empty values, structural comparison.
 
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::collections::HashSet;
-use std::fmt;
 
 /// Fails on a duplicate key in any object of the document.
 pub(crate) fn check_no_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
-    serde_json::from_slice::<NoDup>(bytes)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-struct NoDup;
-
-impl<'de> Deserialize<'de> for NoDup {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(NoDupVisitor)
-    }
-}
-
-struct NoDupVisitor;
-
-impl<'de> Visitor<'de> for NoDupVisitor {
-    type Value = NoDup;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("any JSON value")
-    }
-    fn visit_bool<E: Error>(self, _: bool) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_i64<E: Error>(self, _: i64) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_u64<E: Error>(self, _: u64) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_f64<E: Error>(self, _: f64) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_str<E: Error>(self, _: &str) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_unit<E: Error>(self) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_none<E: Error>(self) -> Result<NoDup, E> {
-        Ok(NoDup)
-    }
-    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<NoDup, D::Error> {
-        NoDup::deserialize(d)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoDup, A::Error> {
-        while seq.next_element::<NoDup>()?.is_some() {}
-        Ok(NoDup)
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoDup, A::Error> {
-        let mut seen = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
-                return Err(A::Error::custom(format!("duplicate key {key:?}")));
-            }
-            map.next_value::<NoDup>()?;
-        }
-        Ok(NoDup)
-    }
+    trustcheck::strict::check_no_duplicate_keys(bytes)
 }
 
 /// `true` for null, false, 0, "", [] and {}.

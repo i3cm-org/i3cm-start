@@ -14,6 +14,9 @@
 //! - the request: method, target, headers and body ([`request::Request`]), or a neutral
 //!   [`spec::ContainerSpec`] for `containers/create`.
 //!
+//! The tables of released images and package files are filled only from lists the proxy
+//! verified itself ([`trust`], with the crate `trustcheck`), never by the control process.
+//!
 //! Every check ends in a [`Verdict`]: [`Verdict::Allow`] or [`Verdict::Deny`] with a reason.
 //! What is not explicitly allowed is denied.
 
@@ -28,6 +31,7 @@ pub mod role;
 pub mod spec;
 pub mod state;
 pub mod template;
+pub mod trust;
 
 pub use create::check_container_spec;
 pub use request::{authorize, check_request, Forward, OwnOperation, Request};
