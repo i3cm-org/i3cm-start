@@ -14,6 +14,7 @@
 
 pub mod admin;
 pub mod ctl;
+pub mod entry;
 pub mod http;
 pub mod runtime;
 pub mod server;
