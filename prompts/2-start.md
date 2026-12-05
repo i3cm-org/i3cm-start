@@ -95,13 +95,13 @@ The image is `ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`: always by digest, ne
 2. **Compare the key with this file.** `sha256sum cosign.pub` (macOS: `shasum -a 256`) must
    answer
 
-   `<64 hex digits: fingerprint of cosign.pub>`
+   `c246cb30c1af5bfab5a36cb6a1209f907cd68c9443b3786ca1639534d85d7eab`
 
-   If it differs, or the line above does not show 64 hex digits, stop. The release page and
+   If it differs, stop. The release page and
    this file are two sources; one alone proves nothing.
 3. **Check the signature:**
-   `cosign verify --key cosign.pub ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`. A failed check
-   is a stop.
+   `cosign verify --key cosign.pub --insecure-ignore-tlog=true ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`
+   (signed with a fixed key, without a transparency log entry). A failed check is a stop.
 4. **Without `cosign`** do not install it. With Docker, or for a backend: stop and name the
    two ways (the person installs `cosign`, or runs the check elsewhere and tells you the
    result). With rootless Podman on a single seat: explain that the image would then start

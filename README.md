@@ -12,9 +12,8 @@ podman run -d --name i3cm-start --restart always --stop-timeout 30 \
   solo --development --tenant dev --login admin --port 8090
 ```
 
-> **Status:** pre-release. The image is not published yet and the release key has no
-> fingerprint yet; the commands on this page describe the target interface. Do not run them
-> until a release exists.
+> **Status:** pre-release. The image is not published yet; the commands on this page describe
+> the target interface. Do not run them until a release exists.
 
 Verify the image first; see "Check before you run" below. `<digest>` is on the
 [release page](https://github.com/i3cm-org/i3cm-start/releases/latest).
@@ -53,11 +52,19 @@ SELinux off for it.
 ## Check before you run
 
 `i3cm-start` gets the socket of your container runtime, so it is as powerful as the account
-that runs it. Verify the image with the key from the release page:
+that runs it. Verify the image with the release key [`cosign.pub`](cosign.pub) from this repository:
 
 ```sh
-cosign verify --key cosign.pub ghcr.io/i3cm-org/i3cm-start@sha256:<digest>
+curl -fsSLO https://raw.githubusercontent.com/i3cm-org/i3cm-start/main/cosign.pub
+sha256sum cosign.pub
+# c246cb30c1af5bfab5a36cb6a1209f907cd68c9443b3786ca1639534d85d7eab
+cosign verify --key cosign.pub --insecure-ignore-tlog=true \
+  ghcr.io/i3cm-org/i3cm-start@sha256:<digest>
 ```
+
+The images are signed with this fixed key and without a transparency log entry, hence
+`--insecure-ignore-tlog=true`. Compare the checksum with a second source before you trust it
+(the release page names it as well).
 
 Prompt 2 below does this for you and compares the key with a second source.
 
