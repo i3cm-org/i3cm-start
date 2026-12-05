@@ -221,6 +221,7 @@ impl Proxy {
         latch.persons.clear();
         latch.invite_once.clear();
         latch.dev_packages.clear();
+        latch.host.clear();
         for v in latch.targets_version.values_mut() {
             *v = 0;
         }
@@ -319,7 +320,7 @@ impl Proxy {
             .iter()
             .map(|p| bounded(p))
             .filter(|p| !own_prefixes.contains(p))
-            .any(|r| mp.starts_with(&r) || mp.contains(&r))
+            .any(|r| overlaps(&mp, &r))
         {
             return invalid("the module prefix touches a reserved prefix");
         }
@@ -344,13 +345,12 @@ impl Proxy {
             registries: b.registries,
             module_prefix: b.module_prefix,
             module_keys: b.module_keys,
+            root_sha256: root.sha256.clone(),
             root: b.root,
             confirmed: false,
         };
         let mut latch = inner.latch.clone();
-        latch
-            .pending
-            .push(serde_json::to_value(&cert).unwrap_or(Value::Null));
+        latch.own_lists.push(cert);
         match self.persist(&mut inner, None, Some(latch), None) {
             Ok(()) => Answer::json(
                 200,
@@ -379,14 +379,14 @@ impl Proxy {
             Err(e) => return invalid(&format!("root: {e}")),
         };
         let mut latch = inner.latch.clone();
-        latch.pending = all
+        latch.own_lists = all
             .iter()
             .map(|c| {
                 let mut c = c.clone();
                 if c.name == cert.name {
                     c.confirmed = true;
                 }
-                serde_json::to_value(&c).unwrap_or(Value::Null)
+                c
             })
             .collect();
         for p in &cert.registries {
@@ -450,11 +450,7 @@ impl Proxy {
             .find(|c| c.name == b.name)
             .map(|c| bounded(&c.module_prefix));
         let mut latch = inner.latch.clone();
-        latch.pending = all
-            .iter()
-            .filter(|c| c.name != b.name)
-            .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
-            .collect();
+        latch.own_lists = all.iter().filter(|c| c.name != b.name).cloned().collect();
         latch.registries.retain(|r| r.source != b.name);
         latch.module_keys.retain(|k| k.source != b.name);
         latch.images.retain(|i| i.source != b.name);

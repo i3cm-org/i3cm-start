@@ -67,6 +67,18 @@ pub fn org_files() -> Files {
     f
 }
 
+/// A release target of the list of i3cm-org.
+pub fn release_file(set: &str, serial: u64, features: &[&str], withdrawn: bool) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "format": 2, "kind": "release", "set": set, "serial": serial,
+        "start": {"min": "0.1.0", "max": "0.9.0"},
+        "images": {"kernel": {"name": "ghcr.io/i3cm-org/i3cm-base", "version": "1.0.0"}},
+        "kernel": {"features": features, "upgradesFrom": []},
+        "withdrawn": withdrawn
+    }))
+    .unwrap()
+}
+
 /// Body of `POST /i3cm/trust-update` for the list of i3cm-org (keys 1 and 2).
 pub fn org_update(version: u64, files: &Files) -> Vec<u8> {
     let targets = envelope(&targets_signed(version, FAR, files), &[&test_key(2)]);
@@ -336,10 +348,8 @@ impl Env {
             },
             own_container: OWN_ID.into(),
             socket_mount: SOCKET_MOUNT.into(),
-            features: policy::state::Features::default(),
             avoid_subnets: vec![],
             block_limit: Some(16),
-            host_id: None,
             clock: Arc::new(move || now),
             highest_time_interval: Duration::from_secs(3600),
             request_deadline: Duration::from_secs(5),
@@ -377,11 +387,30 @@ pub fn raw(socket: &Path, request: &[u8]) -> (u16, Vec<u8>) {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let body = match out.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(i) => out[i + 4..].to_vec(),
-        None => Vec::new(),
+    let (head, body) = match out.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => (text[..i].to_ascii_lowercase(), out[i + 4..].to_vec()),
+        None => (String::new(), Vec::new()),
     };
+    if head.contains("transfer-encoding: chunked") {
+        return (status, dechunk(&body));
+    }
     (status, body)
+}
+
+/// Decodes a chunked body; stops at the first malformed or missing chunk.
+pub fn dechunk(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = b.windows(2).position(|w| w == b"\r\n") {
+        let Ok(n) = usize::from_str_radix(std::str::from_utf8(&b[..i]).unwrap_or("x"), 16) else {
+            break;
+        };
+        if n == 0 || b.len() < i + 2 + n {
+            break;
+        }
+        out.extend_from_slice(&b[i + 2..i + 2 + n]);
+        b = &b[(i + 4 + n).min(b.len())..];
+    }
+    out
 }
 
 /// A well-formed request with a body.

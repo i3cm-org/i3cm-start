@@ -2,6 +2,7 @@
 //! `ctl/images.json` records it.
 
 use crate::client::TrustedView;
+use crate::lists::{select_files, ListFile, OrgNames};
 use crate::{fail, Result};
 use serde::{Deserialize, Serialize};
 use trustcheck::files::{parse_target_file, TargetFile};
@@ -19,12 +20,31 @@ pub struct PullPlan {
     pub cosign_key: Option<Vec<u8>>,
 }
 
-/// Reads `images/<name>/<version>.json` from the verified list and plans the pull.
-pub fn plan_pull(view: &TrustedView, name: &str, version: &str) -> Result<PullPlan> {
+/// Reads `images/<name>/<version>.json` from the verified list and plans the pull. The
+/// entry must pass the same rules as for the proxy ([`select_files`]): canonical name, and
+/// for a list of one's own (`own`) its namespace, roles and no overlap with i3cm-org.
+pub fn plan_pull(
+    view: &TrustedView,
+    short: &str,
+    own: Option<&ListFile>,
+    org: &OrgNames,
+    name: &str,
+    version: &str,
+) -> Result<PullPlan> {
     let path = format!("images/{name}/{version}.json");
     let Some(b) = view.files.get(&path) else {
         return fail("image.unknown", format!("the list does not name {path}"));
     };
+    let (sent, dropped) = select_files(short, own, view, org);
+    if !sent.contains_key(&path) {
+        let r = dropped.iter().find(|r| r.detail.contains(&path));
+        return Err(crate::Error {
+            code: r.map(|r| r.code).unwrap_or("list.invalid_entry"),
+            detail: r
+                .map(|r| r.detail.clone())
+                .unwrap_or_else(|| format!("{path} is not admitted")),
+        });
+    }
     let TargetFile::Image(t) = parse_target_file(&path, b)? else {
         return fail("image.unknown", format!("{path} is not an image target"));
     };

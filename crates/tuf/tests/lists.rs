@@ -111,9 +111,25 @@ fn add_cert_accepts_a_valid_list_and_the_list_is_filtered() {
     let mut cache = Cache::default();
     let o = refresh(&cfg, &repo.mem, &mut cache, at(now()));
     assert!(o.updated, "{:?}", o.error);
-    assert_eq!(codes(&o), ["list.key_unconfirmed"]);
+    // Not confirmed yet: no key counts, and no trust update is built.
+    assert_eq!(codes(&o), ["list.key_unconfirmed", "list.key_unconfirmed"]);
     let view = o.view.unwrap();
     check_fetched_list(&file, &view).unwrap();
+    assert_eq!(
+        trust_update_body("acme", Some(&file), &cache, &view, &org, 1)
+            .unwrap_err()
+            .code,
+        "trust.unknown_list"
+    );
+    let mut file = file;
+    file.pending = false;
+    file.confirmed = Some("2026-12-05T12:00:00Z".into());
+    let cfg = ListConfig {
+        kind: ListKind::Own(file.clone()),
+        ..cfg
+    };
+    let o = refresh(&cfg, &repo.mem, &mut cache, at(now()));
+    assert_eq!(codes(&o), ["list.key_unconfirmed"]);
 
     let (body, dropped) = trust_update_body("acme", Some(&file), &cache, &view, &org, 1).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -230,11 +246,38 @@ fn add_cert_refusals() {
     };
     assert_eq!(check(add(&root, &s), &[other]), "cert.registry");
     // Module prefix from reserved.json, or overlapping it.
-    for p in ["base", "base-x", "mybase", "Acme-"] {
+    for p in ["base", "base-x", "Acme-"] {
         let mut a = add(&root, &s);
         a.module_prefix = Some(p.into());
         assert_eq!(check(a, &[]), "cert.module_prefix", "{p}");
     }
+    // A reserved name inside the prefix does not matter.
+    for p in ["acme-base-", "mybase"] {
+        let mut a = add(&root, &s);
+        a.module_prefix = Some(p.into());
+        assert_eq!(check(a, &[]), "accepted", "{p}");
+    }
+    // The module prefix of another list of one's own, in both directions.
+    let other_list = |prefix: &str| ListFile {
+        format: 1,
+        name: "beta".into(),
+        url: "https://beta.example/".into(),
+        registries: vec!["registry.beta.example/".into()],
+        module_prefix: prefix.into(),
+        module_keys: vec![],
+        root_sha256: "00".repeat(32),
+        pending: false,
+        added: "2026-12-01T00:00:00Z".into(),
+        confirmed: None,
+    };
+    for theirs in ["acme-x-", "acme", "acme-"] {
+        assert_eq!(
+            check(add(&root, &s), &[other_list(theirs)]),
+            "cert.module_prefix",
+            "{theirs}"
+        );
+    }
+    assert_eq!(check(add(&root, &s), &[other_list("acmex-")]), "accepted");
     let mut a = add(&root, &s);
     a.module_keys = vec!["XY".into()];
     assert_eq!(check(a, &[]), "cert.module_key");
@@ -344,25 +387,68 @@ fn plan_pull_and_images_file() {
     )
     .view
     .unwrap();
-    let p = plan_pull(&view, signed_name, "0.3.0").unwrap();
+    let p = plan_pull(
+        &view,
+        "org",
+        None,
+        &OrgNames::default(),
+        signed_name,
+        "0.3.0",
+    )
+    .unwrap();
     assert_eq!(
         p.reference,
         format!("{signed_name}@sha256:{}", digest(0xcd))
     );
     assert_eq!(p.cosign_key, Some(pem));
     assert_eq!(
-        plan_pull(&view, signed_name, "0.2.0").unwrap_err().code,
+        plan_pull(
+            &view,
+            "org",
+            None,
+            &OrgNames::default(),
+            signed_name,
+            "0.2.0"
+        )
+        .unwrap_err()
+        .code,
         "image.withdrawn"
     );
     assert_eq!(
-        plan_pull(&view, signed_name, "0.4.0").unwrap_err().code,
+        plan_pull(
+            &view,
+            "org",
+            None,
+            &OrgNames::default(),
+            signed_name,
+            "0.4.0"
+        )
+        .unwrap_err()
+        .code,
         "image.signature"
     );
     assert_eq!(
-        plan_pull(&view, signed_name, "9.9.9").unwrap_err().code,
+        plan_pull(
+            &view,
+            "org",
+            None,
+            &OrgNames::default(),
+            signed_name,
+            "9.9.9"
+        )
+        .unwrap_err()
+        .code,
         "image.unknown"
     );
-    let p2 = plan_pull(&view, "ghcr.io/i3cm-org/i3cm-drone", "0.2.0").unwrap();
+    let p2 = plan_pull(
+        &view,
+        "org",
+        None,
+        &OrgNames::default(),
+        "ghcr.io/i3cm-org/i3cm-drone",
+        "0.2.0",
+    )
+    .unwrap();
     assert_eq!(p2.cosign_key, None);
 
     let mut f = ImagesFile::default();

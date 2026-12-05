@@ -107,6 +107,70 @@ pub struct Reserved {
     pub module_prefixes: Vec<String>,
 }
 
+/// `start` of a release: the range of `i3cm-start` versions that may choose it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseStart {
+    /// Lowest version.
+    pub min: String,
+    /// Highest version.
+    pub max: String,
+}
+
+/// A reference from a release to an image target.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageRef {
+    /// Canonical image name.
+    pub name: String,
+    /// Version of the image target.
+    pub version: String,
+}
+
+/// `kernel` of a release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ReleaseKernel {
+    /// What the kernel of this release can do.
+    pub features: Vec<String>,
+    /// Release sets the kernel can be upgraded from.
+    #[serde(default)]
+    pub upgrades_from: Vec<String>,
+}
+
+/// `releases/<set>.json` (list of i3cm-org only).
+// ASSUMPTION: the references per role are an object `images` (role name to name and version
+// of an image target); the specification lists the references without naming the field.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTarget {
+    /// Always 2.
+    pub format: u32,
+    /// Always `release`.
+    pub kind: String,
+    /// Name of the set; equals the path.
+    pub set: String,
+    /// Serial number; never decreases.
+    pub serial: u64,
+    /// Versions of `i3cm-start` that may choose this release.
+    pub start: ReleaseStart,
+    /// Image per role.
+    pub images: std::collections::BTreeMap<String, ImageRef>,
+    /// The kernel.
+    pub kernel: ReleaseKernel,
+    /// Modules by name and version.
+    #[serde(default)]
+    pub modules: std::collections::BTreeMap<String, String>,
+    /// Workers by name and version.
+    #[serde(default)]
+    pub workers: std::collections::BTreeMap<String, String>,
+    /// Sources of the parts (information only).
+    #[serde(default)]
+    pub sources: Option<Value>,
+    /// Withdrawn.
+    pub withdrawn: bool,
+}
+
 /// A target file, read strictly.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TargetFile {
@@ -116,6 +180,8 @@ pub enum TargetFile {
     Package(PackageKind, PackageTarget),
     /// The reserved names.
     Reserved(Reserved),
+    /// A release.
+    Release(ReleaseTarget),
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T> {
@@ -152,10 +218,38 @@ fn check_package_ref(path: &str, r: &PackageRef, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A release set name: `[a-z0-9][a-z0-9.-]*`, at most 64 characters.
+fn is_set_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+}
+
 /// Reads a target file by its path.
-// ASSUMPTION: `kind` is `image`, `module`, `worker` or `reserved`, and `format` is 1; the
-// specification requires both fields without listing values.
+// ASSUMPTION: `kind` is `image`, `module`, `worker`, `reserved` (format 1) or `release`
+// (format 2).
 pub fn parse_target_file(path: &str, bytes: &[u8]) -> Result<TargetFile> {
+    if let Some(set) = path
+        .strip_prefix("releases/")
+        .and_then(|r| r.strip_suffix(".json"))
+    {
+        if !is_set_name(set) {
+            return bad(path, "invalid release set name in path");
+        }
+        let r: ReleaseTarget = read(path, bytes)?;
+        if r.format != 2 || r.kind != "release" {
+            return bad(path, "format must be 2 and kind \"release\"");
+        }
+        if r.set != set {
+            return bad(path, "set does not match the path");
+        }
+        if r.kernel.features.len() > 64 || r.kernel.features.iter().any(|f| !is_set_name(f)) {
+            return bad(path, "invalid kernel features");
+        }
+        return Ok(TargetFile::Release(r));
+    }
     if path == "reserved.json" {
         let r: Reserved = read(path, bytes)?;
         if r.format != 1 || r.kind != "reserved" {
@@ -177,7 +271,7 @@ pub fn parse_target_file(path: &str, bytes: &[u8]) -> Result<TargetFile> {
             return fail(
                 "trust.target_kind",
                 format!(
-                    "{path}: only images/, modules/, workers/ and reserved.json are taken over"
+                    "{path}: only images/, modules/, workers/, releases/ and reserved.json are taken over"
                 ),
             )
         }
@@ -260,8 +354,27 @@ mod tests {
 
     #[test]
     fn other_kinds_are_refused() {
-        let e = parse_target_file("releases/2026.12.json", b"{}").unwrap_err();
+        let e = parse_target_file("keys/cosign/1.json", b"{}").unwrap_err();
         assert_eq!(e.code, "trust.target_kind");
-        assert!(parse_target_file("keys/wasm-1.pub", b"x").is_err());
+        assert!(parse_target_file("releases/2026.12.json", b"{}").is_err());
+    }
+
+    #[test]
+    fn release_target_reads_strictly() {
+        let path = "releases/2026.12.json";
+        let ok = r#"{"format":2,"kind":"release","set":"2026.12","serial":3,"start":{"min":"0.1.0","max":"0.2.0"},"images":{"kernel":{"name":"ghcr.io/i3cm-org/i3cm-server","version":"0.12.0"}},"kernel":{"features":["cli-out","ui-in-kernel"],"upgradesFrom":["2026.11"]},"modules":{"base-mail":"1.4.0"},"withdrawn":false}"#;
+        let TargetFile::Release(r) = parse_target_file(path, ok.as_bytes()).unwrap() else {
+            panic!("not a release");
+        };
+        assert_eq!((r.serial, r.kernel.features.len()), (3, 2));
+        for bad in [
+            ok.replace("\"format\":2", "\"format\":1"),
+            ok.replace("\"set\":\"2026.12\"", "\"set\":\"2026.11\""),
+            ok.replace("\"withdrawn\":false", "\"withdrawn\":false,\"x\":1"),
+            ok.replace("cli-out", "CLI out"),
+        ] {
+            assert!(parse_target_file(path, bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert!(parse_target_file("releases/Bad.json", ok.as_bytes()).is_err());
     }
 }

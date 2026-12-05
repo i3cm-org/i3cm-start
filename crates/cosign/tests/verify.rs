@@ -202,7 +202,13 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl Http for FakeRegistry {
-    fn get(&self, url: &str, headers: &[(&str, &str)], limit: usize) -> Result<Response, String> {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        limit: usize,
+        _timeout: std::time::Duration,
+    ) -> Result<Response, String> {
         self.log.lock().unwrap().push(url.to_string());
         if self.offline {
             return Err("connection refused".into());
@@ -369,4 +375,72 @@ fn names_and_tags() {
     assert!(registry_of("ghcr.io/a/b:1").is_err());
     assert!(signature_tag("sha256:ABC").is_err());
     assert!(signature_tag(&format!("sha512:{}", "00".repeat(32))).is_err());
+}
+
+#[test]
+fn non_canonical_names_are_refused() {
+    for n in [
+        "ghcr.io/Acme/app",
+        "GHCR.io/acme/app",
+        "ghcr.io/acme/../app",
+        "ghcr.io/acme/app:1.0",
+        "acme/app",
+        "postgres",
+    ] {
+        assert!(registry_of(n).is_err(), "{n}");
+    }
+    assert_eq!(
+        registry_of("docker.io/library/postgres").unwrap(),
+        (
+            "registry-1.docker.io".to_string(),
+            "library/postgres".to_string()
+        )
+    );
+}
+
+#[test]
+fn pem_must_be_one_public_key_block() {
+    assert!(PublicKey::from_pem(KAT_PUB.as_bytes()).is_ok());
+    let junk = format!("comment\n{KAT_PUB}");
+    assert!(PublicKey::from_pem(junk.as_bytes()).is_err());
+    let trailing = format!("{KAT_PUB}more\n");
+    assert!(PublicKey::from_pem(trailing.as_bytes()).is_err());
+}
+
+/// Slow registry: every answer takes a while.
+struct Slow(FakeRegistry);
+
+impl Http for Slow {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Response, String> {
+        assert!(timeout <= std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        self.0.get(url, headers, limit, timeout)
+    }
+}
+
+#[test]
+fn a_verification_has_an_overall_deadline() {
+    let (sk, key, _) = test_key(7);
+    let d = digest();
+    let p = payload(&d, cosign::SIGNATURE_TYPE);
+    let reg = FakeRegistry::new();
+    reg.sign_object("acme/app", &d, &[(p.clone(), sign(&sk, &p))]);
+    let slow = Slow(reg);
+    let e = cosign::registry::verify_image_within(
+        &slow,
+        &key,
+        NAME,
+        &d,
+        std::time::Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "image.signature_unavailable");
+    assert!(e.detail.contains("used up"), "{}", e.detail);
+    verify_image(&slow, &key, NAME, &d).unwrap();
 }

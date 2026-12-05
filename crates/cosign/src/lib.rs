@@ -77,7 +77,16 @@ impl PublicKey {
             code: "cosign.key_invalid",
             detail: "the key is not text".into(),
         })?;
-        VerifyingKey::from_public_key_pem(text.trim())
+        let text = text.trim();
+        if !text.starts_with("-----BEGIN PUBLIC KEY-----")
+            || !text.ends_with("-----END PUBLIC KEY-----")
+        {
+            return Err(Error {
+                code: "cosign.key_invalid",
+                detail: "the key is not one PEM PUBLIC KEY block".into(),
+            });
+        }
+        VerifyingKey::from_public_key_pem(text)
             .map(PublicKey)
             .map_err(|e| Error {
                 code: "cosign.key_invalid",
@@ -118,6 +127,11 @@ struct Identity {
 struct ImageRef {
     #[serde(rename = "docker-manifest-digest")]
     docker_manifest_digest: String,
+}
+
+/// Checks an ECDSA P-256 / SHA-256 signature in DER form over `msg`.
+pub fn verify_der(key: &PublicKey, msg: &[u8], der: &[u8]) -> bool {
+    Signature::from_der(der).is_ok_and(|sig| key.0.verify(msg, &sig).is_ok())
 }
 
 /// Checks a payload and its signature (base64 of the DER form) against `key` and the

@@ -10,7 +10,7 @@
 //!   version not lower than the last accepted one; not expired), with delegated roles one
 //!   level deep;
 //! - each target file (length and SHA-256 from `targets`, strict reading of the four kinds:
-//!   `images/…`, `modules/…`, `workers/…`, `reserved.json`).
+//!   `images/…`, `modules/…`, `workers/…`, `reserved.json`, and `releases/…`).
 //!
 //! The proxy does not check `snapshot` and `timestamp`; the full client in the control process
 //! does, with [`metadata::verify_timestamp`] and [`metadata::verify_snapshot`] from here, so
@@ -25,7 +25,9 @@ pub mod strict;
 pub mod testing;
 pub mod time;
 
-pub use files::{ImageTarget, PackageKind, PackageRef, PackageTarget, Reserved, TargetFile};
+pub use files::{
+    ImageTarget, PackageKind, PackageRef, PackageTarget, ReleaseTarget, Reserved, TargetFile,
+};
 pub use metadata::{verify_update, TargetInfo, TrustedRoot, UpdateInput, VerifiedUpdate};
 
 /// Why verification failed: a stable code and a human-readable detail.

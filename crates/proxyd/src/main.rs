@@ -38,6 +38,7 @@ fn main() {
         .map(|h| h.trim().to_string())
         .unwrap_or_else(|e| fail(&format!("/etc/hostname: {e}")));
     let text = |p: &str| String::from_utf8_lossy(&read(p)).into_owned();
+    let anchor = |name: &str| s.trust_dir.join(name).to_string_lossy().into_owned();
     let cfg = Config {
         state_dir: s.state_dir.clone(),
         run_dir: s.run_dir.clone(),
@@ -46,18 +47,14 @@ fn main() {
         controller_uid: CONTROLLER_UID,
         admin_uid: 0,
         owner_uid: 0,
-        builtin_org_root: read(BUILTIN_ROOT),
-        builtin_registries: list_file(&text(BUILTIN_REGISTRIES)),
-        builtin_module_keys: list_file(&text(BUILTIN_MODULE_KEYS)),
+        builtin_org_root: read(&anchor(BUILTIN_ROOT)),
+        builtin_registries: list_file(&text(&anchor(BUILTIN_REGISTRIES))),
+        builtin_module_keys: list_file(&text(&anchor(BUILTIN_MODULE_KEYS))),
         first_start: s.first_start(),
         avoid_subnets: avoid,
         own_container: own,
         socket_mount: s.runtime_socket.to_string_lossy().into_owned(),
-        // ASSUMPTION: the features of the kernel release are not handed over yet; all are
-        // off, which closes `take_file`, the asset role and a kernel serving the UI.
-        features: policy::state::Features::default(),
         block_limit: None,
-        host_id: None,
         clock: Arc::new(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

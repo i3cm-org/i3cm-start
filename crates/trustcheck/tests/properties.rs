@@ -202,10 +202,11 @@ fn glob_matches_the_reference() {
 /// Key: the secret key of RFC 8032, section 7.1, TEST 1 (a published test vector, not a real
 /// key); its public key is the one listed there. The expected bytes were produced with
 /// Python's `json.dumps(signed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
-/// encoded as UTF-8, which equals the canonical form of securesystemslib (as used by
-/// python-tuf) for documents without `"` or `\` in strings; the key id is SHA-256 over the
-/// same encoding of the key object, as python-tuf computes it; the signature is pure ed25519
-/// (RFC 8032) over those bytes, made with the Python `cryptography` package. The document
+/// encoded as UTF-8. That is plain Python, not output of python-tuf or securesystemslib; for
+/// documents without `"` or `\` in strings it gives the same bytes as the canonical encoder
+/// of securesystemslib. The key id is SHA-256 over the same encoding of the key object; the
+/// signature is pure ed25519 (RFC 8032) over those bytes, made with the Python
+/// `cryptography` package. The document
 /// carries an `x-` field with a non-ASCII value, so raw UTF-8 and key order by code point
 /// are covered too.
 #[test]

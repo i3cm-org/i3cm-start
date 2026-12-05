@@ -159,8 +159,17 @@ pub struct Latch {
     pub registries: Vec<RegistryDoc>,
     /// Trusted keys for packages.
     pub module_keys: Vec<ModuleKeyDoc>,
-    /// Lists added but not confirmed.
-    pub pending: Vec<Value>,
+    /// Lists of one's own: added (`confirmed: false`) and confirmed.
+    pub own_lists: Vec<crate::CertDoc>,
+    /// Id of the host object; empty until set once over the controller socket.
+    pub host: String,
+    /// The release the controller chose; its features come from the verified target.
+    pub release: ReleaseDoc,
+    /// Releases of the verified list of i3cm-org (a derived table like `images`).
+    // ASSUMPTION: the proxy keeps the releases it verified in `latch.json`, so that
+    // `POST /i3cm/release` can answer from its own verification after a restart.
+    #[serde(default)]
+    pub releases: Vec<ReleaseTableDoc>,
     /// Open backup volume.
     pub backup_open: Option<String>,
     /// Host networks no network of the instance may overlap (read at every start).
@@ -168,6 +177,32 @@ pub struct Latch {
     /// SHA-256 over all fields before.
     #[serde(default)]
     pub sha256: String,
+}
+
+/// `release` of `latch.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseDoc {
+    /// Name of the set; empty: none chosen.
+    pub set: String,
+    /// Its serial number; never falls.
+    pub serial: u64,
+    /// `kernel.features` of the verified target.
+    pub features: Vec<String>,
+}
+
+/// One verified release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTableDoc {
+    /// Name of the set.
+    pub set: String,
+    /// Serial number.
+    pub serial: u64,
+    /// `kernel.features`.
+    pub features: Vec<String>,
+    /// Withdrawn.
+    pub withdrawn: bool,
 }
 
 /// One list in `trust.json`.

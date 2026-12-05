@@ -19,6 +19,7 @@ pub mod clock;
 pub mod images;
 pub mod lists;
 pub mod net;
+pub mod proxy;
 pub mod transport;
 
 pub use body::trust_update_body;

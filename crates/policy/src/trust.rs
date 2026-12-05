@@ -56,6 +56,19 @@ pub struct Dropped {
     pub detail: String,
 }
 
+/// A release of the list of i3cm-org, as far as the proxy reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    /// Name of the set.
+    pub set: String,
+    /// Serial number.
+    pub serial: u64,
+    /// `kernel.features`.
+    pub features: Vec<String>,
+    /// Withdrawn.
+    pub withdrawn: bool,
+}
+
 /// A verified trust update, ready to be applied with [`ProxyState::apply_trust_update`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustUpdate {
@@ -71,6 +84,8 @@ pub struct TrustUpdate {
     pub packages: Vec<PackageRule>,
     /// The new module prefixes of the list.
     pub module_prefixes: Vec<ModulePrefix>,
+    /// The releases of the list (list of i3cm-org only).
+    pub releases: Vec<ReleaseInfo>,
     /// Entries that were verified but not taken over.
     pub dropped: Vec<Dropped>,
     /// The time used for the expiry checks; the proxy keeps it as its highest time seen.
@@ -172,6 +187,7 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
         images: Vec::new(),
         packages: Vec::new(),
         module_prefixes: Vec::new(),
+        releases: Vec::new(),
         dropped: Vec::new(),
         seen_time: now,
     };
@@ -318,6 +334,23 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                     sha256: t.sig.sha256.clone(),
                     length: t.sig.length,
                     source: source.clone(),
+                });
+            }
+            TargetFile::Release(r) => {
+                if source != Source::Org {
+                    skip(
+                        &mut out,
+                        path,
+                        "list.out_of_namespace",
+                        "only the list of i3cm-org may carry releases".into(),
+                    );
+                    continue;
+                }
+                out.releases.push(ReleaseInfo {
+                    set: r.set.clone(),
+                    serial: r.serial,
+                    features: r.kernel.features.clone(),
+                    withdrawn: r.withdrawn,
                 });
             }
             TargetFile::Reserved(r) => {

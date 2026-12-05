@@ -9,14 +9,13 @@ use std::path::{Path, PathBuf};
 
 /// Path of the settings file.
 pub const SETTINGS_PATH: &str = "/run/i3cm/proxyd.json";
-/// The root of the list of i3cm-org in the image.
-// ASSUMPTION: the image carries its trust anchors under `/i3cm/trust/` (`root.json`,
-// `registries` and `wasm-keys`: one entry per line, `#` starts a comment).
-pub const BUILTIN_ROOT: &str = "/i3cm/trust/root.json";
-/// Registry prefixes of the list of i3cm-org in the image.
-pub const BUILTIN_REGISTRIES: &str = "/i3cm/trust/registries";
-/// Package keys of i3cm-org in the image.
-pub const BUILTIN_MODULE_KEYS: &str = "/i3cm/trust/wasm-keys";
+/// The root of the list of i3cm-org, below `trustDir`.
+// `registries` and `wasm-keys` hold one entry per line; `#` starts a comment.
+pub const BUILTIN_ROOT: &str = "root.json";
+/// Registry prefixes of the list of i3cm-org, below `trustDir`.
+pub const BUILTIN_REGISTRIES: &str = "registries";
+/// Package keys of i3cm-org, below `trustDir`.
+pub const BUILTIN_MODULE_KEYS: &str = "wasm-keys";
 /// Largest number of `--avoid-subnet` entries.
 pub const MAX_AVOID_SUBNETS: usize = 8;
 
@@ -52,6 +51,9 @@ pub struct Settings {
     pub run_dir: PathBuf,
     /// The runtime socket.
     pub runtime_socket: PathBuf,
+    /// The trust anchors in the image (`/i3cm/trust/`): `root.json`, `wasm-keys`,
+    /// `registries`.
+    pub trust_dir: PathBuf,
 }
 
 fn bad(detail: String) -> StoreError {

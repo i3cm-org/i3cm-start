@@ -26,6 +26,7 @@ pub mod create;
 pub mod image;
 mod json;
 pub mod names;
+pub mod net;
 pub mod request;
 pub mod role;
 pub mod spec;

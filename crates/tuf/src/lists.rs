@@ -6,6 +6,9 @@ use crate::{fail, Result};
 use policy::Role;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
 use trustcheck::files::{parse_target_file, TargetFile};
 use trustcheck::TrustedRoot;
 
@@ -100,7 +103,7 @@ impl OrgNames {
                 Ok(TargetFile::Package(_, t)) => {
                     n.packages.insert(t.name);
                 }
-                Err(_) => {}
+                Ok(TargetFile::Release(_)) | Err(_) => {}
             }
         }
         n
@@ -155,7 +158,9 @@ pub fn check_url(url: &str) -> Result<()> {
         Some((h, p)) => (h, Some(p)),
         None => (hostport, None),
     };
-    if port.is_some_and(|p| p.is_empty() || p.parse::<u16>().is_err()) {
+    if port.is_some_and(|p| {
+        p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()) || p.parse::<u16>().is_err()
+    }) {
         return fail("cert.url", "invalid port");
     }
     let labels: Vec<&str> = host.split('.').collect();
@@ -216,20 +221,29 @@ pub fn check_registry_prefix(p: &str, org: &OrgNames, others: &[ListFile]) -> Re
     Ok(())
 }
 
-/// Checks a module prefix against `modulePrefixes` of `reserved.json`.
-// ASSUMPTION: "begins with or contains" is read as: neither prefix (with its `-` boundary)
-// begins with the other, and the prefix does not contain a reserved one anywhere.
-pub fn check_module_prefix(p: &str, org: &OrgNames) -> Result<()> {
+/// Checks a module prefix: it overlaps neither a prefix of `reserved.json` nor the prefix of
+/// another list of one's own, in either direction, at the `-` boundary. A reserved name
+/// inside the prefix (`acme-base-`) does not matter.
+pub fn check_module_prefix(p: &str, org: &OrgNames, others: &[ListFile]) -> Result<()> {
     if !is_module_prefix(p) {
         return fail("cert.module_prefix", format!("{p:?} is not a valid prefix"));
     }
     let bp = bounded(p);
-    for r in &org.module_prefixes {
+    let taken = org
+        .module_prefixes
+        .iter()
+        .map(|r| (r.as_str(), "reserved"))
+        .chain(
+            others
+                .iter()
+                .map(|l| (l.module_prefix.as_str(), l.name.as_str())),
+        );
+    for (r, owner) in taken {
         let br = bounded(r);
-        if bp.starts_with(&br) || br.starts_with(&bp) || p.contains(r.as_str()) {
+        if bp.starts_with(&br) || br.starts_with(&bp) {
             return fail(
                 "cert.module_prefix",
-                format!("{p} overlaps the reserved prefix {r}"),
+                format!("{p} overlaps the prefix {r} ({owner})"),
             );
         }
     }
@@ -276,7 +290,7 @@ pub fn check_add_cert(
         .module_prefix
         .clone()
         .unwrap_or_else(|| format!("{}-", req.name));
-    check_module_prefix(&module_prefix, org)?;
+    check_module_prefix(&module_prefix, org, others)?;
     for k in &req.module_keys {
         if !trustcheck::hex::is_lower_hex(k, 64) {
             return fail(
@@ -327,10 +341,12 @@ fn drop(out: &mut Vec<Report>, code: &'static str, list: &str, path: &str, why: 
 
 /// The target files of a list that go to the proxy, and the entries dropped with a report.
 ///
-/// For the list of i3cm-org: `images/`, `modules/`, `workers/` and `reserved.json`. For a list
-/// of one's own: `images/` in the roles `drone`, `tool`, `assets` and under one of its registry
-/// prefixes, `modules/` and `workers/` under its module prefix; nothing the list of i3cm-org
-/// names itself. `keys/` and `releases/` never go to the proxy.
+/// For the list of i3cm-org: `images/`, `modules/`, `workers/`, `releases/` and
+/// `reserved.json`. For a list of one's own: `images/` in the roles `drone`, `tool`,
+/// `assets` and under one of its registry prefixes, `modules/` and `workers/` under its
+/// module prefix; nothing the list of i3cm-org names itself. `keys/` never goes to the
+/// proxy. An entry the proxy could not read (also an image name not in canonical form) is
+/// dropped as `list.invalid_entry`, so that the rest of the list still applies.
 pub fn select_files<'a>(
     short: &str,
     own: Option<&ListFile>,
@@ -341,16 +357,18 @@ pub fn select_files<'a>(
     let mut dropped = Vec::new();
     for (path, b) in &view.files {
         let top = path.split('/').next().unwrap_or("");
-        let Some(own) = own else {
-            if matches!(top, "images" | "modules" | "workers") || path == "reserved.json" {
-                sent.insert(path.clone(), b.as_slice());
-            }
+        if top == "keys" {
             continue;
+        }
+        let allowed = match own {
+            None => {
+                matches!(top, "images" | "modules" | "workers" | "releases")
+                    || path == "reserved.json"
+            }
+            Some(_) => matches!(top, "images" | "modules" | "workers"),
         };
-        match top {
-            "keys" => continue,
-            "images" | "modules" | "workers" => {}
-            _ => {
+        if !allowed {
+            if own.is_some() {
                 drop(
                     &mut dropped,
                     "list.out_of_namespace",
@@ -358,97 +376,164 @@ pub fn select_files<'a>(
                     path,
                     "a list of one's own may not carry this".into(),
                 );
-                continue;
             }
+            continue;
         }
         let file = match parse_target_file(path, b) {
             Ok(f) => f,
             Err(e) => {
-                // ASSUMPTION: an unreadable entry of a list of one's own is dropped, not
-                // sent, so that it cannot make the proxy refuse the whole update.
                 drop(&mut dropped, "list.invalid_entry", short, path, e.detail);
                 continue;
             }
         };
         match file {
             TargetFile::Image(t) => {
-                let bad_role = t
-                    .roles
-                    .iter()
-                    .find(|r| !Role::parse(r).is_some_and(|r| r.allowed_for_own_list()));
-                if let Some(r) = bad_role {
+                if policy::image::canonical_name(&t.name).ok().as_deref() != Some(t.name.as_str()) {
                     drop(
                         &mut dropped,
-                        "list.out_of_namespace",
+                        "list.invalid_entry",
                         short,
                         path,
-                        format!("role {r} is not open to lists of one's own"),
+                        format!("{:?} is not a canonical image name", t.name),
                     );
                     continue;
                 }
-                if !own
-                    .registries
-                    .iter()
-                    .any(|p| t.name.starts_with(p.as_str()))
-                {
-                    drop(
-                        &mut dropped,
-                        "list.out_of_namespace",
-                        short,
-                        path,
-                        format!("{} is not under a registry prefix of this list", t.name),
-                    );
-                    continue;
-                }
-                if org.images.contains(&t.name) || t.name.starts_with(ORG_REGISTRY) {
-                    drop(
-                        &mut dropped,
-                        "list.shadowed",
-                        short,
-                        path,
-                        format!("{} is named by the list of i3cm-org", t.name),
-                    );
-                    continue;
+                if let Some(own) = own {
+                    let bad_role = t
+                        .roles
+                        .iter()
+                        .find(|r| !Role::parse(r).is_some_and(|r| r.allowed_for_own_list()));
+                    if let Some(r) = bad_role {
+                        drop(
+                            &mut dropped,
+                            "list.out_of_namespace",
+                            short,
+                            path,
+                            format!("role {r} is not open to lists of one's own"),
+                        );
+                        continue;
+                    }
+                    if !own
+                        .registries
+                        .iter()
+                        .any(|p| t.name.starts_with(p.as_str()))
+                    {
+                        drop(
+                            &mut dropped,
+                            "list.out_of_namespace",
+                            short,
+                            path,
+                            format!("{} is not under a registry prefix of this list", t.name),
+                        );
+                        continue;
+                    }
+                    if org.images.contains(&t.name) || t.name.starts_with(ORG_REGISTRY) {
+                        drop(
+                            &mut dropped,
+                            "list.shadowed",
+                            short,
+                            path,
+                            format!("{} is named by the list of i3cm-org", t.name),
+                        );
+                        continue;
+                    }
                 }
             }
             TargetFile::Package(_, t) => {
-                if !t.name.starts_with(&bounded(&own.module_prefix)) {
+                if let Some(own) = own {
+                    if !t.name.starts_with(&bounded(&own.module_prefix)) {
+                        drop(
+                            &mut dropped,
+                            "list.out_of_namespace",
+                            short,
+                            path,
+                            format!("{} is not under the module prefix", t.name),
+                        );
+                        continue;
+                    }
+                    let reserved = org
+                        .module_prefixes
+                        .iter()
+                        .any(|r| t.name.starts_with(&bounded(r)));
+                    if reserved || org.packages.contains(&t.name) {
+                        drop(
+                            &mut dropped,
+                            "list.shadowed",
+                            short,
+                            path,
+                            format!("{} belongs to i3cm-org", t.name),
+                        );
+                        continue;
+                    }
+                }
+            }
+            TargetFile::Reserved(_) | TargetFile::Release(_) => {
+                if own.is_some() {
                     drop(
                         &mut dropped,
                         "list.out_of_namespace",
                         short,
                         path,
-                        format!("{} is not under the module prefix", t.name),
+                        "only the list of i3cm-org carries this".into(),
                     );
                     continue;
                 }
-                let reserved = org
-                    .module_prefixes
-                    .iter()
-                    .any(|r| t.name.starts_with(&bounded(r)));
-                if reserved || org.packages.contains(&t.name) {
-                    drop(
-                        &mut dropped,
-                        "list.shadowed",
-                        short,
-                        path,
-                        format!("{} belongs to i3cm-org", t.name),
-                    );
-                    continue;
-                }
-            }
-            TargetFile::Reserved(_) => {
-                drop(
-                    &mut dropped,
-                    "list.out_of_namespace",
-                    short,
-                    path,
-                    "only the list of i3cm-org carries reserved.json".into(),
-                );
-                continue;
             }
         }
         sent.insert(path.clone(), b.as_slice());
     }
     (sent, dropped)
+}
+
+/// Writes `list.json` and the copy of the root (`root.json`) of a list of one's own into
+/// its directory (0700; files 0600, written under a temporary name and renamed).
+pub fn save_list(dir: &Path, list: &ListFile, root: &[u8]) -> Result<()> {
+    if crate::sha256_hex(root) != list.root_sha256 {
+        return fail(
+            "cert.root",
+            "the root does not match rootSha256 of the list",
+        );
+    }
+    let io = |e: std::io::Error| crate::Error {
+        code: "cache.io",
+        detail: format!("{}: {e}", dir.display()),
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io)?;
+    for (name, bytes) in [
+        ("root.json", root.to_vec()),
+        ("list.json", serde_json::to_vec(list).expect("JSON")),
+    ] {
+        let tmp = dir.join(format!(".{name}.tmp"));
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(io)?;
+        f.write_all(&bytes).and_then(|_| f.sync_all()).map_err(io)?;
+        std::fs::rename(&tmp, dir.join(name)).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Reads `list.json` and `root.json` of a list of one's own; the root must match
+/// `rootSha256`.
+pub fn load_list(dir: &Path) -> Result<(ListFile, Vec<u8>)> {
+    let read = |name: &str| {
+        std::fs::read(dir.join(name)).map_err(|e| crate::Error {
+            code: "cache.io",
+            detail: format!("{name}: {e}"),
+        })
+    };
+    let list = ListFile::parse(&read("list.json")?)?;
+    let root = read("root.json")?;
+    if crate::sha256_hex(&root) != list.root_sha256 {
+        return fail("cache.invalid", "root.json does not match rootSha256");
+    }
+    Ok((list, root))
 }

@@ -201,7 +201,27 @@ impl Proxy {
             answer.status,
         );
         let mut w = stream;
-        let _ = write_response(&mut w, answer.status, &answer.content_type, &answer.body);
+        match answer.stream {
+            Some(mut st) => {
+                let done = crate::http::write_stream(
+                    &mut w,
+                    answer.status,
+                    &answer.content_type,
+                    st.length,
+                    &mut st.body,
+                    crate::runtime::MAX_STREAMED,
+                );
+                if !matches!(done, Ok(true)) {
+                    self.log_event(
+                        "runtime.stream_cut",
+                        "the streamed answer ended early or exceeded the limit",
+                    );
+                }
+            }
+            None => {
+                let _ = write_response(&mut w, answer.status, &answer.content_type, &answer.body);
+            }
+        }
     }
 }
 

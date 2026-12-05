@@ -292,6 +292,15 @@ fn read_root(bytes: &[u8]) -> Result<(Envelope, TrustedRoot)> {
     Ok((env, root))
 }
 
+/// The one ed25519 check of this crate (strict: non-canonical signatures and small-order
+/// keys are refused). Public so that test vectors run against exactly this function.
+pub fn verify_ed25519(public: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    match VerifyingKey::from_bytes(public) {
+        Ok(vk) => vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Counts distinct keys of `role` with a valid signature over `msg`; fails below the
 /// threshold.
 fn check_threshold(
@@ -312,14 +321,11 @@ fn check_threshold(
         let Some(sig) = hex::decode::<64>(&s.sig) else {
             continue;
         };
-        let Ok(vk) = VerifyingKey::from_bytes(public) else {
-            continue;
-        };
         // The key id is not recomputed from the key: the `keys` map is part of the signed
         // metadata, so an id is a label bound by the signature, and tooling differs in how it
         // derives ids. What counts toward the threshold is the key bytes: the same public key
         // under two ids counts once.
-        if vk.verify_strict(msg, &Signature::from_bytes(&sig)).is_ok() {
+        if verify_ed25519(public, msg, &sig) {
             good.insert(*public);
         }
     }

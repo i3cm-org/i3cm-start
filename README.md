@@ -153,7 +153,9 @@ itself (standard library only, Unix sockets); `tuf` (`crates/tuf`), the controll
 and `cosign` (`crates/cosign`), the check of image signatures made with a fixed key. The HTTPS
 transports of the last two sit behind the feature `https`. With a current Rust toolchain:
 `cargo build`, `cargo test --all-features`, `cargo clippy --all-features -- -D warnings` and
-`cargo fmt --check`.
+`cargo fmt --check`. Besides their own signing helpers, the tests check against independent
+vectors: RFC 8032 and Wycheproof (ed25519, ECDSA P-256), an OpenSSL signature and a signature
+object written by the real `cosign` tool.
 
 ## License
 

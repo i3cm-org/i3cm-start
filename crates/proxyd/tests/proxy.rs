@@ -860,10 +860,33 @@ fn take_file_once() {
         }
     });
     let e = env_with("take", Some(handler));
-    let mut cfg = e.config(true);
-    cfg.features.cli_out = true;
-    let r = proxyd::start(cfg).unwrap();
-    // The proxy renewed the volume at start (no container carried it).
+    let r = proxyd::start(e.config(true)).unwrap();
+    // Without the feature `cli-out` there is no result volume and no take_file.
+    assert!(e.runtime.changes().is_empty());
+    let (s, _) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
+    assert_eq!(s, 403);
+    let mut files = org_files();
+    files.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 1, &["cli-out"], false),
+    );
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &files),
+    );
+    assert_eq!(s, 200, "{b}");
+    e.runtime.clear();
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/release",
+        br#"{"set":"2026.12"}"#,
+    );
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["features"], json!(["cli-out"]));
+    // The volume appears with the feature (no container carried it).
     let start: Vec<String> = e
         .runtime
         .changes()
@@ -882,7 +905,6 @@ fn take_file_once() {
     let (s, b) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
     assert_eq!((s, b["code"].as_str()), (503, Some("out.no_image")));
     assert!(e.runtime.changes().is_empty());
-    let mut files = org_files();
     files.insert(
         "images/ghcr.io/i3cm-org/i3cm-base/1.0.0.json".into(),
         trustcheck::testing::image_file(
@@ -897,7 +919,7 @@ fn take_file_once() {
         &r.controller_socket,
         "POST",
         "/i3cm/trust-update",
-        &org_update(1, &files),
+        &org_update(2, &files),
     );
     assert_eq!(s, 200, "{b}");
     e.runtime.clear();
@@ -948,10 +970,23 @@ fn take_file_refused_while_the_volume_is_carried() {
     let handler_vol = json!({"Volumes": [{"Name": "i3cm-basis-out", "Labels": {
         "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"}}]});
     *e.runtime.volumes.lock().unwrap() = handler_vol;
-    let mut cfg = e.config(true);
-    cfg.features.cli_out = true;
-    let r = proxyd::start(cfg).unwrap();
-    // Carried at start: not renewed.
+    let r = proxyd::start(e.config(true)).unwrap();
+    let mut files = org_files();
+    files.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 1, &["cli-out"], false),
+    );
+    let upd = org_update(1, &files);
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/trust-update", &upd).0,
+        200
+    );
+    let rel = br#"{"set":"2026.12"}"#;
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/release", rel).0,
+        200
+    );
+    // Carried: not renewed.
     assert!(e.runtime.changes().is_empty());
     let (s, b) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
     assert_eq!((s, b["code"].as_str()), (409, Some("out.busy")), "{b}");

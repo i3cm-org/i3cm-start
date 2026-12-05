@@ -7,14 +7,44 @@ use crate::lists::ListFile;
 use crate::transport::{Fetch, FetchError};
 use crate::{fail, Error, Result, DAY};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 use trustcheck::metadata::{
     update_root, verify_file, verify_snapshot, verify_targets, verify_timestamp, MetaInfo,
     VerifiedMeta, VerifiedTargets, MAX_METADATA, MAX_ROOT_CHAIN, MAX_TARGET_FILE,
 };
 use trustcheck::TrustedRoot;
 
-// ASSUMPTION: `timestamp.json` is small; 64 KiB is the limit before its length is known.
+// `timestamp.json` is small; 64 KiB is the limit before its length is known.
 const MAX_TIMESTAMP: u64 = 64 * 1024;
+
+/// Most target files of one list.
+// ASSUMPTION: 4096 files and 16 MiB in all (the size of the trust update the proxy takes);
+// checked before the first target file is fetched, also before a list is confirmed.
+pub const MAX_TARGET_FILES: usize = 4096;
+/// Largest sum of the lengths of all target files of one list.
+pub const MAX_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+/// Time one run of the workflow may take in all.
+// ASSUMPTION: five minutes per list; each single fetch gets at most 60 seconds of it.
+pub const REFRESH_DEADLINE: Duration = Duration::from_secs(300);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A fetcher with an overall deadline.
+struct Timed<'a> {
+    fetch: &'a dyn Fetch,
+    until: Instant,
+}
+
+impl Timed<'_> {
+    fn get(&self, path: &str, limit: u64) -> std::result::Result<Vec<u8>, FetchError> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(FetchError::Failed(
+                "the time for this run of the workflow is used up".into(),
+            ));
+        }
+        self.fetch.get(path, limit, left.min(FETCH_TIMEOUT))
+    }
+}
 
 /// Which list this is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +276,7 @@ struct Fetched {
 }
 
 fn get_meta(
-    fetch: &dyn Fetch,
+    fetch: &Timed<'_>,
     path: &str,
     info: &MetaInfo,
     cached: Option<&Vec<u8>>,
@@ -279,7 +309,7 @@ fn check_version(what: &str, got: u64, want: u64) -> Result<()> {
         Ok(())
     } else {
         fail(
-            "trust.version_mismatch",
+            "trust.invalid",
             format!("{what} has version {got}, but {want} is expected"),
         )
     }
@@ -295,7 +325,7 @@ fn check_not_expired(what: &str, expires: i64, now: i64) -> Result<()> {
 
 fn run(
     cfg: &ListConfig,
-    fetch: &dyn Fetch,
+    fetch: &Timed<'_>,
     cache: &mut Cache,
     root: &mut TrustedRoot,
     floors: &mut Floors,
@@ -312,14 +342,20 @@ fn run(
         match fetch.get(&path, MAX_METADATA as u64) {
             Ok(b) => {
                 let r = update_root(root, &[&b], i64::MIN)?;
-                // A new key for timestamp or snapshot voids their floors (recovery from a
-                // compromised key, as the TUF specification describes).
-                if r.role_public_keys("timestamp") != root.role_public_keys("timestamp") {
+                // A new key for timestamp or snapshot voids the trusted timestamp and
+                // snapshot, and with them their floors (recovery from a compromised key, as
+                // the TUF specification describes). The floors of `targets` and of the
+                // delegated roles stay: they are kept apart from the snapshot.
+                if r.role_public_keys("timestamp") != root.role_public_keys("timestamp")
+                    || r.role_public_keys("snapshot") != root.role_public_keys("snapshot")
+                {
                     floors.timestamp = None;
                     floors.timestamp_snapshot = None;
-                }
-                if r.role_public_keys("snapshot") != root.role_public_keys("snapshot") {
                     floors.snapshot_meta.clear();
+                    // Deleted from the cache too, so that a run failing later does not
+                    // bring the old floors back.
+                    cache.timestamp = None;
+                    cache.snapshot = None;
                 }
                 cache.roots.insert(next, b);
                 *root = r;
@@ -429,9 +465,29 @@ fn run(
         }
     }
 
+    // Bounds on number and size before anything is fetched.
+    let paths = vt.paths();
+    if paths.len() > MAX_TARGET_FILES {
+        return fail(
+            "trust.too_large",
+            format!("the list names {} target files", paths.len()),
+        );
+    }
+    let total: u64 = paths
+        .iter()
+        .filter_map(|p| vt.lookup(p))
+        .map(|i| i.length)
+        .fold(0u64, u64::saturating_add);
+    if total > MAX_TARGET_BYTES {
+        return fail(
+            "trust.too_large",
+            format!("the target files of the list sum to {total} bytes"),
+        );
+    }
+
     // Target files: a cached file with the right hash is reused.
     let mut files = BTreeMap::new();
-    for path in vt.paths() {
+    for path in paths {
         let info = vt.lookup(&path).expect("path from paths()");
         if info.length > MAX_TARGET_FILE {
             return fail("trust.too_large", format!("{path} is too large"));
@@ -495,14 +551,34 @@ fn view_of(root: &TrustedRoot, cache: &Cache) -> Option<TrustedView> {
     })
 }
 
-/// Runs the workflow once for one list and updates `cache` (the caller saves it). `clock`
-/// comes from [`crate::clock::check`].
+/// Runs the workflow once for one list and updates `cache`. `clock` comes from
+/// [`crate::clock::check`].
+///
+/// The caller saves the cache after every run, also after a failed one: a new root is kept
+/// as soon as it is verified, even if a later step fails. If the new root changed the key of
+/// `timestamp` or `snapshot` and the run failed after that, the old state no longer verifies
+/// and the list counts as expired until a run succeeds (fail closed).
 pub fn refresh(
     cfg: &ListConfig,
     fetch: &dyn Fetch,
     cache: &mut Cache,
     clock: ClockCheck,
 ) -> Outcome {
+    refresh_within(cfg, fetch, cache, clock, REFRESH_DEADLINE)
+}
+
+/// [`refresh`] with another overall deadline.
+pub fn refresh_within(
+    cfg: &ListConfig,
+    fetch: &dyn Fetch,
+    cache: &mut Cache,
+    clock: ClockCheck,
+    budget: Duration,
+) -> Outcome {
+    let timed = Timed {
+        fetch,
+        until: Instant::now() + budget,
+    };
     let now = clock.effective;
     let mut reports = Vec::new();
     let mut out = Outcome {
@@ -517,7 +593,9 @@ pub fn refresh(
     if clock.backwards {
         reports.push(Report {
             code: "clock.backwards",
-            detail: "the host clock lags more than 24 hours behind the highest time seen".into(),
+            detail: "the host clock lags more than 24 hours behind the highest time seen; set the \
+                     clock (or remove clock.json if the highest time itself is wrong)"
+                .into(),
         });
     }
     let mut root = match anchor(cfg, cache, &mut reports) {
@@ -537,7 +615,7 @@ pub fn refresh(
             detail: "no list is fetched while the clock is set back".into(),
         })
     } else {
-        run(cfg, fetch, cache, &mut root, &mut fl, now)
+        run(cfg, &timed, cache, &mut root, &mut fl, now)
     };
     match result {
         Ok(f) => {
@@ -602,6 +680,8 @@ pub fn refresh(
 fn key_reports(cfg: &ListConfig, v: &TrustedView, reports: &mut Vec<Report>) {
     let known: BTreeSet<String> = match &cfg.kind {
         ListKind::Org { wasm_keys } => wasm_keys.iter().cloned().collect(),
+        // Keys of a list that is not confirmed do not count yet.
+        ListKind::Own(l) if l.pending => BTreeSet::new(),
         ListKind::Own(l) => l.module_keys.iter().cloned().collect(),
     };
     for (path, b) in &v.files {

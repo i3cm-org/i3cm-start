@@ -6,6 +6,7 @@ use crate::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 // ASSUMPTION: limits for the signature manifest, a signature layer and a token answer.
 /// Largest signature manifest.
@@ -16,6 +17,10 @@ pub const MAX_LAYER: usize = 64 * 1024;
 pub const MAX_TOKEN: usize = 64 * 1024;
 /// Most signature layers looked at.
 pub const MAX_LAYERS: usize = 16;
+/// Time one verification may take in all (token, manifest, layers, redirects).
+// ASSUMPTION: two minutes; a single request gets at most 60 seconds of it.
+pub const VERIFY_DEADLINE: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 const ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
@@ -32,23 +37,26 @@ pub struct Response {
 
 /// A blocking HTTPS GET.
 pub trait Http {
-    /// Fetches `url` with the given headers; a body longer than `limit` is an error.
+    /// Fetches `url` with the given headers within `timeout` (redirects included); a body
+    /// longer than `limit` is an error.
     fn get(
         &self,
         url: &str,
         headers: &[(&str, &str)],
         limit: usize,
+        timeout: Duration,
     ) -> std::result::Result<Response, String>;
 }
 
-/// Registry host and repository path of a canonical image name.
+/// Registry host and repository path of an image name in canonical form; any other
+/// spelling (upper case, `..`, a missing registry, a tag) is refused.
 pub fn registry_of(name: &str) -> Result<(String, String)> {
+    if policy::image::canonical_name(name).ok().as_deref() != Some(name) {
+        return invalid(format!("{name:?} is not a canonical image name"));
+    }
     let Some((host, repo)) = name.split_once('/') else {
         return invalid(format!("{name} has no registry"));
     };
-    if repo.is_empty() || name.contains('@') || repo.contains(':') {
-        return invalid(format!("{name} is not a canonical image name"));
-    }
     let host = if host == "docker.io" {
         "registry-1.docker.io"
     } else {
@@ -114,9 +122,24 @@ struct Session<'a> {
     http: &'a dyn Http,
     repo: String,
     token: Option<String>,
+    until: Instant,
 }
 
 impl Session<'_> {
+    fn call(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        limit: usize,
+    ) -> std::result::Result<Response, String> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the time for this verification is used up".into());
+        }
+        self.http
+            .get(url, headers, limit, left.min(REQUEST_TIMEOUT))
+    }
+
     fn get(&mut self, url: &str, accept: Option<&str>, limit: usize) -> Result<Response> {
         for _ in 0..2 {
             let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
@@ -127,7 +150,7 @@ impl Session<'_> {
             if let Some(a) = &auth {
                 headers.push(("Authorization", a));
             }
-            let r = match self.http.get(url, &headers, limit) {
+            let r = match self.call(url, &headers, limit) {
                 Ok(r) => r,
                 Err(e) => return unavailable(format!("{url}: {e}")),
             };
@@ -156,7 +179,7 @@ impl Session<'_> {
         if let Some(svc) = p.get("service") {
             url.push_str(&format!("&service={}", encode(svc)));
         }
-        let r = match self.http.get(&url, &[], MAX_TOKEN) {
+        let r = match self.call(&url, &[], MAX_TOKEN) {
             Ok(r) => r,
             Err(e) => return unavailable(format!("token: {e}")),
         };
@@ -196,12 +219,24 @@ struct Layer {
 // ASSUMPTION: a signature manifest that exists but holds no simple-signing layer with a
 // signature counts as an invalid signature, not as an unavailable one.
 pub fn verify_image(http: &dyn Http, key: &PublicKey, name: &str, digest: &str) -> Result<()> {
+    verify_image_within(http, key, name, digest, VERIFY_DEADLINE)
+}
+
+/// [`verify_image`] with another overall deadline.
+pub fn verify_image_within(
+    http: &dyn Http,
+    key: &PublicKey,
+    name: &str,
+    digest: &str,
+    budget: Duration,
+) -> Result<()> {
     let (host, repo) = registry_of(name)?;
     let tag = signature_tag(digest)?;
     let mut s = Session {
         http,
         repo: repo.clone(),
         token: None,
+        until: Instant::now() + budget,
     };
     let url = format!("https://{host}/v2/{repo}/manifests/{tag}");
     let r = s.get(&url, Some(ACCEPT), MAX_MANIFEST)?;
@@ -266,14 +301,43 @@ pub use https::UreqHttp;
 
 #[cfg(feature = "https")]
 mod https {
-    //! Blocking HTTPS with `ureq` 2 and rustls, trusting the built-in Mozilla roots. Redirects
-    //! are followed (registries send blobs from a CDN), https only; `ureq` drops the
-    //! `Authorization` header when a redirect leaves the host. The blob is checked against
-    //! its digest anyway.
+    //! Blocking HTTPS with `ureq` 2 and rustls, trusting the built-in Mozilla roots.
+    //! Redirects are followed (registries send blobs from a CDN), https only, at most five.
+    //! Every host, the registry, the token realm and every redirect target, goes through
+    //! [`PublicOnly`]: a name resolving to any non-public address is refused. `ureq` never
+    //! sends the `Authorization` header on a redirect (set explicitly below). The blob is
+    //! checked against its digest anyway.
 
     use super::{Http, Response};
     use std::io::Read;
+    use std::net::{SocketAddr, ToSocketAddrs};
     use std::time::Duration;
+
+    /// Resolves with the system resolver and refuses names with a non-public address.
+    pub struct PublicOnly;
+
+    /// Checks what a name resolved to: at least one address, and every address public.
+    // ASSUMPTION: one non-public address refuses the whole name rather than being skipped.
+    pub fn check_resolved(netloc: &str, addrs: &[SocketAddr]) -> std::io::Result<()> {
+        if addrs.is_empty() {
+            return Err(std::io::Error::other(format!("{netloc} has no address")));
+        }
+        match addrs.iter().find(|a| !policy::net::is_public(a.ip())) {
+            Some(a) => Err(std::io::Error::other(format!(
+                "{netloc} resolves to the non-public address {}",
+                a.ip()
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    impl ureq::Resolver for PublicOnly {
+        fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+            let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+            check_resolved(netloc, &addrs)?;
+            Ok(addrs)
+        }
+    }
 
     /// The real transport.
     pub struct UreqHttp {
@@ -286,8 +350,10 @@ mod https {
                 agent: ureq::AgentBuilder::new()
                     .https_only(true)
                     .redirects(5)
+                    .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
                     .timeout_connect(Duration::from_secs(10))
                     .timeout(Duration::from_secs(60))
+                    .resolver(PublicOnly)
                     .build(),
             }
         }
@@ -299,8 +365,9 @@ mod https {
             url: &str,
             headers: &[(&str, &str)],
             limit: usize,
+            timeout: Duration,
         ) -> Result<Response, String> {
-            let mut req = self.agent.get(url);
+            let mut req = self.agent.get(url).timeout(timeout);
             for (k, v) in headers {
                 req = req.set(k, v);
             }
@@ -324,6 +391,46 @@ mod https {
                 www_authenticate,
                 body,
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ureq::Resolver;
+
+        #[test]
+        fn private_names_are_refused() {
+            assert!(PublicOnly.resolve("127.0.0.1:443").is_err());
+            assert!(PublicOnly.resolve("[::1]:443").is_err());
+            assert!(PublicOnly.resolve("192.168.1.10:443").is_err());
+            assert!(PublicOnly.resolve("8.8.8.8:443").is_ok());
+            assert!(check_resolved("x:443", &[]).is_err());
+            assert!(check_resolved(
+                "x:443",
+                &[
+                    "8.8.8.8:443".parse().unwrap(),
+                    "10.0.0.1:443".parse().unwrap()
+                ]
+            )
+            .is_err());
+        }
+
+        #[test]
+        fn a_loopback_registry_is_never_contacted() {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            l.set_nonblocking(true).unwrap();
+            let e = UreqHttp::default()
+                .get(
+                    &format!("https://127.0.0.1:{port}/v2/"),
+                    &[],
+                    1024,
+                    Duration::from_secs(5),
+                )
+                .unwrap_err();
+            assert!(e.contains("non-public"), "{e}");
+            assert!(l.accept().is_err(), "the transport connected anyway");
         }
     }
 }

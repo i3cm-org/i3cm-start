@@ -122,12 +122,8 @@ pub struct Config {
     pub own_container: String,
     /// Where the runtime socket is mounted in the own container (identifies it).
     pub socket_mount: String,
-    /// Features of the release.
-    pub features: Features,
     /// Highest UID block; `None`: read from the runtime.
     pub block_limit: Option<u32>,
-    /// Id of the host object.
-    pub host_id: Option<String>,
     /// Clock, Unix seconds.
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Interval of writing `highestTime` (one hour).
@@ -200,6 +196,8 @@ pub(crate) struct Answer {
     pub(crate) body: Vec<u8>,
     pub(crate) verdict: &'static str,
     pub(crate) code: String,
+    /// A body handed on from the runtime as a stream (then `body` is empty).
+    pub(crate) stream: Option<Box<runtime::Streamed>>,
 }
 
 impl Answer {
@@ -210,6 +208,7 @@ impl Answer {
             body: error_body(code, detail),
             verdict: "deny",
             code: code.to_string(),
+            stream: None,
         }
     }
     pub(crate) fn json(status: u16, v: Value) -> Answer {
@@ -219,6 +218,7 @@ impl Answer {
             body: serde_json::to_vec(&v).unwrap_or_default(),
             verdict: "allow",
             code: String::new(),
+            stream: None,
         }
     }
     pub(crate) fn from_denial(d: &policy::Denial) -> Answer {
@@ -235,10 +235,8 @@ impl Answer {
     }
 }
 
-/// A list a person added with `cert-add` (kept in `pending` of `latch.json`; it stays there
-/// with `confirmed: true` so that its root survives a lost `trust.json`).
-// ASSUMPTION: `latch.json` has no field for the roots of confirmed lists; the entries of
-// `pending` keep them, marked as confirmed.
+/// A list of one's own (`ownLists` of `latch.json`): added with `cert-add`, confirmed with
+/// `cert-confirm`. Its root here is the one that counts.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CertDoc {
@@ -252,19 +250,28 @@ pub struct CertDoc {
     pub module_prefix: String,
     /// Package keys (hex).
     pub module_keys: Vec<String>,
+    /// SHA-256 of the root document.
+    pub root_sha256: String,
     /// Root document, exactly its bytes.
     pub root: String,
     /// Confirmed with `cert-confirm`.
     pub confirmed: bool,
 }
 
-/// The entries of `pending`.
+/// The entries of `ownLists`.
 pub fn certs(latch: &Latch) -> Vec<CertDoc> {
-    latch
-        .pending
-        .iter()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-        .collect()
+    latch.own_lists.clone()
+}
+
+/// The features of the kernel the proxy acts on, from the verified release.
+// ASSUMPTION: `ui-in-kernel` enables a kernel serving the UI and `cli-out` the result file;
+// asset volumes stay closed until they are decided (no feature of the kernel names them).
+pub(crate) fn features_of(names: &[String]) -> Features {
+    Features {
+        kernel_serves_ui: names.iter().any(|n| n == "ui-in-kernel"),
+        cli_out: names.iter().any(|n| n == "cli-out"),
+        assets: false,
+    }
 }
 
 fn invalid(detail: String) -> StoreError {
@@ -616,7 +623,7 @@ impl Proxy {
         }
         ProxyState {
             instance,
-            host_id: self.cfg.host_id.clone(),
+            host_id: Some(l.host.clone()).filter(|h| !h.is_empty()),
             modes: l.mode.iter().filter_map(|m| parse_mode(m)).collect(),
             development: l.development,
             ready: l.ready,
@@ -691,7 +698,7 @@ impl Proxy {
             userns_blocks: probe.userns_blocks,
             block_limit: probe.block_limit,
             deployments,
-            features: self.cfg.features,
+            features: features_of(&l.release.features),
             now: (self.cfg.clock)(),
             highest_time: trustcheck::time::parse(&inner.trust.highest_time).unwrap_or(0),
         }
@@ -877,7 +884,10 @@ fn first_latch(cfg: &Config) -> Latch {
                 prefix: String::new(),
             })
             .collect(),
-        pending: vec![],
+        own_lists: vec![],
+        host: String::new(),
+        release: store::ReleaseDoc::default(),
+        releases: vec![],
         backup_open: None,
         avoid_subnets: vec![],
         sha256: String::new(),

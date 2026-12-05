@@ -396,6 +396,9 @@ fn lists_of_ones_own_are_added_confirmed_and_removed() {
     );
     assert_eq!(s, 200, "{b}");
     assert!(r.proxy.is_pending("acme"));
+    let own = &r.proxy.latch().own_lists[0];
+    assert_eq!(own.root_sha256, b["rootSha256"].as_str().unwrap());
+    assert!(!own.confirmed);
     // Pending: nothing in force, a trust update of the list is refused.
     let (s, b) = send(
         &r.controller_socket,
@@ -507,7 +510,7 @@ fn settings_file_is_read_strictly() {
         "port": 8090, "httpPort": 80, "httpsPort": 443, "publicName": null,
         "behindProxy": false, "avoidSubnets": ["192.168.178.0/24"], "controllerGid": 10001,
         "stateDir": "/var/lib/i3cm-start/proxy", "runDir": "/run/i3cm",
-        "runtimeSocket": "/run/i3cm/runtime.sock"
+        "runtimeSocket": "/run/i3cm/runtime.sock", "trustDir": "/i3cm/trust/"
     });
     let write = |v: &Value, mode: u32| {
         std::fs::write(&path, serde_json::to_vec(v).unwrap()).unwrap();
@@ -521,6 +524,16 @@ fn settings_file_is_read_strictly() {
         Settings::read(&path, uid()).err().unwrap().code,
         "state.bad_permissions"
     );
+    // Host and kernel features are not settings of PID 1.
+    for field in ["host", "features"] {
+        let mut extra = doc.clone();
+        extra[field] = json!("x");
+        write(&extra, 0o600);
+        assert_eq!(
+            Settings::read(&path, uid()).err().unwrap().code,
+            "settings.invalid"
+        );
+    }
     let mut extra = doc.clone();
     extra["token"] = json!("x");
     write(&extra, 0o600);

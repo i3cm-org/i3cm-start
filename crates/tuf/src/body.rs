@@ -38,6 +38,12 @@ pub fn trust_update_body(
     org: &OrgNames,
     proxy_root_version: u64,
 ) -> Result<(Vec<u8>, Vec<Report>)> {
+    if own.is_some_and(|l| l.pending) {
+        return fail(
+            "trust.unknown_list",
+            format!("the list {short} is not confirmed"),
+        );
+    }
     let mut root = Vec::new();
     for v in proxy_root_version.saturating_add(1)..=view.root.0 {
         let Some(b) = cache.roots.get(&v) else {

@@ -27,6 +27,12 @@ pub const READY_PATH: &str = "/i3cm/ready";
 pub const PERSONS_PATH: &str = "/i3cm/persons";
 /// Own operation of the controller: announce a deployment with its UID block.
 pub const DEPLOYMENT_PATH: &str = "/i3cm/deployment";
+/// Own operation of the controller: read the versions and times of the trusted lists.
+pub const TRUST_PATH: &str = "/i3cm/trust";
+/// Own operation of the controller: set the id of the host object (once).
+pub const HOST_PATH: &str = "/i3cm/host";
+/// Own operation of the controller: choose the release whose kernel features apply.
+pub const RELEASE_PATH: &str = "/i3cm/release";
 /// Largest number of persons.
 pub const MAX_PERSONS: usize = 8;
 /// Mount point of the result volume in the proxy's own helper.
@@ -42,6 +48,27 @@ pub(crate) fn parse_strict<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersonsBody {
     pub(crate) persons: Vec<PersonDoc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostBody {
+    host: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseBody {
+    set: String,
+}
+
+/// An id of the host object: `[A-Za-z0-9._-]`, 1 to 64 characters.
+// ASSUMPTION: the form of the host id is not fixed; it must be a plain label value.
+fn is_host_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 #[derive(Deserialize)]
@@ -175,6 +202,28 @@ fn filter_list(state: &ProxyState, body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `sha256:<hex>` named in an image reference (pull or delete target).
+/// An answer of the runtime, whole or as a stream.
+enum Reply {
+    Whole(runtime::Response),
+    Stream(runtime::Streamed),
+}
+
+impl Reply {
+    fn status(&self) -> u16 {
+        match self {
+            Reply::Whole(r) => r.status,
+            Reply::Stream(s) => s.status,
+        }
+    }
+}
+
+/// Answers the proxy holds in memory to check them: lists and `inspect` (`…/json`), `info`,
+/// `top`.
+fn is_checked_answer(method: &str, path: &str) -> bool {
+    method == "GET"
+        && (path.ends_with("/json") || path.ends_with("/info") || path.ends_with("/top"))
+}
+
 fn digest_in(text: &str) -> Option<String> {
     let i = text.find("sha256:")?;
     let hex = text.get(i + 7..i + 7 + 64)?;
@@ -195,7 +244,18 @@ impl Proxy {
             return a;
         }
         match path {
-            READY_PATH | PERSONS_PATH | DEPLOYMENT_PATH => {
+            TRUST_PATH => match body(head, reader, JSON_LIMIT, false) {
+                Ok(b) if b.is_empty() && head.method == "GET" && !head.target.contains('?') => {
+                    self.trust_state()
+                }
+                Ok(_) => Answer::deny(
+                    403,
+                    "endpoint.not_allowed",
+                    "the trust state is read with GET, without query or body",
+                ),
+                Err(e) => Answer::from_http(&e),
+            },
+            READY_PATH | PERSONS_PATH | DEPLOYMENT_PATH | HOST_PATH | RELEASE_PATH => {
                 match body(head, reader, JSON_LIMIT, false) {
                     Ok(b) => self.controller_state_call(head, &b),
                     Err(e) => Answer::from_http(&e),
@@ -331,8 +391,111 @@ impl Proxy {
                     Err(a) => a,
                 }
             }
+            HOST_PATH => self.set_host(body),
+            RELEASE_PATH => self.choose_release(body),
             _ => self.announce_deployment(body),
         }
+    }
+
+    /// `GET /i3cm/trust`: versions and times only; no documents, keys or tables.
+    fn trust_state(&self) -> Answer {
+        let inner = self.lock();
+        let lists: serde_json::Map<String, Value> = inner
+            .lists
+            .iter()
+            .map(|(name, l)| {
+                (
+                    name.clone(),
+                    json!({
+                        "rootVersion": l.root.version,
+                        "targetsVersion": l.targets_version,
+                        "targetsExpires": format_time(l.targets_expires),
+                    }),
+                )
+            })
+            .collect();
+        Answer::json(
+            200,
+            json!({"highestTime": inner.trust.highest_time, "lists": lists}),
+        )
+    }
+
+    /// `POST /i3cm/host`: once, while the field is empty.
+    fn set_host(&self, body: &[u8]) -> Answer {
+        let b: HostBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        if !is_host_id(&b.host) {
+            return Answer::deny(403, "host.invalid", "invalid host id");
+        }
+        let mut inner = self.lock();
+        if !inner.latch.host.is_empty() {
+            return Answer::deny(
+                403,
+                "host.set",
+                "the host id is set; only reset-state clears it",
+            );
+        }
+        let mut latch = inner.latch.clone();
+        latch.host = b.host.clone();
+        match self.persist(&mut inner, None, Some(latch), None) {
+            Ok(()) => Answer::json(200, json!({"host": b.host})),
+            Err(a) => a,
+        }
+    }
+
+    /// `POST /i3cm/release`: the features come from the release target the proxy verified
+    /// itself; the serial never falls.
+    fn choose_release(&self, body: &[u8]) -> Answer {
+        let b: ReleaseBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        let mut inner = self.lock();
+        let Some(r) = inner
+            .latch
+            .releases
+            .iter()
+            .find(|r| r.set == b.set)
+            .cloned()
+        else {
+            // ASSUMPTION: codes for an unknown and a withdrawn release are not named.
+            return Answer::deny(
+                403,
+                "release.unknown",
+                "the verified list of i3cm-org names no such release",
+            );
+        };
+        if r.withdrawn {
+            return Answer::deny(403, "release.withdrawn", "the release is withdrawn");
+        }
+        if r.serial < inner.latch.release.serial {
+            return Answer::deny(
+                403,
+                "release.stale",
+                "the serial of the release is lower than the current one",
+            );
+        }
+        let had_out = crate::features_of(&inner.latch.release.features).cli_out;
+        let mut latch = inner.latch.clone();
+        latch.release = crate::store::ReleaseDoc {
+            set: r.set.clone(),
+            serial: r.serial,
+            features: r.features.clone(),
+        };
+        if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+            return a;
+        }
+        drop(inner);
+        // The result volume exists only with the feature; it appears when the feature does.
+        if !had_out && crate::features_of(&r.features).cli_out {
+            self.renew_out_volume_at_start();
+        }
+        Answer::json(
+            200,
+            json!({"set": r.set, "serial": r.serial, "features": r.features}),
+        )
     }
 
     fn announce_deployment(&self, body: &[u8]) -> Answer {
@@ -413,6 +576,7 @@ impl Proxy {
         };
         let list = update.list.clone();
         let checked_dropped = update.dropped.clone();
+        let releases = update.releases.clone();
         let mut next = state.clone();
         let later_dropped = match next.apply_trust_update(update) {
             Ok(d) => d,
@@ -469,6 +633,17 @@ impl Proxy {
         latch
             .targets_version
             .insert(list.clone(), lt.targets_version);
+        if list == ORG_LIST {
+            latch.releases = releases
+                .iter()
+                .map(|r| crate::store::ReleaseTableDoc {
+                    set: r.set.clone(),
+                    serial: r.serial,
+                    features: r.features.clone(),
+                    withdrawn: r.withdrawn,
+                })
+                .collect();
+        }
         // Write order: trust.json, then latch.json; memory follows only when both are durable.
         if let Err(a) = self.persist(&mut inner, Some(trust), Some(latch), None) {
             return a;
@@ -639,14 +814,29 @@ impl Proxy {
         } else {
             "application/json"
         };
-        let resp = runtime::call(
-            &self.cfg.runtime_socket,
-            &method,
-            &target,
-            &body,
-            content_type,
-        );
-        let ok = matches!(&resp, Ok(r) if (200..300).contains(&r.status));
+        // Answers the proxy filters or checks are held in memory (at most 8 MiB); all
+        // others go on as a stream with a running limit.
+        let buffered = filter_answer || is_checked_answer(&method, &path);
+        let resp = if buffered {
+            runtime::call(
+                &self.cfg.runtime_socket,
+                &method,
+                &target,
+                &body,
+                content_type,
+            )
+            .map(Reply::Whole)
+        } else {
+            runtime::call_stream(
+                &self.cfg.runtime_socket,
+                &method,
+                &target,
+                &body,
+                content_type,
+            )
+            .map(Reply::Stream)
+        };
+        let ok = matches!(&resp, Ok(r) if (200..300).contains(&r.status()));
         if !ok {
             let mut inner = self.lock();
             if let Some(id) = &logs_slot {
@@ -673,6 +863,29 @@ impl Proxy {
                 return a;
             }
         }
+        let resp = match resp {
+            Reply::Whole(r) => r,
+            Reply::Stream(st) => {
+                if st.length.is_some_and(|n| n > runtime::MAX_STREAMED) {
+                    return Answer::deny(
+                        502,
+                        "runtime.too_large",
+                        "the answer of the runtime exceeds the limit",
+                    );
+                }
+                return Answer {
+                    status: st.status,
+                    content_type: st
+                        .content_type
+                        .clone()
+                        .unwrap_or_else(|| "application/json".into()),
+                    body: Vec::new(),
+                    verdict: "allow",
+                    code: String::new(),
+                    stream: Some(Box::new(st)),
+                };
+            }
+        };
         let mut out_body = resp.body;
         if filter_answer && ok {
             match filter_list(state, &out_body) {
@@ -690,6 +903,7 @@ impl Proxy {
             body: out_body,
             verdict: "allow",
             code: String::new(),
+            stream: None,
         }
     }
 
@@ -861,7 +1075,7 @@ impl Proxy {
         let inner = self.lock();
         json!({
             LABEL_INSTANCE: inner.latch.instance,
-            LABEL_HOST: self.cfg.host_id.clone().unwrap_or_default(),
+            LABEL_HOST: inner.latch.host.clone(),
             LABEL_DEPLOYMENT: "basis",
         })
     }
@@ -896,7 +1110,7 @@ impl Proxy {
     /// At start: renew the result volume if no container carries it (an unclaimed result is
     /// gone; the controller repeats the step).
     pub(crate) fn renew_out_volume_at_start(&self) {
-        if !self.cfg.features.cli_out {
+        if !crate::features_of(&self.lock().latch.release.features).cli_out {
             return;
         }
         let prefix = policy::names::InstanceName::new(&self.lock().latch.instance)
@@ -1023,6 +1237,7 @@ impl Proxy {
                 body: c,
                 verdict: "allow",
                 code: String::new(),
+                stream: None,
             },
             _ => Answer::deny(
                 403,

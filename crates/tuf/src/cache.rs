@@ -169,6 +169,14 @@ impl Cache {
     /// as a whole.
     pub fn save(&self, dir: &Path) -> Result<()> {
         mkdir(dir)?;
+        // A crash between the two renames below left only `state.old`: put it back first,
+        // so that a crash during this save cannot lose both states (and the floors in them).
+        let cur = dir.join("state");
+        let old = dir.join("state.old");
+        if !cur.exists() && old.exists() {
+            fs::rename(&old, &cur).map_err(|e| io_err(&old, e))?;
+            sync_dir(dir)?;
+        }
         let new = dir.join("state.new");
         if new.exists() {
             fs::remove_dir_all(&new).map_err(|e| io_err(&new, e))?;
@@ -222,8 +230,6 @@ impl Cache {
             &serde_json::to_vec(&state).expect("JSON"),
         )?;
         sync_dir(&new)?;
-        let cur = dir.join("state");
-        let old = dir.join("state.old");
         if old.exists() {
             fs::remove_dir_all(&old).map_err(|e| io_err(&old, e))?;
         }

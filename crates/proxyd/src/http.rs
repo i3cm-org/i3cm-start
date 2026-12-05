@@ -294,6 +294,74 @@ pub fn write_response(
     w.flush()
 }
 
+/// Writes an answer whose body comes from the runtime as a stream: with its length if the
+/// runtime gave one, chunked otherwise. Past `cap` bytes the connection is closed without a
+/// final chunk, so the caller sees a truncated answer, never a silently shortened one.
+/// Returns whether the whole body was written.
+pub fn write_stream(
+    w: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    length: Option<u64>,
+    body: &mut dyn Read,
+    cap: u64,
+) -> std::io::Result<bool> {
+    let content_type = if !content_type.is_empty()
+        && content_type
+            .bytes()
+            .all(|c| c.is_ascii_graphic() || c == b' ')
+    {
+        content_type
+    } else {
+        "application/octet-stream"
+    };
+    let no_body = status == 204 || status == 304;
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+    if !no_body {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+        match length {
+            Some(n) => head.push_str(&format!("Content-Length: {n}\r\n")),
+            None => head.push_str("Transfer-Encoding: chunked\r\n"),
+        }
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    w.write_all(head.as_bytes())?;
+    if no_body {
+        w.flush()?;
+        return Ok(true);
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > cap {
+            w.flush()?;
+            return Ok(false);
+        }
+        if length.is_some() {
+            w.write_all(&buf[..n])?;
+        } else {
+            w.write_all(format!("{n:x}\r\n").as_bytes())?;
+            w.write_all(&buf[..n])?;
+            w.write_all(b"\r\n")?;
+        }
+    }
+    if let Some(n) = length {
+        if total != n {
+            w.flush()?;
+            return Ok(false);
+        }
+    } else {
+        w.write_all(b"0\r\n\r\n")?;
+    }
+    w.flush()?;
+    Ok(true)
+}
+
 /// A JSON error body in the form the compatible API uses (`message`), with our code.
 pub fn error_body(code: &str, detail: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"message": format!("{code}: {detail}"), "code": code}))
@@ -302,6 +370,33 @@ pub fn error_body(code: &str, detail: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streams_are_capped() {
+        let body = vec![b'x'; 300];
+        let mut out = Vec::new();
+        let done = write_stream(&mut out, 200, "text/plain", None, &mut &body[..], 1000).unwrap();
+        assert!(done);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Transfer-Encoding: chunked") && text.ends_with("0\r\n\r\n"));
+        let mut out = Vec::new();
+        let done = write_stream(&mut out, 200, "text/plain", None, &mut &body[..], 100).unwrap();
+        assert!(!done);
+        assert!(!String::from_utf8(out).unwrap().ends_with("0\r\n\r\n"));
+        let mut out = Vec::new();
+        let done =
+            write_stream(&mut out, 200, "text/plain", Some(300), &mut &body[..], 1000).unwrap();
+        assert!(
+            done && String::from_utf8(out)
+                .unwrap()
+                .contains("Content-Length: 300")
+        );
+        // Shorter than announced: reported as cut.
+        let mut out = Vec::new();
+        let done =
+            write_stream(&mut out, 200, "text/plain", Some(400), &mut &body[..], 1000).unwrap();
+        assert!(!done);
+    }
+
     use super::*;
 
     fn parse(raw: &str) -> Result<Head, HttpError> {
