@@ -95,7 +95,7 @@ The image is `ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`: always by digest, ne
 2. **Compare the key with this file.** `sha256sum cosign.pub` (macOS: `shasum -a 256`) must
    answer
 
-   `c246cb30c1af5bfab5a36cb6a1209f907cd68c9443b3786ca1639534d85d7eab`
+   `8838b4e2f29b68a294bb1a9dd23726758dac33780a323ddd84c1cdd96cf757ef`
 
    If it differs, stop. The release page and
    this file are two sources; one alone proves nothing.

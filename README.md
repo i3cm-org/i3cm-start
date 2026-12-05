@@ -57,7 +57,7 @@ that runs it. Verify the image with the release key [`cosign.pub`](cosign.pub) f
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/i3cm-org/i3cm-start/main/cosign.pub
 sha256sum cosign.pub
-# c246cb30c1af5bfab5a36cb6a1209f907cd68c9443b3786ca1639534d85d7eab
+# 8838b4e2f29b68a294bb1a9dd23726758dac33780a323ddd84c1cdd96cf757ef
 cosign verify --key cosign.pub --insecure-ignore-tlog=true \
   ghcr.io/i3cm-org/i3cm-start@sha256:<digest>
 ```
