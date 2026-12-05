@@ -180,14 +180,117 @@ pub fn status_field(name: &str) -> Option<String> {
         .map(|v| v.trim().to_string())
 }
 
-/// Whether this process holds no capability (permitted, effective, ambient) and has
-/// `no_new_privs` set.
-pub fn privileges_dropped() -> bool {
-    let zero = |f: &str| status_field(f).is_some_and(|v| v.bytes().all(|c| c == b'0'));
-    zero("CapPrm")
-        && zero("CapEff")
-        && status_field("CapAmb").is_none_or(|v| v.bytes().all(|c| c == b'0'))
-        && status_field("NoNewPrivs").as_deref() == Some("1")
+/// `CAP_SETGID` and `CAP_SETUID`: the only capabilities the container keeps.
+pub const SETID_CAPS: u64 = (1 << 6) | (1 << 7);
+
+/// A capability set field of `/proc/<pid>/status` (hex).
+pub fn parse_caps(v: &str) -> Option<u64> {
+    u64::from_str_radix(v.trim(), 16).ok()
+}
+
+fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+        .map(str::trim)
+}
+
+/// Checks a `/proc/<pid>/status` text: no permitted, effective, inheritable or ambient
+/// capability, a bounding set within `bounding`, and `no_new_privs`.
+pub fn check_dropped(status: &str, bounding: u64) -> Result<(), String> {
+    let caps = |n: &str| {
+        field(status, n)
+            .and_then(parse_caps)
+            .ok_or_else(|| format!("{n} missing"))
+    };
+    for n in ["CapPrm", "CapEff", "CapInh"] {
+        if caps(n)? != 0 {
+            return Err(format!("{n} is not empty"));
+        }
+    }
+    if field(status, "CapAmb").and_then(parse_caps).unwrap_or(0) != 0 {
+        return Err("CapAmb is not empty".into());
+    }
+    let bnd = caps("CapBnd")?;
+    if bnd & !bounding != 0 {
+        return Err(format!("CapBnd {bnd:016x} is wider than {bounding:016x}"));
+    }
+    if field(status, "NoNewPrivs") != Some("1") {
+        return Err("NoNewPrivs is not set".into());
+    }
+    Ok(())
+}
+
+/// [`check_dropped`] for this process.
+pub fn privileges_dropped(bounding: u64) -> Result<(), String> {
+    let text = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    check_dropped(&text, bounding)
+}
+
+/// Keeps only `keep` of the permitted and effective capabilities (and no inheritable ones).
+pub fn restrict_capabilities(keep: u64) -> io::Result<()> {
+    let have = status_field("CapPrm")
+        .as_deref()
+        .and_then(parse_caps)
+        .unwrap_or(0);
+    let m = have & keep;
+    let header = CapHeader {
+        version: CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let lo = m as u32;
+    let hi = (m >> 32) as u32;
+    let data = [
+        CapData {
+            effective: lo,
+            permitted: lo,
+            inheritable: 0,
+        },
+        CapData {
+            effective: hi,
+            permitted: hi,
+            inheritable: 0,
+        },
+    ];
+    // SAFETY: header and two data elements as the version-3 interface wants.
+    let r = unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) };
+    if r == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Real, effective and saved user.
+pub fn res_uid() -> (u32, u32, u32) {
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    // SAFETY: three valid out pointers.
+    unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+    (r, e, s)
+}
+
+/// Real, effective and saved group.
+pub fn res_gid() -> (u32, u32, u32) {
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    // SAFETY: three valid out pointers.
+    unsafe { libc::getresgid(&mut r, &mut e, &mut s) };
+    (r, e, s)
+}
+
+/// Supplementary groups.
+pub fn groups() -> Vec<u32> {
+    let mut g = vec![0 as libc::gid_t; 256];
+    // SAFETY: the buffer holds 256 entries.
+    let n = unsafe { libc::getgroups(256, g.as_mut_ptr()) };
+    g.truncate(n.max(0) as usize);
+    g
+}
+
+/// Sets `signals` to "ignore" (for roles that do not handle them yet).
+pub fn ignore_signals(signals: &[i32]) {
+    for s in signals {
+        // SAFETY: SIG_IGN is a valid disposition.
+        unsafe { libc::signal(*s, libc::SIG_IGN) };
+    }
 }
 
 /// The effective user of this process.
@@ -217,29 +320,92 @@ pub fn set_umask(mask: u32) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dropping_capabilities_works_without_privileges() {
+    /// Runs `cat /proc/self/status` as user 0 of a new user namespace, where the process
+    /// holds every capability, after `prepare` ran between fork and exec.
+    fn status_in_userns(drop: bool) -> Option<String> {
         use std::os::unix::process::CommandExt;
+        let uid = euid();
+        let gid = unsafe { libc::getegid() };
+        let uid_map = format!("0 {uid} 1\0");
+        let gid_map = format!("0 {gid} 1\0");
         let mut c = std::process::Command::new("cat");
         c.arg("/proc/self/status");
+        let write = |path: &'static [u8], text: &[u8]| -> io::Result<()> {
+            // SAFETY: async-signal-safe calls on prepared buffers.
+            unsafe {
+                let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let n = libc::write(fd, text.as_ptr().cast(), text.len() - 1);
+                libc::close(fd);
+                if n < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
-            c.pre_exec(|| {
-                unblock_all()?;
-                drop_capabilities()?;
+            c.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                write(b"/proc/self/setgroups\0", b"deny\0")?;
+                write(b"/proc/self/uid_map\0", uid_map.as_bytes())?;
+                write(b"/proc/self/gid_map\0", gid_map.as_bytes())?;
+                if drop {
+                    drop_capabilities()?;
+                }
                 set_no_new_privs()
             });
         }
-        let out = String::from_utf8(c.output().unwrap().stdout).unwrap();
-        let field = |n: &str| {
-            out.lines()
-                .find_map(|l| l.strip_prefix(n)?.strip_prefix(':'))
-                .map(|v| v.trim().to_string())
-                .unwrap()
+        let out = c.output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn dropping_capabilities_takes_effect() {
+        // Control: without the drop, user 0 of the namespace keeps its capabilities across
+        // exec, even with no_new_privs. Where unprivileged user namespaces are disabled the
+        // control fails, and nothing can be shown here (the container test covers it).
+        let Some(control) = status_in_userns(false) else {
+            eprintln!("skipped: no unprivileged user namespaces on this host");
+            assert!(
+                std::env::var_os("I3CM_REQUIRE_USERNS").is_none(),
+                "user namespaces required"
+            );
+            return;
         };
-        assert_eq!(field("CapEff"), "0000000000000000");
-        assert_eq!(field("CapPrm"), "0000000000000000");
-        assert_eq!(field("NoNewPrivs"), "1");
+        let eff = |t: &str| field(t, "CapEff").and_then(parse_caps).unwrap();
+        assert_ne!(eff(&control), 0, "control holds no capabilities");
+        assert!(check_dropped(&control, u64::MAX).is_err());
+        let dropped = status_in_userns(true).unwrap();
+        assert_eq!(eff(&dropped), 0);
+        check_dropped(&dropped, u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn checking_a_status_text() {
+        let ok = "Name:\tx\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\n\
+                  CapEff:\t0000000000000000\nCapBnd:\t00000000000000c0\n\
+                  CapAmb:\t0000000000000000\nNoNewPrivs:\t1\n";
+        check_dropped(ok, SETID_CAPS).unwrap();
+        for (from, to) in [
+            ("CapPrm:\t0000000000000000", "CapPrm:\t0000000000000080"),
+            ("CapEff:\t0000000000000000", "CapEff:\t0000000000000040"),
+            ("CapInh:\t0000000000000000", "CapInh:\t0000000000000001"),
+            ("CapAmb:\t0000000000000000", "CapAmb:\t0000000000000080"),
+            ("CapBnd:\t00000000000000c0", "CapBnd:\t00000000000000c1"),
+            ("NoNewPrivs:\t1", "NoNewPrivs:\t0"),
+            ("CapEff:\t0000000000000000\n", ""),
+        ] {
+            let bad = ok.replace(from, to);
+            assert!(check_dropped(&bad, SETID_CAPS).is_err(), "{to}");
+        }
+        assert_eq!(parse_caps("00000000000000c0"), Some(SETID_CAPS));
     }
 
     #[test]

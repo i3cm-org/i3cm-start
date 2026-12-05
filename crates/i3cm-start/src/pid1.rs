@@ -62,8 +62,11 @@ fn report(h: &Halt) {
     );
 }
 
+/// The program in the image; children are started from this fixed path (no `/proc`).
+pub const PROGRAM: &str = "/usr/bin/i3cm-start";
+
 fn command(role: &str) -> Command {
-    let mut c = Command::new("/proc/self/exe");
+    let mut c = Command::new(PROGRAM);
     c.arg0("i3cm-start")
         .arg(role)
         .env_clear()
@@ -108,11 +111,70 @@ fn spawn(mut c: Command) -> std::io::Result<u32> {
     c.spawn().map(|child| child.id())
 }
 
-/// Everything before the children start.
-pub fn prepare(start: &StartArgs, l: &Layout) -> Result<(), Halt> {
-    layout::prepare_dirs(l, 0, (CONTROLLER_UID, CONTROLLER_GID))?;
+/// PID 1 keeps only `SETUID` and `SETGID`; a wider bounding set means the container was
+/// not started with the documented command, and the children would inherit it.
+// ASSUMPTION: the code `runtime.caps_too_wide` is new.
+pub fn check_own_capabilities(status: &str) -> Result<(), Halt> {
+    let bnd = status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapBnd:"))
+        .and_then(sys::parse_caps);
+    match bnd {
+        Some(b) if b & !sys::SETID_CAPS == 0 => Ok(()),
+        _ => Err(Halt {
+            code: "runtime.caps_too_wide",
+            detail: format!(
+                "the container holds more capabilities than SETUID and SETGID (CapBnd {})",
+                bnd.map(|b| format!("{b:016x}"))
+                    .unwrap_or_else(|| "unknown".into())
+            ),
+            next: "start the container with --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+                   --security-opt no-new-privileges",
+        }),
+    }
+}
+
+/// Everything before the children start; returns notes for the log.
+pub fn prepare(start: &StartArgs, l: &Layout) -> Result<Vec<String>, Halt> {
+    check_own_capabilities(&std::fs::read_to_string("/proc/self/status").unwrap_or_default())?;
+    let notes = layout::prepare_dirs(l, 0, (CONTROLLER_UID, CONTROLLER_GID))?;
     let socket = layout::find_runtime_socket(&l.runtime_sockets)?;
-    crate::handover::write_settings(start, l, &socket, CONTROLLER_GID)
+    crate::handover::write_settings(start, l, &socket, CONTROLLER_GID)?;
+    crate::handover::write_start_args(start, l, CONTROLLER_GID)?;
+    Ok(notes)
+}
+
+/// Limits PID 1 itself: `no_new_privs`, membership in the controller's group (to hand it
+/// `start-args.json`), and only `SETUID` and `SETGID` left.
+fn limit_self() {
+    if let Err(e) = sys::set_no_new_privs() {
+        eprintln!("i3cm-start: cannot set no_new_privs: {e}");
+    }
+    if let Err(e) = sys::set_identity(0, 0, &[CONTROLLER_GID]) {
+        eprintln!("i3cm-start: cannot join the controller's group: {e}");
+    }
+    if let Err(e) = sys::restrict_capabilities(sys::SETID_CAPS) {
+        eprintln!("i3cm-start: cannot restrict capabilities: {e}");
+    }
+}
+
+/// Stays as PID 1 without starting anything, repeating `h` every minute, until `SIGTERM`.
+/// Used for a wrong start command: ending would make `--restart always` loop.
+pub fn halt_forever(h: Halt) -> ! {
+    let _ = sys::block(SIGNALS);
+    loop {
+        report(&h);
+        let until = Instant::now() + RECHECK;
+        while Instant::now() < until {
+            if let Some(Action::Shutdown) =
+                sys::wait_signal(SIGNALS, Duration::from_secs(1)).map(action)
+            {
+                say("ending");
+                std::process::exit(0);
+            }
+            sys::reap();
+        }
+    }
 }
 
 /// Runs PID 1.
@@ -121,6 +183,7 @@ pub fn run(start: StartArgs) -> ! {
     if let Err(e) = sys::block(SIGNALS) {
         eprintln!("i3cm-start: cannot block signals: {e}");
     }
+    limit_self();
     say(&format!("{} as PID 1", crate::output::VERSION));
     let l = Layout::container();
     let mut sup: Option<Supervisor> = None;
@@ -130,7 +193,10 @@ pub fn run(start: StartArgs) -> ! {
         let now = Instant::now();
         if sup.is_none() && now >= next_check {
             match prepare(&start, &l) {
-                Ok(()) => {
+                Ok(notes) => {
+                    for n in notes {
+                        say(&n);
+                    }
                     if last_halt.take().is_some() {
                         say("prerequisites in order again");
                     }
@@ -164,7 +230,10 @@ pub fn run(start: StartArgs) -> ! {
         let signal = sys::wait_signal(SIGNALS, Duration::from_secs(1));
         match signal.map(action) {
             Some(Action::Shutdown) => {
-                say("ending");
+                match &last_halt {
+                    Some(h) => say(&format!("ending while stopped ({})", h.code)),
+                    None => say("ending"),
+                }
                 if let Some(s) = sup.as_mut() {
                     s.shutdown(&[("controld", CONTROLLER_GRACE), ("proxyd", PROXY_GRACE)]);
                 }
@@ -189,6 +258,15 @@ pub fn run(start: StartArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_capabilities() {
+        check_own_capabilities("CapBnd:\t00000000000000c0\n").unwrap();
+        check_own_capabilities("CapBnd:\t0000000000000000\n").unwrap();
+        let h = check_own_capabilities("CapBnd:\t00000000a80425fb\n").unwrap_err();
+        assert_eq!(h.code, "runtime.caps_too_wide");
+        assert!(check_own_capabilities("").is_err());
+    }
 
     #[test]
     fn signals_and_actions() {

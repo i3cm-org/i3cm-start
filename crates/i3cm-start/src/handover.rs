@@ -44,7 +44,13 @@ pub fn write_settings(
     runtime_socket: &Path,
     controller_gid: u32,
 ) -> Result<(), Halt> {
-    if start.mode.is_none() && !l.proxy.join("latch.json").exists() {
+    let latch = l.proxy.join("latch.json");
+    let saved = latch.try_exists().map_err(|e| Halt {
+        code: "state.bad_permissions",
+        detail: format!("{}: {e}", latch.display()),
+        next: "restore owner and mode as documented",
+    })?;
+    if start.mode.is_none() && !saved {
         return Err(Halt {
             code: "start.no_mode",
             detail: "no mode given and no saved state".into(),
@@ -57,6 +63,50 @@ pub fn write_settings(
         detail: format!("{}: {e}", l.settings.display()),
         next: "mount a tmpfs at /run",
     })
+}
+
+/// File name of the start arguments for the controller, in the run directory.
+pub const START_ARGS: &str = "start-args.json";
+
+/// The start arguments for the controller. None of them is secret (the start command takes
+/// no secret); the controller compares them with `start.yaml`, or writes that file on the
+/// first start.
+pub fn start_args(start: &StartArgs) -> Value {
+    json!({
+        "format": 1,
+        "mode": start.mode.map(|m| m.as_str()),
+        "development": start.development,
+        "tenant": start.tenant,
+        "login": start.login,
+        "port": start.port,
+        "publicName": start.public_name,
+        "operator": start.operator,
+        "behindProxy": start.behind_proxy,
+        "httpPort": start.http_port,
+        "httpsPort": start.https_port,
+        "tlsCert": start.tls_cert,
+        "instance": start.instance,
+        "avoidSubnets": start.avoid_subnets,
+        "restore": start.restore,
+    })
+}
+
+/// Writes the start arguments to `<run dir>/start-args.json`: owner 0, group of the
+/// controller, mode 0640. PID 1 cannot write into `ctl/` (no `CAP_DAC_OVERRIDE`), so the
+/// controller reads them here.
+// ASSUMPTION: the specification has PID 1 write `start.yaml`, which its rights do not
+// allow; this hand-over keeps the arguments from being lost until that is settled.
+pub fn write_start_args(start: &StartArgs, l: &Layout, controller_gid: u32) -> Result<(), Halt> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = l.run_dir.join(START_ARGS);
+    let bad = |e: std::io::Error| Halt {
+        code: "state.bad_permissions",
+        detail: format!("{}: {e}", path.display()),
+        next: "mount a tmpfs at /run",
+    };
+    write_private(&path, start_args(start).to_string().as_bytes()).map_err(bad)?;
+    std::os::unix::fs::chown(&path, None, Some(controller_gid)).map_err(bad)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).map_err(bad)
 }
 
 #[cfg(test)]
@@ -93,6 +143,29 @@ mod tests {
         write_settings(&none, &l, &l.runtime_sockets[0], 10001).unwrap();
         let read = proxyd::settings::Settings::read(&l.settings, crate::sys::euid()).unwrap();
         assert!(read.mode.is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_controller_gets_all_start_arguments() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = temp_dir("args");
+        let l = Layout::below(&base);
+        std::fs::create_dir_all(&l.run_dir).unwrap();
+        let s =
+            start("solo --development --tenant acme --login eve --port 8091 --restore P-backup-1");
+        let gid = unsafe { libc::getegid() };
+        write_start_args(&s, &l, gid).unwrap();
+        let p = l.run_dir.join(START_ARGS);
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o640);
+        assert_eq!(m.gid(), gid);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["mode"], "solo");
+        assert_eq!(v["tenant"], "acme");
+        assert_eq!(v["login"], "eve");
+        assert_eq!(v["port"], 8091);
+        assert_eq!(v["restore"], "P-backup-1");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

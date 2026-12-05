@@ -20,6 +20,8 @@ struct Slot {
     pid: Option<i32>,
     started: Option<Instant>,
     failures: u32,
+    quick: u32,
+    stopped: bool,
     next_start: Instant,
 }
 
@@ -35,6 +37,16 @@ pub fn backoff(failures: u32) -> Duration {
 
 /// How long a child must run to reset its count of crashes.
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+
+/// A run shorter than this counts as a failure at start.
+pub const QUICK: Duration = Duration::from_secs(1);
+/// Failures at start in a row after which a child is no longer restarted.
+// ASSUMPTION: three; the case is logged as `child.crash_loop` (new code).
+pub const MAX_QUICK: u32 = 3;
+/// Exit code with which a child reports a case a person has to decide (not restarted).
+pub const EXIT_STOPPED: i32 = crate::exit::STOPPED;
+/// How long PID 1 waits for a child after `SIGKILL`.
+pub const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// The children of PID 1.
 pub struct Supervisor {
@@ -54,6 +66,8 @@ impl Supervisor {
                     pid: None,
                     started: None,
                     failures: 0,
+                    quick: 0,
+                    stopped: false,
                     next_start: now,
                 })
                 .collect(),
@@ -69,10 +83,15 @@ impl Supervisor {
             .and_then(|s| s.pid)
     }
 
+    /// Whether a child is stopped for good (until the container restarts).
+    pub fn is_stopped(&self, name: &str) -> bool {
+        self.slots.iter().any(|s| s.spec.name == name && s.stopped)
+    }
+
     /// Starts every child that is not running and whose pause is over.
     pub fn start_due(&mut self, now: Instant) {
         for s in &mut self.slots {
-            if s.pid.is_some() || now < s.next_start {
+            if s.stopped || s.pid.is_some() || now < s.next_start {
                 continue;
             }
             match (s.spec.spawn)() {
@@ -97,6 +116,25 @@ impl Supervisor {
         };
         s.pid = None;
         let ran = s.started.map(|t| now.duration_since(t)).unwrap_or_default();
+        if exit == Exit::Code(EXIT_STOPPED) {
+            s.stopped = true;
+            (self.log)(format!(
+                "stopped: {} reported a case a person has to decide (see its last line); \
+                 not restarted until the container restarts",
+                s.spec.name
+            ));
+            return true;
+        }
+        s.quick = if ran < QUICK { s.quick + 1 } else { 0 };
+        if s.quick >= MAX_QUICK {
+            s.stopped = true;
+            (self.log)(format!(
+                "stopped: child.crash_loop: {} ended {MAX_QUICK} times right after its start \
+                 ({exit:?}); next: read its last lines, fix the cause, restart the container",
+                s.spec.name
+            ));
+            return true;
+        }
         if ran >= HEALTHY_AFTER {
             s.failures = 0;
         }
@@ -160,9 +198,14 @@ impl Supervisor {
                     grace.as_secs()
                 ));
                 let _ = sys::send(pid, libc::SIGKILL);
-                while self.slots[i].pid.is_some() {
-                    std::thread::sleep(Duration::from_millis(5));
+                let until = Instant::now() + KILL_WAIT;
+                while self.slots[i].pid.is_some() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
                     self.reap_quietly();
+                }
+                if self.slots[i].pid.is_some() {
+                    (self.log)(format!("{name} did not end after SIGKILL; left behind"));
+                    self.slots[i].pid = None;
                 }
             }
         }

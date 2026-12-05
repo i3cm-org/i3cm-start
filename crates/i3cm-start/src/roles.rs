@@ -17,14 +17,72 @@ pub fn started_by_pid1() -> Result<(), String> {
     }
 }
 
-/// Drops what is left and checks it.
-pub fn drop_privileges() -> Result<(), String> {
-    sys::drop_capabilities().map_err(|e| format!("cannot drop capabilities: {e}"))?;
-    sys::set_no_new_privs().map_err(|e| format!("cannot set no_new_privs: {e}"))?;
-    if !sys::privileges_dropped() {
-        return Err("capabilities are still held".into());
+/// The identity a role must have after PID 1 started it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// Real, effective and saved user.
+    pub uid: u32,
+    /// Real, effective and saved group.
+    pub gid: u32,
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+}
+
+impl Identity {
+    /// The proxy: user 0, member of the controller's group.
+    pub fn proxy() -> Identity {
+        Identity {
+            uid: 0,
+            gid: 0,
+            groups: vec![crate::layout::CONTROLLER_GID],
+        }
+    }
+
+    /// The controller: user and group 10001, no other group.
+    pub fn controller() -> Identity {
+        Identity {
+            uid: crate::layout::CONTROLLER_UID,
+            gid: crate::layout::CONTROLLER_GID,
+            groups: vec![],
+        }
+    }
+}
+
+/// Compares what the process has with what it must have.
+pub fn check_identity(
+    want: &Identity,
+    uids: (u32, u32, u32),
+    gids: (u32, u32, u32),
+    groups: &[u32],
+) -> Result<(), String> {
+    if uids != (want.uid, want.uid, want.uid) {
+        return Err(format!("users {uids:?}, expected {}", want.uid));
+    }
+    if gids != (want.gid, want.gid, want.gid) {
+        return Err(format!("groups {gids:?}, expected {}", want.gid));
+    }
+    let mut g = groups.to_vec();
+    g.sort_unstable();
+    g.dedup();
+    if g != want.groups {
+        return Err(format!(
+            "supplementary groups {g:?}, expected {:?}",
+            want.groups
+        ));
     }
     Ok(())
+}
+
+/// Signals PID 1 passes on that the roles do not handle yet: ignored, so that they do not
+/// end a role.
+pub const IGNORED_SIGNALS: &[i32] = &[libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2];
+
+/// Drops what is left and checks capabilities, `no_new_privs` and identity.
+pub fn drop_privileges(want: &Identity) -> Result<(), String> {
+    sys::drop_capabilities().map_err(|e| format!("cannot drop capabilities: {e}"))?;
+    sys::set_no_new_privs().map_err(|e| format!("cannot set no_new_privs: {e}"))?;
+    sys::privileges_dropped(sys::SETID_CAPS)?;
+    check_identity(want, sys::res_uid(), sys::res_gid(), &sys::groups())
 }
 
 /// Waits until `path` is a socket, checking every `every`.
@@ -46,15 +104,11 @@ pub fn wait_for_socket(path: &Path, every: Duration, mut waiting: impl FnMut()) 
 /// The controller of this build: it waits for the proxy socket and then stays, whether or
 /// not the instance is ready. Stages, the kernel API and the commands come later.
 pub fn controld() -> ! {
-    let fail = |m: String| -> ! {
-        eprintln!("controller: stopped: {m}");
-        std::process::exit(1)
-    };
-    if let Err(e) = started_by_pid1().and_then(|_| drop_privileges()) {
-        fail(e);
-    }
-    if sys::euid() == 0 {
-        fail("the controller never runs as user 0".into());
+    sys::set_umask(0o077);
+    sys::ignore_signals(IGNORED_SIGNALS);
+    if let Err(e) = started_by_pid1().and_then(|_| drop_privileges(&Identity::controller())) {
+        eprintln!("controller: stopped: {e}");
+        std::process::exit(crate::exit::STOPPED)
     }
     let sock = Path::new("/run/i3cm").join(proxyd::PROXY_SOCKET);
     wait_for_socket(&sock, Duration::from_secs(1), || {
@@ -70,12 +124,13 @@ pub fn controld() -> ! {
 
 /// The proxy.
 pub fn proxyd(settings: &str) -> ! {
-    if let Err(e) = started_by_pid1().and_then(|_| drop_privileges()) {
+    sys::ignore_signals(IGNORED_SIGNALS);
+    if let Err(e) = started_by_pid1().and_then(|_| drop_privileges(&Identity::proxy())) {
         eprintln!(
             "proxy: {}",
             serde_json::json!({"event": "stopped", "detail": e})
         );
-        std::process::exit(1);
+        std::process::exit(crate::exit::STOPPED);
     }
     proxyd::entry::run(settings)
 }
@@ -84,6 +139,20 @@ pub fn proxyd(settings: &str) -> ! {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn identities() {
+        let c = Identity::controller();
+        check_identity(&c, (10001, 10001, 10001), (10001, 10001, 10001), &[]).unwrap();
+        // A saved user 0 would allow going back.
+        assert!(check_identity(&c, (10001, 10001, 0), (10001, 10001, 10001), &[]).is_err());
+        assert!(check_identity(&c, (10001, 10001, 10001), (10001, 0, 10001), &[]).is_err());
+        assert!(check_identity(&c, (10001, 10001, 10001), (10001, 10001, 10001), &[0]).is_err());
+        let p = Identity::proxy();
+        check_identity(&p, (0, 0, 0), (0, 0, 0), &[10001, 10001]).unwrap();
+        assert!(check_identity(&p, (0, 0, 0), (0, 0, 0), &[]).is_err());
+        assert!(check_identity(&p, (0, 0, 0), (0, 0, 0), &[10001, 0]).is_err());
+    }
 
     #[test]
     fn roles_refuse_to_run_outside_pid1() {

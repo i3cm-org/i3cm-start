@@ -146,98 +146,172 @@ pub fn check_dir(rule: &DirRule) -> Result<bool, Halt> {
     Ok(true)
 }
 
-fn create_dir(rule: &DirRule, euid: u32) -> std::io::Result<()> {
+/// Mode of the state root while a directory is created there for another user.
+pub const OPEN_MODE: u32 = 0o1733;
+
+fn create_dir(rule: &DirRule, euid: u32, parent_mode: u32) -> std::io::Result<()> {
     if rule.uid == euid {
         fs::DirBuilder::new().mode(rule.mode).create(&rule.path)?;
         // The umask may have taken bits away.
         return fs::set_permissions(&rule.path, fs::Permissions::from_mode(rule.mode));
     }
-    create_dir_as(rule)
+    create_dir_as(rule, parent_mode)
 }
 
 /// Creates a directory owned by another user without `CAP_CHOWN` (the container has only
-/// `SETUID` and `SETGID`): the parent is opened for a moment (mode 1733), a child process
-/// takes the user and creates the directory, then the parent gets its mode back. Nothing
-/// else runs in the container at this point.
-fn create_dir_as(rule: &DirRule) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
+/// `SETUID` and `SETGID`). Needed only when the image's directories did not reach the
+/// volume (a bind mount instead of a named volume): the parent is opened for a moment
+/// (mode 1733), a child process takes the user and creates the directory, then the parent
+/// gets its fixed mode `parent_mode` back. Nothing else runs in the container at this point;
+/// a parent left at 1733 by a crash is recognised and repaired by the next start.
+fn create_dir_as(rule: &DirRule, parent_mode: u32) -> std::io::Result<()> {
     let parent = rule
         .path
         .parent()
         .ok_or_else(|| std::io::Error::other("no parent"))?;
-    let before = fs::metadata(parent)?.mode() & 0o7777;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o1733))?;
-    let (uid, gid, mode) = (rule.uid, rule.gid, rule.mode);
     let path = std::ffi::CString::new(rule.path.as_os_str().as_encoded_bytes())
         .map_err(std::io::Error::other)?;
-    let mut c = std::process::Command::new("/proc/self/exe");
-    c.arg0("i3cm-start").arg("version");
-    // SAFETY: only async-signal-safe calls between fork and exec; the path was prepared
-    // before the fork.
-    unsafe {
-        c.pre_exec(move || {
-            crate::sys::set_identity(uid, gid, &[])?;
-            if libc::mkdir(path.as_ptr(), mode as libc::mode_t) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::chmod(path.as_ptr(), mode as libc::mode_t) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Nothing left to do: end here instead of running the program.
-            libc::_exit(0)
-        });
+    let (uid, gid, mode) = (rule.uid, rule.gid, rule.mode as libc::mode_t);
+    fs::set_permissions(parent, fs::Permissions::from_mode(OPEN_MODE))?;
+    // SAFETY: the child runs only async-signal-safe calls on data prepared before the fork,
+    // then `_exit`.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        unsafe {
+            let ok = crate::sys::set_identity(uid, gid, &[]).is_ok()
+                && libc::mkdir(path.as_ptr(), mode) == 0
+                && libc::chmod(path.as_ptr(), mode) == 0;
+            libc::_exit(if ok { 0 } else { 1 });
+        }
     }
-    let r = c.stdout(std::process::Stdio::null()).status();
-    let restore = fs::set_permissions(parent, fs::Permissions::from_mode(before));
-    let status = r?;
+    let mut status = 0;
+    let waited = if child > 0 {
+        // SAFETY: waits for this one child.
+        unsafe { libc::waitpid(child, &mut status, 0) }
+    } else {
+        -1
+    };
+    let restore = fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode));
+    if child < 0 || waited != child {
+        return Err(std::io::Error::other("cannot start the helper process"));
+    }
     restore?;
-    if !status.success() {
+    if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
         return Err(std::io::Error::other(format!(
-            "creating as user {uid} failed ({status})"
+            "creating it as user {uid} failed"
         )));
     }
     Ok(())
 }
 
-/// Creates missing directories and checks all of them.
-pub fn prepare_dirs(l: &Layout, root_uid: u32, controller: (u32, u32)) -> Result<(), Halt> {
+/// Creates missing directories and checks all of them. Returns notes for the log.
+pub fn prepare_dirs(
+    l: &Layout,
+    root_uid: u32,
+    controller: (u32, u32),
+) -> Result<Vec<String>, Halt> {
+    let mut notes = Vec::new();
     if l.require_volume {
-        check_volume(&l.state_root)?;
+        check_volume(&l.state_root, &read_mountinfo())?;
     }
-    for rule in dir_rules(l, root_uid, controller) {
-        if !check_dir(&rule)? {
-            if let Err(e) = create_dir(&rule, crate::sys::euid()) {
+    let rules = dir_rules(l, root_uid, controller);
+    let root_mode = rules[0].mode;
+    // A crash while a directory was created for another user leaves the root at 1733:
+    // our own state, so it is put back.
+    if let Ok(m) = fs::symlink_metadata(&l.state_root) {
+        if m.is_dir() && m.uid() == root_uid && m.mode() & 0o7777 == OPEN_MODE {
+            fs::set_permissions(&l.state_root, fs::Permissions::from_mode(root_mode)).map_err(
+                |e| Halt {
+                    code: "state.bad_permissions",
+                    detail: format!("{}: {e}", l.state_root.display()),
+                    next: "restore owner and mode as documented",
+                },
+            )?;
+            notes.push(format!(
+                "{} was left at mode 1733 by an interrupted start; set back to {root_mode:o}",
+                l.state_root.display()
+            ));
+        }
+    }
+    for rule in &rules {
+        // The image carries `ctl/` for its copy into a fresh named volume. Should a runtime
+        // copy it without its owner, an empty directory owned by PID 1 is left there: that
+        // one is taken away and created again for its owner.
+        // ASSUMPTION: only an empty directory with the right mode and PID 1 as owner.
+        if rule.uid != root_uid && empty_dir_of(&rule.path, root_uid, rule.mode) {
+            let _ = fs::remove_dir(&rule.path);
+            notes.push(format!(
+                "{} came without its owner; created again",
+                rule.path.display()
+            ));
+        }
+        if !check_dir(rule)? {
+            if let Err(e) = create_dir(rule, crate::sys::euid(), root_mode) {
                 return halt(
                     "state.bad_permissions",
                     format!("cannot create {}: {e}", rule.path.display()),
                     "mount a writable volume at /var/lib/i3cm-start and a tmpfs at /run",
                 );
             }
-            check_dir(&rule)?;
+            check_dir(rule)?;
         }
     }
-    Ok(())
+    Ok(notes)
+}
+
+fn empty_dir_of(path: &Path, uid: u32, mode: u32) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o7777 == mode)
+        && fs::read_dir(path).is_ok_and(|mut d| d.next().is_none())
+}
+
+/// `/proc/self/mountinfo`, or empty.
+pub fn read_mountinfo() -> String {
+    fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+}
+
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push(((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The mount points listed in a `mountinfo` text.
+pub fn mount_points(mountinfo: &str) -> Vec<String> {
+    mountinfo
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(unescape_mount)
+        .collect()
 }
 
 /// The state root must be a mount of its own: without a volume the state would live in the
 /// container and be lost with it.
-// ASSUMPTION: checked by comparing the device with that of the parent directory; the code
+// ASSUMPTION: checked against the mount points in `/proc/self/mountinfo`; the code
 // `state.no_volume` is new.
-pub fn check_volume(root: &Path) -> Result<(), Halt> {
-    let next = "start the container with -v i3cm-start-state:/var/lib/i3cm-start";
-    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev());
-    let parent = root.parent().unwrap_or(Path::new("/"));
-    match (dev(root), dev(parent)) {
-        (Ok(a), Ok(b)) if a != b => Ok(()),
-        (Ok(_), Ok(_)) => halt(
-            "state.no_volume",
-            format!("{} is not a volume", root.display()),
-            next,
-        ),
-        (Err(e), _) | (_, Err(e)) => {
-            halt("state.no_volume", format!("{}: {e}", root.display()), next)
-        }
+pub fn check_volume(root: &Path, mountinfo: &str) -> Result<(), Halt> {
+    let want = root.to_string_lossy();
+    if mount_points(mountinfo).iter().any(|m| *m == want) {
+        return Ok(());
     }
+    halt(
+        "state.no_volume",
+        format!("{} is not a volume", root.display()),
+        "start the container with -v i3cm-start-state:/var/lib/i3cm-start",
+    )
 }
 
 /// Finds the runtime socket: the first candidate that is a socket.
@@ -343,13 +417,102 @@ mod tests {
     }
 
     #[test]
-    fn a_state_root_without_volume_stops() {
+    fn the_state_root_must_be_a_mount_point() {
+        let info = "22 1 0:21 / / rw,relatime - overlay overlay rw\n\
+                    40 22 0:45 / /var/lib/i3cm-start rw,nosuid - ext4 /dev/vda1 rw\n\
+                    41 22 0:46 / /run rw - tmpfs tmpfs rw\n\
+                    42 22 0:47 / /srv/with\\040space rw - ext4 /dev/vda2 rw\n";
+        check_volume(Path::new("/var/lib/i3cm-start"), info).unwrap();
+        check_volume(Path::new("/srv/with space"), info).unwrap();
+        for p in ["/var/lib", "/var/lib/i3cm-start/ctl", "/var/lib/i3cm"] {
+            assert_eq!(
+                check_volume(Path::new(p), info).unwrap_err().code,
+                "state.no_volume",
+                "{p}"
+            );
+        }
+        assert!(check_volume(Path::new("/var/lib/i3cm-start"), "").is_err());
+        // This process: `/` is always a mount point, a fresh directory never.
+        check_volume(Path::new("/"), &read_mountinfo()).unwrap();
         let base = temp_dir("vol");
-        assert_eq!(check_volume(&base).unwrap_err().code, "state.no_volume");
+        assert!(check_volume(&base, &read_mountinfo()).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_root_left_open_by_a_crash_is_repaired() {
+        let base = temp_dir("open");
+        let l = Layout::below(&base);
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.state_root)
+            .unwrap();
+        fs::set_permissions(&l.state_root, fs::Permissions::from_mode(OPEN_MODE)).unwrap();
+        let notes = prepare_dirs(&l, me().0, me()).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(fs::metadata(&l.state_root).unwrap().mode() & 0o7777, 0o755);
+        // Any other wrong mode is not ours to repair.
+        fs::set_permissions(&l.state_root, fs::Permissions::from_mode(0o775)).unwrap();
         assert_eq!(
-            check_volume(&base.join("missing")).unwrap_err().code,
-            "state.no_volume"
+            prepare_dirs(&l, me().0, me()).unwrap_err().code,
+            "state.bad_permissions"
         );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_empty_controller_directory_without_its_owner_is_made_again() {
+        if crate::sys::euid() == 0 {
+            return;
+        }
+        let base = temp_dir("copyup");
+        let l = Layout::below(&base);
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.state_root)
+            .unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&l.ctl).unwrap();
+        // The controller here is another user, which a test cannot become: the empty
+        // directory is taken away, creating it again fails, and the root is put back.
+        let h = prepare_dirs(&l, me().0, (me().0 + 1, me().1 + 1)).unwrap_err();
+        assert_eq!(h.code, "state.bad_permissions");
+        assert!(!l.ctl.exists());
+        assert_eq!(fs::metadata(&l.state_root).unwrap().mode() & 0o7777, 0o755);
+        // A directory with content is never taken away.
+        fs::DirBuilder::new().mode(0o700).create(&l.ctl).unwrap();
+        fs::write(l.ctl.join("start.yaml"), b"x").unwrap();
+        assert_eq!(
+            prepare_dirs(&l, me().0, (me().0 + 1, me().1 + 1))
+                .unwrap_err()
+                .code,
+            "state.bad_permissions"
+        );
+        assert!(l.ctl.join("start.yaml").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_failed_helper_puts_the_root_back() {
+        // A user that cannot be taken without privileges: the helper fails, the root is
+        // set back to its fixed mode.
+        if crate::sys::euid() == 0 {
+            return;
+        }
+        let base = temp_dir("helper");
+        let l = Layout::below(&base);
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.state_root)
+            .unwrap();
+        let rule = DirRule {
+            path: l.ctl.clone(),
+            uid: 10001,
+            gid: 10001,
+            mode: 0o700,
+        };
+        assert!(create_dir(&rule, crate::sys::euid(), 0o755).is_err());
+        assert_eq!(fs::metadata(&l.state_root).unwrap().mode() & 0o7777, 0o755);
+        assert!(!l.ctl.exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
