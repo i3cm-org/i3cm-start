@@ -1,0 +1,24 @@
+# Checks every push and pull request with the shared workflows of i3cm-org.
+# The release job (signing and publishing the image) is added together with the image.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    with:
+      kind: rust-workspace
+      public: true
+      tag-runner: github
+      rust-toolchain: stable
+      clippy-args: "--workspace --all-targets --all-features -- -D warnings"
+      build-command: "cargo build --locked --workspace --all-features"
+      test-command: "cargo test --locked --workspace --all-features"
