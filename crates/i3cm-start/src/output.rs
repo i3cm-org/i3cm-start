@@ -7,9 +7,30 @@ use serde_json::{json, Value};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The JSON object of a failed command.
-pub fn error_json(code: i32, id: &str, next: &str) -> Value {
-    json!({"ok": false, "code": code, "error": {"id": id, "next": next}, "data": null})
+pub fn error_json(code: i32, id: &str, detail: &str, next: &str) -> Value {
+    json!({
+        "ok": false, "code": code,
+        "error": {"id": id, "detail": detail, "next": next},
+        "data": null
+    })
 }
+
+/// Reports a failed command (stderr, and stdout with `--json`) and returns its exit code.
+pub fn fail(code: i32, id: &str, detail: &str, next: &str, json: bool) -> i32 {
+    if json {
+        println!("{}", error_json(code, id, detail, next));
+    }
+    eprintln!("i3cm-start: {detail} ({id}); next: {next}");
+    code
+}
+
+/// Error id of a wrong call.
+// ASSUMPTION: the ids `call.invalid`, `confirm.missing` and `terminal.missing` are new.
+pub const CALL_INVALID: &str = "call.invalid";
+/// Error id of a missing `--confirm`.
+pub const CONFIRM_MISSING: &str = "confirm.missing";
+/// Error id of a command that needs a terminal and has none.
+pub const TERMINAL_MISSING: &str = "terminal.missing";
 
 /// The JSON object of a successful command.
 pub fn ok_json(data: Value) -> Value {
@@ -32,12 +53,13 @@ pub const NOT_IMPLEMENTED: &str = "command.not_implemented";
 // ASSUMPTION: exit code 1 (error without a class of its own); none of the classes fits a
 // command that does not exist in this build, and code 3 would point to the host.
 pub fn not_implemented(name: &str, json: bool) -> i32 {
-    let next = "use a later release of i3cm-start";
-    if json {
-        println!("{}", error_json(crate::exit::ERROR, NOT_IMPLEMENTED, next));
-    }
-    eprintln!("i3cm-start: {name}: not implemented yet ({NOT_IMPLEMENTED}); {next}");
-    crate::exit::ERROR
+    fail(
+        crate::exit::ERROR,
+        NOT_IMPLEMENTED,
+        &format!("{name}: not implemented yet"),
+        "use a later release of i3cm-start",
+        json,
+    )
 }
 
 #[cfg(test)]
@@ -46,7 +68,8 @@ mod tests {
 
     #[test]
     fn json_forms() {
-        let e = error_json(1, NOT_IMPLEMENTED, "x");
+        let e = error_json(1, NOT_IMPLEMENTED, "d", "x");
+        assert_eq!(e["error"]["next"], "x");
         assert_eq!(e["ok"], false);
         assert_eq!(e["error"]["id"], NOT_IMPLEMENTED);
         let v: Value = serde_json::from_str(&version(true)).unwrap();

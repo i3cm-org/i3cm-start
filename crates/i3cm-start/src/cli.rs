@@ -88,8 +88,13 @@ pub enum Invocation {
     Controld,
     /// A command run through `exec`.
     Command(Command),
-    /// `help [<command>]`.
-    Help(Option<String>),
+    /// `help [<command>] [--json]`.
+    Help {
+        /// The command asked about.
+        command: Option<String>,
+        /// `--json`.
+        json: bool,
+    },
     /// `version [--json]`.
     Version {
         /// `--json`.
@@ -621,12 +626,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
             [_] => Ok(Invocation::Controld),
             _ => usage("usage: i3cm-start controld"),
         },
-        "help" | "--help" | "-h" => match args {
-            [_] => Ok(Invocation::Help(None)),
-            [_, c] if command_spec(c).is_some() => Ok(Invocation::Help(Some(c.clone()))),
-            [_, c] => usage(format!("unknown command {c:?}")),
-            _ => usage("usage: i3cm-start help [<command>]"),
-        },
+        "help" | "--help" | "-h" => {
+            let json = args[1..].iter().any(|a| a == "--json");
+            let rest: Vec<&String> = args[1..].iter().filter(|a| *a != "--json").collect();
+            match rest.as_slice() {
+                [] => Ok(Invocation::Help {
+                    command: None,
+                    json,
+                }),
+                [c] if command_spec(c).is_some() => Ok(Invocation::Help {
+                    command: Some((*c).clone()),
+                    json,
+                }),
+                [c] => usage(format!("unknown command {c:?}")),
+                _ => usage("usage: i3cm-start help [<command>] [--json]"),
+            }
+        }
         "version" | "--version" => match &args[1..] {
             [] => Ok(Invocation::Version { json: false }),
             [j] if j == "--json" => Ok(Invocation::Version { json: true }),
@@ -637,6 +652,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
             None => usage(format!("unknown command {name:?}; see i3cm-start help")),
         },
     }
+}
+
+/// Commands that change something only with `--confirm`; without it they end with exit 8
+/// before anything else happens.
+pub fn confirm_missing(c: &Command) -> bool {
+    let needs = match c.name {
+        "restore" | "upgrade" | "reset-state" => true,
+        "mode" => c.positional[0] == "solo",
+        _ => false,
+    };
+    needs && !c.options.contains_key("--confirm")
+}
+
+/// Commands that need a terminal at stdin and stdout (`invite --print`, `confirm-cert`).
+pub fn needs_terminal(c: &Command) -> bool {
+    c.name == "confirm-cert" || (c.name == "invite" && c.options.contains_key("--print"))
 }
 
 /// The text of `help`.
@@ -752,10 +783,19 @@ mod tests {
 
     #[test]
     fn help_and_version() {
-        assert_eq!(parse(&a("help")).unwrap(), Invocation::Help(None));
         assert_eq!(
-            parse(&a("help add-cert")).unwrap(),
-            Invocation::Help(Some("add-cert".into()))
+            parse(&a("help")).unwrap(),
+            Invocation::Help {
+                command: None,
+                json: false
+            }
+        );
+        assert_eq!(
+            parse(&a("help add-cert --json")).unwrap(),
+            Invocation::Help {
+                command: Some("add-cert".into()),
+                json: true
+            }
         );
         assert!(parse(&a("help nothing")).is_err());
         assert_eq!(
@@ -821,5 +861,28 @@ mod tests {
         ] {
             assert!(parse(&a(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn confirmation_and_terminal() {
+        for c in [
+            "restore P-backup-1",
+            "upgrade 2026.12",
+            "reset-state",
+            "mode solo",
+        ] {
+            assert!(confirm_missing(&cmd(c).unwrap()), "{c}");
+            assert!(
+                !confirm_missing(&cmd(&format!("{c} --confirm")).unwrap()),
+                "{c}"
+            );
+        }
+        assert!(!confirm_missing(
+            &cmd("mode backend --name i3cm.example.org").unwrap()
+        ));
+        assert!(!confirm_missing(&cmd("remove-cert --name acme").unwrap()));
+        assert!(needs_terminal(&cmd("invite --print").unwrap()));
+        assert!(needs_terminal(&cmd("confirm-cert --name acme").unwrap()));
+        assert!(!needs_terminal(&cmd("invite").unwrap()));
     }
 }
