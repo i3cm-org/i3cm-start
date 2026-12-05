@@ -1,0 +1,195 @@
+//! Keeping the two children alive: start, restart after a crash with a growing pause,
+//! pass signals on, and end them in order.
+
+use crate::sys::{self, Exit};
+use std::time::{Duration, Instant};
+
+/// Starts one child and returns its process id.
+pub type Spawn = Box<dyn Fn() -> std::io::Result<u32>>;
+
+/// A child PID 1 keeps.
+pub struct ChildSpec {
+    /// Name in the log.
+    pub name: &'static str,
+    /// How it is started.
+    pub spawn: Spawn,
+}
+
+struct Slot {
+    spec: ChildSpec,
+    pid: Option<i32>,
+    started: Option<Instant>,
+    failures: u32,
+    next_start: Instant,
+}
+
+/// The pause before the next start after `failures` crashes in a row: 1 s, doubling, at
+/// most 60 s.
+// ASSUMPTION: a child that ran 60 s or longer counts as healthy again.
+pub fn backoff(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        f => Duration::from_secs((1u64 << (f - 1).min(6)).min(60)),
+    }
+}
+
+/// How long a child must run to reset its count of crashes.
+pub const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+
+/// The children of PID 1.
+pub struct Supervisor {
+    slots: Vec<Slot>,
+    log: Box<dyn FnMut(String)>,
+}
+
+impl Supervisor {
+    /// Children in the order they start.
+    pub fn new(specs: Vec<ChildSpec>, log: Box<dyn FnMut(String)>) -> Supervisor {
+        let now = Instant::now();
+        Supervisor {
+            slots: specs
+                .into_iter()
+                .map(|spec| Slot {
+                    spec,
+                    pid: None,
+                    started: None,
+                    failures: 0,
+                    next_start: now,
+                })
+                .collect(),
+            log,
+        }
+    }
+
+    /// The process id of a running child.
+    pub fn pid_of(&self, name: &str) -> Option<i32> {
+        self.slots
+            .iter()
+            .find(|s| s.spec.name == name)
+            .and_then(|s| s.pid)
+    }
+
+    /// Starts every child that is not running and whose pause is over.
+    pub fn start_due(&mut self, now: Instant) {
+        for s in &mut self.slots {
+            if s.pid.is_some() || now < s.next_start {
+                continue;
+            }
+            match (s.spec.spawn)() {
+                Ok(pid) => {
+                    s.pid = Some(pid as i32);
+                    s.started = Some(now);
+                    (self.log)(format!("{} started (pid {pid})", s.spec.name));
+                }
+                Err(e) => {
+                    s.failures += 1;
+                    s.next_start = now + backoff(s.failures);
+                    (self.log)(format!("{} could not be started: {e}", s.spec.name));
+                }
+            }
+        }
+    }
+
+    /// Takes note of an ended process; `true` if it was one of the children.
+    pub fn ended(&mut self, pid: i32, exit: Exit, now: Instant) -> bool {
+        let Some(s) = self.slots.iter_mut().find(|s| s.pid == Some(pid)) else {
+            return false;
+        };
+        s.pid = None;
+        let ran = s.started.map(|t| now.duration_since(t)).unwrap_or_default();
+        if ran >= HEALTHY_AFTER {
+            s.failures = 0;
+        }
+        s.failures += 1;
+        s.next_start = now + backoff(s.failures);
+        (self.log)(format!(
+            "{} ended ({exit:?}); next start in {} s",
+            s.spec.name,
+            backoff(s.failures).as_secs()
+        ));
+        true
+    }
+
+    /// Collects every ended process: the children are noted, other orphans just reaped.
+    pub fn reap(&mut self, now: Instant) {
+        for (pid, exit) in sys::reap() {
+            self.ended(pid, exit, now);
+        }
+    }
+
+    /// Passes a signal on to every running child.
+    pub fn forward(&self, signal: i32) {
+        for s in &self.slots {
+            if let Some(pid) = s.pid {
+                let _ = sys::send(pid, signal);
+            }
+        }
+    }
+
+    /// Ends the children in the order given: `SIGTERM`, up to `grace` to end, then
+    /// `SIGKILL`. Children not named end last, with no grace.
+    pub fn shutdown(&mut self, order: &[(&str, Duration)]) {
+        let mut plan: Vec<(usize, Duration)> = order
+            .iter()
+            .filter_map(|(n, g)| {
+                self.slots
+                    .iter()
+                    .position(|s| s.spec.name == *n)
+                    .map(|i| (i, *g))
+            })
+            .collect();
+        for i in 0..self.slots.len() {
+            if !plan.iter().any(|(j, _)| *j == i) {
+                plan.push((i, Duration::ZERO));
+            }
+        }
+        for (i, grace) in plan {
+            let Some(pid) = self.slots[i].pid else {
+                continue;
+            };
+            let name = self.slots[i].spec.name;
+            let _ = sys::send(pid, libc::SIGTERM);
+            let until = Instant::now() + grace;
+            while self.slots[i].pid.is_some() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+                self.reap_quietly();
+            }
+            if self.slots[i].pid.is_some() {
+                (self.log)(format!(
+                    "{name} did not end within {} s; killed",
+                    grace.as_secs()
+                ));
+                let _ = sys::send(pid, libc::SIGKILL);
+                while self.slots[i].pid.is_some() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    self.reap_quietly();
+                }
+            }
+        }
+    }
+
+    fn reap_quietly(&mut self) {
+        for (pid, _) in sys::reap() {
+            if let Some(s) = self.slots.iter_mut().find(|s| s.pid == Some(pid)) {
+                s.pid = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn pauses_grow_and_stop_at_a_minute() {
+        let s = |n| Duration::from_secs(n);
+        assert_eq!(backoff(0), s(0));
+        assert_eq!(backoff(1), s(1));
+        assert_eq!(backoff(2), s(2));
+        assert_eq!(backoff(6), s(32));
+        assert_eq!(backoff(7), s(60));
+        assert_eq!(backoff(1000), s(60));
+    }
+}

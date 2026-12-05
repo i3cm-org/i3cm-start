@@ -25,9 +25,19 @@ fn main() {
             println!("{}", output::version(json));
             exit::OK
         }
-        Invocation::Start(_) => output::not_implemented("start", false),
-        Invocation::Proxyd(path) => proxyd::entry::run(&path),
-        Invocation::Controld => output::not_implemented("controld", false),
+        Invocation::Start(start) => {
+            if i3cm_start::sys::pid() != 1 {
+                eprintln!(
+                    "i3cm-start: the start runs only as the entry point of the container (PID 1); \
+                     see i3cm-start help"
+                );
+                exit::USAGE
+            } else {
+                i3cm_start::pid1::run(start)
+            }
+        }
+        Invocation::Proxyd(path) => i3cm_start::roles::proxyd(&path),
+        Invocation::Controld => i3cm_start::roles::controld(),
         Invocation::Command(c) => output::not_implemented(c.name, c.json()),
     };
     std::process::exit(code)

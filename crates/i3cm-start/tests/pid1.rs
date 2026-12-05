@@ -1,0 +1,132 @@
+//! Reaper, restart and signal handling of PID 1, without root. One test function: the
+//! reaper waits for any child, so nothing else in this binary may start processes.
+
+use i3cm_start::supervisor::{ChildSpec, Supervisor};
+use i3cm_start::sys::{self, Exit};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn spawn(cmd: &'static str) -> i3cm_start::supervisor::Spawn {
+    Box::new(move || {
+        Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .spawn()
+            .map(|c| c.id())
+    })
+}
+
+fn reap_until(pid: u32, within: Duration) -> Option<Exit> {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if let Some((_, e)) = sys::reap().into_iter().find(|(p, _)| *p == pid as i32) {
+            return Some(e);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+#[test]
+fn pid1_behaviour() {
+    // As PID 1 would be: the reaper of orphans.
+    sys::become_subreaper().unwrap();
+
+    // A child that ended is reaped with its exit code.
+    // The reaper below collects it, as PID 1 would.
+    #[allow(clippy::zombie_processes)]
+    let c = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+    assert_eq!(
+        reap_until(c.id(), Duration::from_secs(5)),
+        Some(Exit::Code(3))
+    );
+
+    // An orphan (the grandchild of a shell that already ended) is reaped too.
+    let out = Command::new("sh")
+        .args(["-c", "sleep 0.2 & echo $!"])
+        .output()
+        .unwrap();
+    let orphan: u32 = String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        reap_until(orphan, Duration::from_secs(5)),
+        Some(Exit::Code(0))
+    );
+
+    // Signals PID 1 takes are waited for, not delivered.
+    sys::block(&[libc::SIGUSR1]).unwrap();
+    // SAFETY: raise sends to this thread, where the signal is blocked.
+    unsafe { libc::raise(libc::SIGUSR1) };
+    assert_eq!(
+        sys::wait_signal(&[libc::SIGUSR1], Duration::from_secs(1)),
+        Some(libc::SIGUSR1)
+    );
+    assert_eq!(
+        sys::wait_signal(&[libc::SIGUSR1], Duration::from_millis(20)),
+        None
+    );
+
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l2 = log.clone();
+    let mut sup = Supervisor::new(
+        vec![
+            ChildSpec {
+                name: "controld",
+                spawn: spawn("trap 'exit 7' HUP; trap 'exit 0' TERM; while :; do sleep 0.05; done"),
+            },
+            ChildSpec {
+                name: "proxyd",
+                spawn: spawn("trap '' TERM; while :; do sleep 0.05; done"),
+            },
+        ],
+        Box::new(move |line| l2.lock().unwrap().push(line)),
+    );
+    sup.start_due(Instant::now());
+    let first = sup.pid_of("controld").unwrap();
+    assert!(sup.pid_of("proxyd").is_some());
+    std::thread::sleep(Duration::from_millis(100));
+
+    // A signal is passed on: the controller ends on SIGHUP with code 7 and is restarted
+    // after the pause.
+    sup.forward(libc::SIGHUP);
+    let until = Instant::now() + Duration::from_secs(5);
+    while sup.pid_of("controld").is_some() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+        sup.reap(Instant::now());
+    }
+    assert!(sup.pid_of("controld").is_none());
+    assert!(log.lock().unwrap().iter().any(|l| l.contains("Code(7)")));
+    sup.start_due(Instant::now());
+    assert!(
+        sup.pid_of("controld").is_none(),
+        "restarted before its pause"
+    );
+    sup.start_due(Instant::now() + Duration::from_secs(2));
+    let second = sup.pid_of("controld").unwrap();
+    assert_ne!(first, second);
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Shutdown: the controller ends on SIGTERM; the proxy ignores it and is killed after
+    // its grace.
+    let t = Instant::now();
+    sup.shutdown(&[
+        ("controld", Duration::from_secs(5)),
+        ("proxyd", Duration::from_millis(300)),
+    ]);
+    assert!(sup.pid_of("controld").is_none() && sup.pid_of("proxyd").is_none());
+    assert!(t.elapsed() < Duration::from_secs(4));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("proxyd did not end")));
+    assert!(!log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("controld did not end")));
+}
