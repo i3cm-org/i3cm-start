@@ -1,7 +1,7 @@
 //! Strict JSON helpers: duplicate keys, empty values, structural comparison.
 
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -68,19 +68,6 @@ impl<'de> Visitor<'de> for NoDupVisitor {
     }
 }
 
-/// Object keys whose entries are data (names), not fields: their entries are kept even when
-/// the entry's value is empty.
-const DATA_MAPS: [&str; 8] = [
-    "Labels",
-    "EndpointsConfig",
-    "ExposedPorts",
-    "Tmpfs",
-    "Sysctls",
-    "PortBindings",
-    "Config",
-    "StorageOpt",
-];
-
 /// `true` for null, false, 0, "", [] and {}.
 pub(crate) fn is_empty(v: &Value) -> bool {
     match v {
@@ -90,34 +77,6 @@ pub(crate) fn is_empty(v: &Value) -> bool {
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
-    }
-}
-
-/// Removes empty fields recursively, so that `"Binds": []` and an absent `Binds` compare equal.
-/// Entries of data maps (labels, networks, ...) are kept.
-pub(crate) fn prune(v: Value) -> Value {
-    prune_inner(v, false)
-}
-
-fn prune_inner(v: Value, keep_entries: bool) -> Value {
-    match v {
-        Value::Object(o) => {
-            let mut out = Map::new();
-            for (k, val) in o {
-                let data_map = DATA_MAPS.contains(&k.as_str());
-                let pruned = if keep_entries {
-                    prune_inner(val, false)
-                } else {
-                    prune_inner(val, data_map)
-                };
-                if keep_entries || !is_empty(&pruned) {
-                    out.insert(k, pruned);
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(a) => Value::Array(a.into_iter().map(|x| prune_inner(x, false)).collect()),
-        other => other,
     }
 }
 

@@ -8,16 +8,17 @@ use policy::names::{
 };
 use policy::role::Role;
 use policy::state::{
-    ContainerInfo, Features, ImageRule, KnownDeployment, Mode, NetworkInfo, Person, ProxyState,
-    RuntimeKind, RuntimeView, Source, TrustedRegistry, VolumeInfo,
+    ContainerInfo, Features, ImageRule, Ipv4Net, KnownDeployment, Mode, ModulePrefix, NetworkInfo,
+    Person, ProxyState, RuntimeKind, RuntimeView, Source, TrustedRegistry, VolumeInfo,
 };
-use policy::template::{render, FreeValues, SizeClass, VolumeChoice};
+use policy::template::{render_with_hash, FreeValues, SizeClass, VolumeChoice};
 use policy::{check_request, ContainerSpec, Request, Verdict};
 use serde_json::Value;
 
 pub const E: &str = "d0000000001";
 pub const E2: &str = "d0000000002";
 pub const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const OLD_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 pub const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const PASSWORD: &str = "Abcdefghijklmnopqrstuvwxyz012345";
 pub const KERNEL_IMAGE: &str = "ghcr.io/i3cm-org/i3cm-base";
@@ -52,6 +53,7 @@ pub fn named_state(instance: &str) -> ProxyState {
     let rule = |name: &str, roles: &[Role]| ImageRule {
         name: name.to_string(),
         roles: roles.to_vec(),
+        digests: vec![DIGEST.to_string()],
     };
     ProxyState {
         instance: InstanceName::new(instance).unwrap(),
@@ -96,9 +98,27 @@ pub fn named_state(instance: &str) -> ProxyState {
             rule(RUNNER_IMAGE, &[Role::Runner]),
             rule(TOOL_IMAGE, &[Role::Tool]),
             rule(ASSETS_IMAGE, &[Role::Assets]),
+            rule(OWN_IMAGE, &[Role::Drone, Role::Assets]),
         ],
-        org_module_prefixes: vec!["base-".into(), "i3cm-".into()],
-        list_module_prefixes: vec!["acme-".into()],
+        pulled_digests: vec![OLD_DIGEST.to_string()],
+        module_prefixes: vec![
+            ModulePrefix {
+                prefix: "base-".into(),
+                source: Source::Org,
+            },
+            ModulePrefix {
+                prefix: "i3cm-".into(),
+                source: Source::Org,
+            },
+            ModulePrefix {
+                prefix: "acme-".into(),
+                source: Source::List("acme".into()),
+            },
+        ],
+        host_routes: vec![
+            Ipv4Net::parse("192.168.178.0/24").unwrap(),
+            Ipv4Net::parse("10.88.0.0/16").unwrap(),
+        ],
         dev_packages: vec![],
         backup_open: None,
         runtime: RuntimeKind::Podman,
@@ -425,7 +445,7 @@ pub fn valid(state: &ProxyState, role: Role) -> (String, Value) {
 }
 
 pub fn render_value(state: &ProxyState, f: &FreeValues) -> Value {
-    let spec = render(state, f).expect("template renders");
+    let spec = render_with_hash(state, f).expect("template renders");
     serde_json::to_value(&spec).unwrap()
 }
 

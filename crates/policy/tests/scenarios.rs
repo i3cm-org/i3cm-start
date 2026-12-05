@@ -375,15 +375,11 @@ fn x13_same_verdict_for_the_same_spec() {
 }
 
 #[test]
-fn x13_forwarded_body_is_the_rendered_template() {
+fn x13_empty_fields_are_not_absent_fields() {
     let s = solo_dev();
     let (name, mut body) = valid(&s, Role::Drone);
-    // Empty fields a client may send are accepted but not forwarded.
     set(&mut body, "/HostConfig/Binds", json!([]));
-    set(&mut body, "/Tty", json!(false));
     let spec = spec_of(&body);
-    let out = policy::create::check_create(&s, &view(&s), &name, &spec).unwrap();
-    let forwarded: serde_json::Value = serde_json::from_slice(&out.to_json()).unwrap();
-    assert!(forwarded["HostConfig"].get("Binds").is_none());
-    assert!(forwarded.get("Tty").is_none());
+    let r = policy::create::check_create(&s, &view(&s), &name, &spec);
+    assert_eq!(r.unwrap_err().code, "template.mismatch");
 }

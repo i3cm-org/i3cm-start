@@ -162,6 +162,12 @@ pub fn check_create(
             format!("{path} differs from the template of role {role}"),
         );
     }
+    if free.spec_hash != crate::template::spec_hash(state, &free)? {
+        return deny(
+            "label.spec",
+            "the spec label is not the hash of the filled-in template",
+        );
+    }
     Ok(expected)
 }
 
@@ -478,6 +484,39 @@ fn check_counts(
     Ok(())
 }
 
+/// The image must lie under a trusted prefix and carry a digest that a verified list
+/// releases for exactly this name.
+pub(crate) fn check_released<'s>(
+    state: &'s ProxyState,
+    image: &crate::image::PinnedImage,
+) -> Check<(
+    &'s crate::state::TrustedRegistry,
+    &'s crate::state::ImageRule,
+)> {
+    let Some(reg) = state.registry_for(&image.name) else {
+        return deny(
+            "image.untrusted_registry",
+            format!("{} is not under a trusted registry prefix", image.name),
+        );
+    };
+    let Some(rule) = state.image_rule(&image.name) else {
+        return deny(
+            "image.unknown",
+            format!("{} is not in a verified list", image.name),
+        );
+    };
+    if !rule.digests.contains(&image.digest) {
+        return deny(
+            "image.digest",
+            format!(
+                "this digest of {} is not released in a verified list",
+                image.name
+            ),
+        );
+    }
+    Ok((reg, rule))
+}
+
 fn check_image(
     state: &ProxyState,
     spec: &ContainerSpec,
@@ -487,19 +526,14 @@ fn check_image(
         return deny("image.missing", "no image");
     };
     let image = parse_pinned(reference)?;
-    let Some(reg) = state.registry_for(&image.name) else {
-        return deny(
-            "image.untrusted_registry",
-            format!("{} is not under a trusted registry prefix", image.name),
-        );
-    };
+    let (reg, rule) = check_released(state, &image)?;
     let allowed = match &reg.source {
-        Source::List(_) => role.allowed_for_own_list(),
-        Source::Org => state
-            .images
-            .iter()
-            .any(|r| r.name == image.name && r.roles.contains(&role)),
-    };
+        // ASSUMPTION: until asset volumes are decided, an image of a list of one's own never
+        // takes the role `assets` (it would run in block 0, shared with the base set and the
+        // container holding the runtime socket).
+        Source::List(_) => role.allowed_for_own_list() && role != Role::Assets,
+        Source::Org => true,
+    } && rule.roles.contains(&role);
     if !allowed {
         return deny(
             "image.role",

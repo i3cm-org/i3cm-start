@@ -61,16 +61,80 @@ pub struct TrustedRegistry {
     pub source: Source,
 }
 
-/// Roles an image of the i3cm-org list may take ("the image decides the role").
+/// An image of a verified list: the roles it may take ("the image decides the role") and the
+/// digests that are released for it.
 // ASSUMPTION: the proxy state in the specification lists trusted registry prefixes but no
-// table from image name to roles, although the image must decide which role is allowed. The
-// proxy is given such a table from the trusted release data (not from the control process).
+// table from image name to roles and digests, although the image must decide the role and
+// only a digest named in the signed list is released. The table is part of the proxy state;
+// it is filled from the verified lists (the control process verifies them, the proxy keeps
+// the result). Withdrawn digests are simply not listed. Images of lists of one's own need an
+// entry as well.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRule {
     /// Canonical image name without digest.
     pub name: String,
     /// Roles this image may take.
     pub roles: Vec<Role>,
+    /// Released digests (64 lowercase hex digits each).
+    pub digests: Vec<String>,
+}
+
+/// A package name prefix of a trusted list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModulePrefix {
+    /// Prefix; it ends with `-` (a prefix without it is treated as `<prefix>-`).
+    pub prefix: String,
+    /// The list that owns it.
+    pub source: Source,
+}
+
+impl ModulePrefix {
+    /// The prefix with its boundary `-`.
+    pub fn bounded(&self) -> String {
+        if self.prefix.ends_with('-') {
+            self.prefix.clone()
+        } else {
+            format!("{}-", self.prefix)
+        }
+    }
+}
+
+/// An IPv4 network in CIDR form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Net {
+    /// Network address.
+    pub addr: std::net::Ipv4Addr,
+    /// Prefix length (0 to 32).
+    pub len: u8,
+}
+
+impl Ipv4Net {
+    /// Parses `a.b.c.d/n`.
+    pub fn parse(s: &str) -> Option<Ipv4Net> {
+        let (a, l) = s.split_once('/')?;
+        if !l.bytes().all(|c| c.is_ascii_digit()) || l.is_empty() || l.len() > 2 {
+            return None;
+        }
+        let len: u8 = l.parse().ok()?;
+        (len <= 32).then_some(Ipv4Net {
+            addr: a.parse().ok()?,
+            len,
+        })
+    }
+
+    fn mask(len: u8) -> u32 {
+        if len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(len))
+        }
+    }
+
+    /// Whether two networks share at least one address.
+    pub fn overlaps(&self, other: &Ipv4Net) -> bool {
+        let m = Self::mask(self.len.min(other.len));
+        (u32::from(self.addr) & m) == (u32::from(other.addr) & m)
+    }
 }
 
 /// A deployment the proxy knows, with its UID block.
@@ -132,12 +196,14 @@ pub struct ProxyState {
     pub invite_once: Vec<Person>,
     /// Trusted registry prefixes.
     pub registries: Vec<TrustedRegistry>,
-    /// Roles per image of the i3cm-org list.
+    /// Roles and released digests per image of the verified lists.
     pub images: Vec<ImageRule>,
-    /// Package name prefixes of i3cm-org modules.
-    pub org_module_prefixes: Vec<String>,
-    /// Package name prefixes of confirmed lists of one's own.
-    pub list_module_prefixes: Vec<String>,
+    /// Digests of images this instance pulled and may delete again.
+    pub pulled_digests: Vec<String>,
+    /// Package name prefixes of the trusted lists (i3cm-org and lists of one's own).
+    pub module_prefixes: Vec<ModulePrefix>,
+    /// Networks and routes of the host; no subnet of the instance may overlap them.
+    pub host_routes: Vec<Ipv4Net>,
     /// One-time approvals for unsigned packages.
     pub dev_packages: Vec<DevPackage>,
     /// Name of the backup volume being written, if any.
@@ -184,11 +250,69 @@ impl ProxyState {
     }
 
     /// The trusted registry entry whose prefix covers a canonical image name.
+    ///
+    /// A prefix of i3cm-org always wins; a prefix of a list of one's own that lies under, or
+    /// contains, a prefix of i3cm-org is ignored.
     pub fn registry_for(&self, name: &str) -> Option<&TrustedRegistry> {
+        let covers = |r: &&TrustedRegistry| r.prefix.ends_with('/') && name.starts_with(&r.prefix);
+        let org: Vec<&TrustedRegistry> = self
+            .registries
+            .iter()
+            .filter(|r| r.source == Source::Org)
+            .collect();
+        if let Some(r) = org
+            .iter()
+            .copied()
+            .filter(covers)
+            .max_by_key(|r| r.prefix.len())
+        {
+            return Some(r);
+        }
         self.registries
             .iter()
-            .filter(|r| r.prefix.ends_with('/') && name.starts_with(&r.prefix))
+            .filter(|r| r.source != Source::Org)
+            .filter(|r| {
+                !org.iter()
+                    .any(|o| o.prefix.starts_with(&r.prefix) || r.prefix.starts_with(&o.prefix))
+            })
+            .filter(covers)
             .max_by_key(|r| r.prefix.len())
+    }
+
+    /// The rule of a canonical image name.
+    pub fn image_rule(&self, name: &str) -> Option<&ImageRule> {
+        self.images.iter().find(|r| r.name == name)
+    }
+
+    /// Whether a digest is released in a verified list or was pulled by this instance.
+    pub fn knows_digest(&self, digest: &str) -> bool {
+        self.pulled_digests.iter().any(|d| d == digest)
+            || self
+                .images
+                .iter()
+                .any(|r| r.digests.iter().any(|d| d == digest))
+    }
+
+    /// The trusted module prefix that covers a package name, at a `-` boundary. Prefixes of
+    /// lists of one's own that overlap a prefix of i3cm-org are ignored.
+    pub fn module_prefix_for(&self, package: &str) -> Option<&ModulePrefix> {
+        let org: Vec<String> = self
+            .module_prefixes
+            .iter()
+            .filter(|p| p.source == Source::Org)
+            .map(ModulePrefix::bounded)
+            .collect();
+        self.module_prefixes
+            .iter()
+            .filter(|p| !p.prefix.trim_end_matches('-').is_empty())
+            .filter(|p| {
+                p.source == Source::Org || {
+                    let b = p.bounded();
+                    !org.iter().any(|o| o.starts_with(&b) || b.starts_with(o))
+                }
+            })
+            .filter(|p| package.starts_with(&p.bounded()))
+            .max_by_key(|p| (p.source == Source::Org, p.prefix.len()))
     }
 }
 

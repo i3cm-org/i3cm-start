@@ -66,6 +66,12 @@ pub struct ArchiveEntry {
     pub size: u64,
     /// `true` for `trusted-keys`: the caller sent no content and the proxy writes it.
     pub proxy_fills: bool,
+    /// For a package file: the list whose module prefix covers it (`None` for an approved
+    /// development package and for other files).
+    pub list: Option<crate::state::Source>,
+    /// The archive rebuilt from the checked entry; the proxy forwards this, never the
+    /// caller's bytes.
+    pub archive: Vec<u8>,
 }
 
 fn field(h: &[u8], start: usize, len: usize) -> &[u8] {
@@ -282,6 +288,13 @@ pub fn check_archive(
     }
 
     check_content(state, target, name, content)?;
+    let list = if target == ArchiveTarget::Pkg {
+        split_package_file(name.strip_suffix(".sig").unwrap_or(name))
+            .and_then(|(pkg, _)| state.module_prefix_for(pkg))
+            .map(|p| p.source.clone())
+    } else {
+        None
+    };
     Ok(ArchiveEntry {
         name: name.to_string(),
         mode,
@@ -289,6 +302,8 @@ pub fn check_archive(
         gid: want_uid,
         size,
         proxy_fills,
+        list,
+        archive: build_archive(name, mode, want_uid, want_uid, content),
     })
 }
 
@@ -332,7 +347,7 @@ fn check_content(state: &ProxyState, target: ArchiveTarget, name: &str, content:
 /// A package file is accepted when its name is under a trusted module prefix, or, on a
 /// development instance, when a one-time approval names this file with this SHA-256.
 // ASSUMPTION: the proxy cannot see the signed list; it tells listed packages from
-// development packages by the module prefixes of trusted lists.
+// development packages by the module prefixes of trusted lists (at a `-` boundary).
 fn check_package(state: &ProxyState, file: &str, content: &[u8]) -> Check {
     let Some((name, _)) = split_package_file(file) else {
         return deny(
@@ -340,12 +355,7 @@ fn check_package(state: &ProxyState, file: &str, content: &[u8]) -> Check {
             "package file must be <name>-<version>.tar.gz",
         );
     };
-    let trusted = state
-        .org_module_prefixes
-        .iter()
-        .chain(&state.list_module_prefixes)
-        .any(|p| !p.is_empty() && name.starts_with(p.as_str()));
-    if trusted {
+    if state.module_prefix_for(name).is_some() {
         return Ok(());
     }
     if state.development {

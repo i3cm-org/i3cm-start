@@ -325,7 +325,9 @@ impl ContainerSpec {
         })
     }
 
-    /// A normalized JSON form for comparison: empty fields removed, set-like lists sorted.
+    /// A normalized JSON form for comparison: set-like lists sorted. Empty values are kept:
+    /// an empty field is not the same as an absent one (e.g. `MaskedPaths: []` would lift
+    /// the runtime's default masks).
     pub(crate) fn normalized(&self) -> Value {
         let mut s = self.clone();
         if let Some(env) = &mut s.env {
@@ -347,6 +349,6 @@ impl ContainerSpec {
                 m.sort_by(|a, b| a.target.cmp(&b.target));
             }
         }
-        json::prune(serde_json::to_value(&s).expect("serializing a ContainerSpec cannot fail"))
+        serde_json::to_value(&s).expect("serializing a ContainerSpec cannot fail")
     }
 }

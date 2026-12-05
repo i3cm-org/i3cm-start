@@ -354,7 +354,8 @@ fn golden_drone_template() {
         "Image": pinned(DRONE_IMAGE),
         "Labels": {
             "i3cm.block": "1", "i3cm.deployment": E, "i3cm.host": "", "i3cm.instance": "i3cm",
-            "i3cm.role": "drone", "i3cm.spec": HASH
+            "i3cm.role": "drone",
+            "i3cm.spec": policy::template::spec_hash(&s, &free(&s, Role::Drone).1).unwrap()
         },
         "HostConfig": {
             "NetworkMode": "i3cm-d0000000001-innen",

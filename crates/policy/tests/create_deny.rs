@@ -1180,7 +1180,13 @@ fn writable_runner_volume() {
 
 #[test]
 fn runner_fills_a_volume_of_another_digest() {
-    let s = solo_dev();
+    let mut s = solo_dev();
+    s.images
+        .iter_mut()
+        .find(|r| r.name == RUNNER_IMAGE)
+        .unwrap()
+        .digests
+        .push("f".repeat(64));
     let (name, mut f) = free(&s, Role::Runner);
     f.image = format!("{RUNNER_IMAGE}@sha256:{}", "f".repeat(64));
     assert_deny(

@@ -30,7 +30,7 @@ pub mod state;
 pub mod template;
 
 pub use create::check_container_spec;
-pub use request::{check_request, Request};
+pub use request::{authorize, check_request, Forward, OwnOperation, Request};
 pub use role::Role;
 pub use spec::ContainerSpec;
 pub use state::{ProxyState, RuntimeView};

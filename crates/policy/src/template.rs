@@ -589,6 +589,29 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
     Ok(spec)
 }
 
+/// The value of the `i3cm.spec` label: SHA-256 (hex) of the rendered template with the spec
+/// label itself set to the empty string.
+// ASSUMPTION: the specification says "hash over the filled-in template" without fixing the
+// bytes; we hash the JSON body this library renders, with an empty spec label.
+pub fn spec_hash(state: &ProxyState, free: &FreeValues) -> Check<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = free.clone();
+    f.spec_hash = String::new();
+    let body = render(state, &f)?.to_json();
+    Ok(Sha256::digest(&body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Renders the template with the spec label set to [`spec_hash`]; what the control process
+/// sends.
+pub fn render_with_hash(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
+    let mut f = free.clone();
+    f.spec_hash = spec_hash(state, free)?;
+    render(state, &f)
+}
+
 fn publish_local(
     spec: &mut ContainerSpec,
     ports: &mut BTreeMap<String, Vec<PortBinding>>,

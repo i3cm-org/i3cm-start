@@ -60,14 +60,53 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+/// What the proxy does with an allowed request. It never forwards the caller's target or
+/// body as received: the target is rebuilt from the checked parts, and every body is the one
+/// rendered by this library.
+///
+/// The proxy itself must still enforce HTTP framing (one request per message, a
+/// `Content-Length` that matches the body) before calling the policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Forward {
+    /// One of the proxy's own operations; nothing of the request goes to the runtime.
+    Own(OwnOperation),
+    /// A call to the runtime.
+    Runtime {
+        /// Method.
+        method: String,
+        /// Rebuilt target (path and query).
+        target: String,
+        /// Rebuilt body (empty for calls without body).
+        body: Vec<u8>,
+        /// List call: the proxy must drop every object of the answer that does not carry
+        /// the instance label (see [`ProxyState::owns`]), in addition to the label filter
+        /// set in `target`.
+        filter_answer: bool,
+    },
+}
+
+/// The proxy's own operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnOperation {
+    /// Connect the proxy's own container to `P-ctl`.
+    SelfConnect,
+    /// Read the one result file from `P-basis-out` once.
+    TakeFile,
+}
+
 /// Checks a request.
 pub fn check_request(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Verdict {
-    check(state, view, req).into()
+    authorize(state, view, req).map(|_| ()).into()
+}
+
+/// Checks a request and returns what to forward.
+pub fn authorize(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<Forward> {
+    check(state, view, req)
 }
 
 type Query = BTreeMap<String, String>;
 
-fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
+fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<Forward> {
     for (name, _) in req.headers {
         let lower = name.to_ascii_lowercase();
         if lower == "x-registry-auth" || lower == "x-registry-config" {
@@ -95,15 +134,26 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
             return deny("endpoint.not_allowed", "own operations take no arguments");
         }
         return if path == SELF_CONNECT_PATH {
-            self_connect(state, view)
+            self_connect(state, view).map(|_| Forward::Own(OwnOperation::SelfConnect))
         } else {
-            take_file(state, view)
+            take_file(state, view).map(|_| Forward::Own(OwnOperation::TakeFile))
         };
     }
 
     let segs = normalize_path(path)?;
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let method = req.method;
+    // Overrides of the default forward (same path, re-encoded query, no body).
+    let mut body_out: Vec<u8> = Vec::new();
+    let mut segs_out: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
+    let mut query_out = query.clone();
+    let mut filter_answer = false;
+    let instance_filter = || -> String {
+        // ASSUMPTION: list calls get exactly this filter; a filter the caller sent is
+        // replaced, never merged or passed through.
+        serde_json::json!({ "label": [format!("{LABEL_INSTANCE}={}", state.instance.as_str())] })
+            .to_string()
+    };
 
     let no_body = || -> Check {
         if req.body.is_empty() {
@@ -113,13 +163,15 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
         }
     };
 
-    match (method, segs.as_slice()) {
+    let result: Check = match (method, segs.as_slice()) {
         ("GET", ["_ping"] | ["version"] | ["info"]) => {
             only_keys(&query, &[])?;
             no_body()
         }
         ("GET", ["containers", "json"]) => {
             only_keys(&query, &["all", "filters"])?;
+            query_out.insert("filters".into(), instance_filter());
+            filter_answer = true;
             no_body()
         }
         ("POST", ["containers", "create"]) => {
@@ -128,7 +180,8 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
                 return deny("query.name", "a container name is required");
             };
             let spec = ContainerSpec::from_json(req.body)?;
-            check_create(state, view, name, &spec).map(|_| ())
+            body_out = check_create(state, view, name, &spec)?.to_json();
+            Ok(())
         }
         ("GET", ["containers", id, "json"]) => {
             only_keys(&query, &[])?;
@@ -234,7 +287,8 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
             if query.get("path").map(String::as_str) != Some(target.path()) {
                 return deny("archive.path", "the archive path is fixed");
             }
-            check_archive(state, target, req.body).map(|_| ())
+            body_out = check_archive(state, target, req.body)?.archive;
+            Ok(())
         }
         ("GET" | "HEAD", ["containers", _, "archive"]) => deny(
             "archive.read",
@@ -265,6 +319,7 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
         }
         ("DELETE", ["images", rest @ ..]) if !rest.is_empty() => {
             no_body()?;
+            check_image_delete(state, &rest.join("/"))?;
             only_keys(&query, &["force", "noprune"])?;
             if query.get("force").is_some_and(|v| !is_false(v)) {
                 return deny("image.force", "images are deleted without force");
@@ -276,10 +331,13 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
         }
         ("POST", ["networks", "create"]) => {
             only_keys(&query, &[])?;
-            check_network_create(state, req.body)
+            body_out = check_network_create(state, req.body)?;
+            Ok(())
         }
         ("GET", ["networks"]) => {
             only_keys(&query, &["filters"])?;
+            query_out.insert("filters".into(), instance_filter());
+            filter_answer = true;
             no_body()
         }
         ("DELETE", ["networks", id]) => {
@@ -299,10 +357,13 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
         ),
         ("POST", ["volumes", "create"]) => {
             only_keys(&query, &[])?;
-            check_volume_create(state, req.body)
+            body_out = check_volume_create(state, req.body)?;
+            Ok(())
         }
         ("GET", ["volumes"]) => {
             only_keys(&query, &["filters"])?;
+            query_out.insert("filters".into(), instance_filter());
+            filter_answer = true;
             no_body()
         }
         ("DELETE", ["volumes", name]) => {
@@ -315,7 +376,46 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check {
             format!("{method} /{first}/... is not an allowed call"),
         ),
         _ => deny("endpoint.not_allowed", "not an allowed call"),
+    };
+    result?;
+    // Container ids are forwarded resolved to the full id.
+    if segs_out.len() >= 2
+        && segs_out[0] == "containers"
+        && segs_out[1] != "json"
+        && segs_out[1] != "create"
+    {
+        if let Some(c) = view.container(&segs_out[1]) {
+            segs_out[1] = c.id.clone();
+        }
     }
+    let mut target = format!("/{API_VERSION}/{}", segs_out.join("/"));
+    if !query_out.is_empty() {
+        let q: Vec<String> = query_out
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect();
+        target.push('?');
+        target.push_str(&q.join("&"));
+    }
+    Ok(Forward::Runtime {
+        method: method.to_string(),
+        target,
+        body: body_out,
+        filter_answer,
+    })
+}
+
+/// Percent-encodes everything except unreserved characters.
+fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn is_false(v: &str) -> bool {
@@ -350,6 +450,15 @@ pub fn normalize_path(path: &str) -> Check<Vec<String>> {
         return deny("path.invalid", "invalid character in path");
     }
     let segs: Vec<&str> = path[1..].split('/').collect();
+    if segs.iter().any(|s| {
+        !s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'@' | b'-'))
+    }) {
+        return deny(
+            "path.invalid",
+            "path segment with a character outside [A-Za-z0-9._:@-]",
+        );
+    }
     if segs.iter().any(|s| s.is_empty()) {
         return deny("path.invalid", "empty path segment (// or trailing /)");
     }
@@ -444,18 +553,28 @@ fn own_container<'v>(
 
 fn check_pull(state: &ProxyState, from: &str) -> Check {
     let image = parse_pinned(from)?;
-    let Some(reg) = state.registry_for(&image.name) else {
-        return deny(
-            "image.untrusted_registry",
-            format!("{} is not under a trusted registry prefix", image.name),
-        );
+    crate::create::check_released(state, &image).map(|_| ())
+}
+
+/// `DELETE /images/{ref}` only by digest (`sha256:<hex>` or `<name>@sha256:<hex>`), and only
+/// for a digest a verified list releases or this instance pulled.
+fn check_image_delete(state: &ProxyState, reference: &str) -> Check {
+    let digest = match reference.strip_prefix("sha256:") {
+        Some(hex) => hex.to_string(),
+        None => {
+            parse_pinned(reference)
+                .map_err(|_| crate::Denial {
+                    code: "image.no_digest",
+                    detail: "images are deleted only by digest".into(),
+                })?
+                .digest
+        }
     };
-    if reg.source == crate::state::Source::Org && !state.images.iter().any(|r| r.name == image.name)
-    {
-        return deny(
-            "image.unknown",
-            "the image is not in the trusted release data",
-        );
+    if !crate::names::is_lower_hex(&digest, 64) {
+        return deny("image.no_digest", "images are deleted only by digest");
+    }
+    if !state.knows_digest(&digest) {
+        return deny("image.unknown", "the digest is not known to this instance");
     }
     Ok(())
 }
@@ -595,7 +714,7 @@ fn check_object_labels(
     Ok(())
 }
 
-fn check_network_create(state: &ProxyState, body: &[u8]) -> Check {
+fn check_network_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
     let n: NetworkCreate = parse_strict(body)?;
     let Some(kind) = classify_network(&state.prefix(), &n.name) else {
         return deny(
@@ -627,9 +746,11 @@ fn check_network_create(state: &ProxyState, body: &[u8]) -> Check {
             ),
         );
     }
+    let mut subnets = Vec::new();
     if let Some(ipam) = &n.ipam {
         // ASSUMPTION: small subnets may be requested: default IPAM driver, private IPv4
-        // subnets from /24 to /29, nothing else.
+        // subnets from /24 to /29 that overlap no network or route of the host (given in
+        // the proxy state), nothing else.
         if ipam.driver.as_deref().unwrap_or("default") != "default"
             || ipam.options.as_ref().is_some_and(|o| !json::is_empty(o))
         {
@@ -639,25 +760,31 @@ fn check_network_create(state: &ProxyState, body: &[u8]) -> Check {
             );
         }
         for c in ipam.config.iter().flatten() {
-            if !is_private_subnet(&c.subnet) {
+            let Some(net) = crate::state::Ipv4Net::parse(&c.subnet) else {
+                return deny("network.ipam", "subnet must be a private IPv4 /24 to /29");
+            };
+            if !(24..=29).contains(&net.len) || !net.addr.is_private() {
                 return deny("network.ipam", "subnet must be a private IPv4 /24 to /29");
             }
+            if state.host_routes.iter().any(|r| r.overlaps(&net)) {
+                return deny(
+                    "network.subnet_overlap",
+                    "subnet overlaps a network of the host",
+                );
+            }
+            subnets.push(serde_json::json!({ "Subnet": c.subnet }));
         }
     }
-    Ok(())
-}
-
-fn is_private_subnet(s: &str) -> bool {
-    let Some((addr, len)) = s.split_once('/') else {
-        return false;
-    };
-    let Ok(len) = len.parse::<u8>() else {
-        return false;
-    };
-    let Ok(ip) = addr.parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    (24..=29).contains(&len) && ip.is_private()
+    let mut out = serde_json::json!({
+        "Name": n.name,
+        "Driver": "bridge",
+        "Internal": kind.internal(),
+        "Labels": n.labels,
+    });
+    if !subnets.is_empty() {
+        out["IPAM"] = serde_json::json!({ "Driver": "default", "Config": subnets });
+    }
+    Ok(out.to_string().into_bytes())
 }
 
 #[derive(Deserialize)]
@@ -672,7 +799,7 @@ struct VolumeCreate {
     labels: Option<BTreeMap<String, String>>,
 }
 
-fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check {
+fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
     let v: VolumeCreate = parse_strict(body)?;
     if v.driver.as_deref().unwrap_or("local") != "local" {
         return deny("volume.driver", "only the local driver is allowed");
@@ -710,7 +837,9 @@ fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check {
             deny("backup.open", "another backup volume is still open")
         }
         _ => Ok(()),
-    }
+    }?;
+    let out = serde_json::json!({ "Name": v.name, "Driver": "local", "Labels": v.labels });
+    Ok(out.to_string().into_bytes())
 }
 
 fn check_volume_delete(state: &ProxyState, view: &RuntimeView, name: &str) -> Check {
