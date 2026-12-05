@@ -135,3 +135,68 @@ pub fn reserved_file(short_names: &[&str], module_prefixes: &[&str]) -> Vec<u8> 
     }))
     .expect("JSON")
 }
+
+/// `signed` of a root with a key set per role.
+pub fn root_signed_roles(
+    version: u64,
+    expires: &str,
+    root: &[&TestKey],
+    targets: &[&TestKey],
+    snapshot: &[&TestKey],
+    timestamp: &[&TestKey],
+) -> Value {
+    let mut keys = serde_json::Map::new();
+    for k in root.iter().chain(targets).chain(snapshot).chain(timestamp) {
+        keys.insert(k.keyid(), k.key_doc());
+    }
+    let ids = |ks: &[&TestKey]| -> Vec<String> { ks.iter().map(|k| k.keyid()).collect() };
+    json!({
+        "_type": "root",
+        "spec_version": "1.0.31",
+        "consistent_snapshot": true,
+        "version": version,
+        "expires": expires,
+        "keys": keys,
+        "roles": {
+            "root": {"keyids": ids(root), "threshold": 1},
+            "targets": {"keyids": ids(targets), "threshold": 1},
+            "snapshot": {"keyids": ids(snapshot), "threshold": 1},
+            "timestamp": {"keyids": ids(timestamp), "threshold": 1}
+        }
+    })
+}
+
+/// `signed` of a timestamp naming a snapshot (with length and hash of its bytes).
+pub fn timestamp_signed(
+    version: u64,
+    expires: &str,
+    snapshot_version: u64,
+    snapshot: &[u8],
+) -> Value {
+    json!({
+        "_type": "timestamp",
+        "spec_version": "1.0.31",
+        "version": version,
+        "expires": expires,
+        "meta": {"snapshot.json": {
+            "version": snapshot_version,
+            "length": snapshot.len(),
+            "hashes": {"sha256": hex::encode(&Sha256::digest(snapshot))}
+        }}
+    })
+}
+
+/// `signed` of a snapshot naming metadata files with their versions.
+pub fn snapshot_signed(version: u64, expires: &str, meta: &BTreeMap<String, u64>) -> Value {
+    let m: serde_json::Map<String, Value> = meta
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"version": v})))
+        .collect();
+    json!({
+        "_type": "snapshot",
+        "spec_version": "1.0.31",
+        "version": version,
+        "expires": expires,
+        "meta": m
+    })
+}

@@ -129,6 +129,8 @@ pub struct TrustedRoot {
     keys: BTreeMap<String, [u8; 32]>,
     root: RoleKeys,
     targets: RoleKeys,
+    snapshot: RoleKeys,
+    timestamp: RoleKeys,
 }
 
 impl TrustedRoot {
@@ -150,6 +152,37 @@ impl TrustedRoot {
     pub fn root_role(&self) -> &RoleKeys {
         &self.root
     }
+
+    /// The keys and threshold of the role `snapshot`.
+    pub fn snapshot_role(&self) -> &RoleKeys {
+        &self.snapshot
+    }
+
+    /// The keys and threshold of the role `timestamp`.
+    pub fn timestamp_role(&self) -> &RoleKeys {
+        &self.timestamp
+    }
+
+    /// The public keys (ed25519, raw) of a top-level role, to see whether a new root
+    /// changed them.
+    pub fn role_public_keys(&self, role: &str) -> BTreeSet<[u8; 32]> {
+        let r = match role {
+            "root" => &self.root,
+            "targets" => &self.targets,
+            "snapshot" => &self.snapshot,
+            "timestamp" => &self.timestamp,
+            _ => return BTreeSet::new(),
+        };
+        r.keyids
+            .iter()
+            .filter_map(|id| self.keys.get(id).copied())
+            .collect()
+    }
+}
+
+/// The version of a root document, without checking it (to order a chain).
+pub fn root_version(bytes: &[u8]) -> Result<u64> {
+    read_root(bytes).map(|(_, r)| r.version)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -253,6 +286,8 @@ fn read_root(bytes: &[u8]) -> Result<(Envelope, TrustedRoot)> {
         keys: read_keys(&doc.keys, "root")?,
         root: read_role(&doc.roles["root"], "root")?,
         targets: read_role(&doc.roles["targets"], "targets")?,
+        snapshot: read_role(&doc.roles["snapshot"], "snapshot")?,
+        timestamp: read_role(&doc.roles["timestamp"], "timestamp")?,
     };
     Ok((env, root))
 }
@@ -398,6 +433,7 @@ fn is_target_path(p: &str) -> bool {
 
 struct Delegated {
     name: String,
+    version: Option<u64>,
     paths: Vec<String>,
     terminating: bool,
     targets: Option<BTreeMap<String, TargetInfo>>,
@@ -448,6 +484,14 @@ impl VerifiedTargets {
     /// Names of the delegated roles.
     pub fn delegated_roles(&self) -> Vec<&str> {
         self.delegated.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// Version of a delegated role whose metadata was given.
+    pub fn delegated_version(&self, name: &str) -> Option<u64> {
+        self.delegated
+            .iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.version)
     }
 }
 
@@ -567,6 +611,7 @@ pub fn verify_targets(
                 &r.name,
             )?;
             let mut targets = None;
+            let mut delegated_version = None;
             if let Some(bytes) = delegated.get(&r.name) {
                 let what = format!("delegated role {}", r.name);
                 let (denv, ddoc, dexp) = read_targets_doc(bytes, &what)?;
@@ -588,9 +633,11 @@ pub fn verify_targets(
                     );
                 }
                 targets = Some(map);
+                delegated_version = Some(ddoc.version);
             }
             out_delegated.push(Delegated {
                 name: r.name.clone(),
+                version: delegated_version,
                 paths: r.paths.clone().unwrap_or_default(),
                 terminating: r.terminating,
                 targets,
@@ -621,6 +668,128 @@ fn is_role_name(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         && !s.starts_with('.')
+}
+
+#[derive(Deserialize)]
+struct MetaDoc {
+    version: u64,
+    #[serde(default)]
+    length: Option<u64>,
+    #[serde(default)]
+    hashes: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct MetaSigned {
+    #[serde(rename = "_type")]
+    typ: String,
+    spec_version: String,
+    version: u64,
+    expires: String,
+    meta: BTreeMap<String, MetaDoc>,
+}
+
+/// What `timestamp` or `snapshot` says about one metadata file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaInfo {
+    /// Version of the file.
+    pub version: u64,
+    /// Length, if given.
+    pub length: Option<u64>,
+    /// SHA-256, if given.
+    pub sha256: Option<[u8; 32]>,
+}
+
+impl MetaInfo {
+    /// Checks a fetched metadata file against length and hash, where they are given.
+    pub fn check(&self, bytes: &[u8], what: &str) -> Result<()> {
+        if self.length.is_some_and(|l| l != bytes.len() as u64) {
+            return fail("trust.length", format!("{what}: length does not match"));
+        }
+        if self
+            .sha256
+            .is_some_and(|h| Sha256::digest(bytes).as_slice() != h)
+        {
+            return fail("trust.hash", format!("{what}: SHA-256 does not match"));
+        }
+        Ok(())
+    }
+}
+
+/// A verified `timestamp` or `snapshot` (signature and form; versions and expiry are the
+/// caller's to compare with what it trusted before).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMeta {
+    /// Version of the document.
+    pub version: u64,
+    /// Expiry, Unix seconds.
+    pub expires: i64,
+    /// The files it names (`snapshot.json` for timestamp; `targets.json` and delegated
+    /// roles for snapshot).
+    pub meta: BTreeMap<String, MetaInfo>,
+}
+
+fn verify_meta(root: &TrustedRoot, bytes: &[u8], role: &str) -> Result<VerifiedMeta> {
+    let env = read_envelope(bytes, role)?;
+    let doc: MetaSigned = typed(&env.signed, role)?;
+    if doc.typ != role {
+        return fail("trust.type", format!("{role}: _type must be \"{role}\""));
+    }
+    check_spec_version(&doc.spec_version, role)?;
+    let Some(expires) = time::parse(&doc.expires) else {
+        return fail(
+            "trust.invalid",
+            format!("{role}: expires is not a valid time"),
+        );
+    };
+    let msg = canonical::encode(&env.signed)?;
+    let keys = if role == "timestamp" {
+        &root.timestamp
+    } else {
+        &root.snapshot
+    };
+    check_threshold(&root.keys, keys, &env.signatures, &msg, role)?;
+    let mut meta = BTreeMap::new();
+    for (name, m) in doc.meta {
+        let sha256 = match m.hashes.as_ref().and_then(|h| h.get("sha256")) {
+            Some(h) => Some(hex::decode::<32>(h).ok_or_else(|| Error {
+                code: "trust.invalid",
+                detail: format!("{role}: invalid sha256 for {name}"),
+            })?),
+            None => None,
+        };
+        meta.insert(
+            name,
+            MetaInfo {
+                version: m.version,
+                length: m.length,
+                sha256,
+            },
+        );
+    }
+    Ok(VerifiedMeta {
+        version: doc.version,
+        expires,
+        meta,
+    })
+}
+
+/// Verifies the signature and form of `timestamp`; it must name `snapshot.json`.
+pub fn verify_timestamp(root: &TrustedRoot, bytes: &[u8]) -> Result<VerifiedMeta> {
+    let t = verify_meta(root, bytes, "timestamp")?;
+    if t.meta.len() != 1 || !t.meta.contains_key("snapshot.json") {
+        return fail("trust.invalid", "timestamp must name exactly snapshot.json");
+    }
+    Ok(t)
+}
+
+/// Verifies the signature and form of `snapshot`; it must name `targets.json`.
+pub fn verify_snapshot(root: &TrustedRoot, bytes: &[u8]) -> Result<VerifiedMeta> {
+    let s = verify_meta(root, bytes, "snapshot")?;
+    if !s.meta.contains_key("targets.json") {
+        return fail("trust.invalid", "snapshot must name targets.json");
+    }
+    Ok(s)
 }
 
 /// Checks a target file against its length and SHA-256.

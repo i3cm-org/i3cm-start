@@ -12,8 +12,9 @@
 //! - each target file (length and SHA-256 from `targets`, strict reading of the four kinds:
 //!   `images/…`, `modules/…`, `workers/…`, `reserved.json`).
 //!
-//! `snapshot` and `timestamp` are not checked here; that is the job of the full client in the
-//! control process.
+//! The proxy does not check `snapshot` and `timestamp`; the full client in the control process
+//! does, with [`metadata::verify_timestamp`] and [`metadata::verify_snapshot`] from here, so
+//! that all signature checks live in this one crate.
 
 pub mod canonical;
 pub mod files;

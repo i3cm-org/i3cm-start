@@ -1,0 +1,24 @@
+[package]
+name = "tuf"
+version = "0.1.0"
+description = "The controller's TUF client for the signed lists of i3cm-start"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The real HTTPS transport (blocking, rustls with built-in roots). Without it the crate has no
+# network code at all; tests use an in-memory repository.
+https = ["dep:ureq"]
+
+[dependencies]
+policy = { path = "../policy" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+trustcheck = { path = "../trustcheck" }
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
+
+[dev-dependencies]
+trustcheck = { path = "../trustcheck", features = ["testing"] }

@@ -1,0 +1,21 @@
+[package]
+name = "cosign"
+version = "0.1.0"
+description = "Verification of cosign simple-signing signatures with a fixed ECDSA P-256 key"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The real HTTPS transport for registries (blocking, rustls with built-in roots).
+https = ["dep:ureq"]
+
+[dependencies]
+base64 = "0.22"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+trustcheck = { path = "../trustcheck" }
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
