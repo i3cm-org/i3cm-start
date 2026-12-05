@@ -1,0 +1,10 @@
+# SHA-256 of the trust anchors built into the image, one line per file in the form
+# `<sha256>  <file>` (as `sha256sum` writes it), for exactly:
+#
+#   root.json   root of the list of i3cm-org (the first, offline-signed root)
+#   registries  registry prefixes of the list of i3cm-org, one per line
+#   wasm-keys   package keys of i3cm-org (ed25519, hex), one per line
+#
+# The files sit next to this one and change only by reviewed pull request. As long as no
+# line below pins them, the image build stops: there is no image without a real root.
+# A root made for tests never goes here.

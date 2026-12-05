@@ -6,3 +6,9 @@ members = ["crates/policy", "crates/trustcheck", "crates/proxyd", "crates/tuf", 
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/i3cm-org/i3cm-start"
+
+[profile.release]
+# A panic ends the process at once (also in a child between fork and exec); PID 1 restarts
+# the proxy and the controller.
+panic = "abort"
+strip = "symbols"

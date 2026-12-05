@@ -179,9 +179,10 @@ helpers, the tests check against independent vectors: RFC 8032 and Wycheproof (e
 P-256), an OpenSSL signature and a signature object written by the real `cosign` tool.
 
 The image is built from `Containerfile` (`FROM scratch`, one static musl binary for
-`linux/amd64` and `linux/arm64`): `podman build -f Containerfile .` with the trust anchors
-`root.json`, `registries` and `wasm-keys` in `trust/` of the build context. A local
-`cargo build` needs no musl target.
+`linux/amd64` and `linux/arm64`; the build command is at its top). The trust anchors
+`root.json`, `registries` and `wasm-keys` live in `trust/` and are pinned in
+`trust/SHA256SUMS`; until a real root is pinned there, the image build stops on purpose. A
+local `cargo build` needs no musl target.
 
 ## License
 
