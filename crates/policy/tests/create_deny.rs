@@ -1496,3 +1496,25 @@ fn podman_log_with_max_file() {
         set(b, "/HostConfig/LogConfig/Config/max-file", json!("3"))
     });
 }
+
+#[test]
+fn the_durable_container_of_the_launcher_is_never_created_through_the_proxy() {
+    // The body the launcher renders for its own durable container (socket of the host, the
+    // own volume) is refused at the controller's socket, under its name and under a member's.
+    let body = policy::launch::render_self(&policy::launch::SelfValues {
+        instance: "i3cm".into(),
+        image_id: format!("sha256:{}", "ab".repeat(32)),
+        args: ["up", "single", "--development"].map(String::from).to_vec(),
+        socket_source: "/run/user/1000/podman/podman.sock".into(),
+        selinux: false,
+        runtime: policy::launch::RuntimeKind::Podman,
+    })
+    .unwrap();
+    let s = solo_dev();
+    for name in ["i3cm-start", "i3cm-basis-kernel"] {
+        match create(&s, &view(&s), name, &body) {
+            policy::Verdict::Deny(_) => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
