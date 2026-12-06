@@ -1171,3 +1171,76 @@ fn a_controller_that_did_not_begin_again_is_reported() {
         "{a:?}"
     );
 }
+
+#[test]
+fn a_reset_whose_exec_side_died_after_the_proxy_is_continued_with_the_same_id() {
+    use std::sync::atomic::Ordering;
+    let (f, shared, _) = started("reset-died");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    halt_without_data(&f, &shared);
+    let h = host(&f, &shared, b"");
+    // R1 and R2, then the exec side is gone: no rollback, no R3.
+    let a = shared.handle(req("reset-state", &[("--confirm", "")]).at_step("prepare", &[]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let id = a.data["id"].as_str().unwrap().to_string();
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+    assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
+    assert_eq!(proxy.latch().reset.unwrap().id, id);
+    // The controller is started anew: every pass halts with the begun reset.
+    let fresh = restarted_controller(&f);
+    halt_by_reconcile(&fresh, "state.reset_incomplete");
+    // The next call takes the proxy's id and goes through R3 to R6.
+    let mut h2 = host(&f, &fresh, b"");
+    h2.restart_with = Some(restarted_controller);
+    let a = controld::hostcmd::run(&h2, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["id"], id.as_str());
+    assert_eq!(
+        h2.admin_calls.borrow().as_slice(),
+        ["/admin/state", "/admin/reset-state", "/admin/reset-done"]
+    );
+    assert!(proxy.latch().reset.is_none());
+    assert!(!f.ctl("start.yaml").exists());
+    assert!(controld::commands::RESTART_ASKED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn abort_brings_back_what_the_proxy_recorded() {
+    let (f, shared, _) = started("reset-abort-snapshot");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    // The host id is set (in this build only a later stage would set it).
+    let r = http::send(
+        &Endpoint::Unix(f.dir.join("run").join(proxyd::PROXY_SOCKET)),
+        &Request::new("POST", "/i3cm/host")
+            .body(br#"{"host":"host-1"}"#)
+            .timeout(Duration::from_secs(10)),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let before = proxy.latch();
+    assert!(before.ready && !before.persons.is_empty() && before.host == "host-1");
+    halt_without_data(&f, &shared);
+    // R1 and R2 by hand: the proxy forgets "ready", the persons and the host.
+    let h = host(&f, &shared, b"");
+    let a = shared.handle(req("reset-state", &[("--confirm", "")]).at_step("prepare", &[]));
+    let id = a.data["id"].as_str().unwrap().to_string();
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+    assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
+    let l = proxy.latch();
+    assert!(!l.ready && l.persons.is_empty() && l.host.is_empty());
+    // The state the controller reads names the begun reset.
+    let (s, v) = h.admin("GET", "/admin/state", b"").unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["reset"]["id"], id.as_str());
+    // --abort: the snapshot comes back, the id goes, the state stays.
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--abort", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let l = proxy.latch();
+    assert!(l.ready && l.reset.is_none());
+    assert_eq!((l.persons, l.host), (before.persons, before.host));
+    assert!(!f.ctl("reset.id").exists());
+    assert!(f.ctl("start.yaml").exists());
+    // A second --abort finds nothing to end.
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--abort", "")]));
+    assert_ne!(a.code, 0, "{a:?}");
+}

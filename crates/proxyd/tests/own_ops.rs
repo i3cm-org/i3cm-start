@@ -332,3 +332,116 @@ fn the_choice_carries_its_images_and_the_previous_one() {
     let (s, b) = choose(r#"{"set":"2027.01"}"#);
     assert_eq!((s, b["code"].as_str()), (403, Some("release.stale")), "{b}");
 }
+
+#[test]
+fn after_ready_another_release_needs_an_approval() {
+    let e = env("release-ready");
+    let r = e.start();
+    let choose = |body: &str| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            body.as_bytes(),
+        )
+    };
+    let mut files = org_files_for_releases();
+    for (set, serial) in [("2026.10", 4), ("2026.11", 5)] {
+        files.insert(
+            format!("releases/{set}.json"),
+            release_file(set, serial, &[], false),
+        );
+    }
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &files),
+    );
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(choose(r#"{"set":"2026.10"}"#).0, 200);
+    let (s, b) = send(&r.controller_socket, "POST", "/i3cm/ready", b"");
+    assert_eq!(s, 200, "{b}");
+    // The same set again: allowed (a restart chooses it anew).
+    assert_eq!(choose(r#"{"set":"2026.10"}"#).0, 200);
+    // Another set after "ready": refused, nothing changed.
+    let (s, b) = choose(r#"{"set":"2026.11"}"#);
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("release.not_approved")),
+        "{b}"
+    );
+    let l = r.proxy.latch();
+    assert_eq!(l.release.set, "2026.10");
+    assert!(l.previous_release.is_none());
+}
+
+#[test]
+fn the_versions_of_one_list_are_forgotten_by_the_admin_call() {
+    let e = env("forget-versions");
+    let r = e.start();
+    let update = |n: u64| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(n, &org_files()),
+        )
+    };
+    assert_eq!(update(7).0, 200);
+    // A lower version is stale before the call.
+    let (s, b) = update(3);
+    assert_ne!(s, 200, "{b}");
+    let forget = |list: &str| {
+        let body = serde_json::to_vec(&json!({ "list": list })).unwrap();
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/forget-list-versions",
+            &body,
+        )
+    };
+    // Only the admin socket knows the call.
+    let body = serde_json::to_vec(&json!({"list": "org"})).unwrap();
+    assert_ne!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/admin/forget-list-versions",
+            &body
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        get(&r.controller_socket, "/i3cm/trust").1["lists"]["org"]["targetsVersion"],
+        7
+    );
+    // A list the proxy does not know.
+    let (s, b) = forget("nope");
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("trust.unknown_list")),
+        "{b}"
+    );
+    let (s, b) = forget("org");
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["targetsVersion"], 0);
+    let (_, t) = get(&r.controller_socket, "/i3cm/trust");
+    assert_eq!(t["lists"]["org"]["targetsVersion"], 0);
+    assert_eq!(t["lists"]["org"]["rootVersion"], 1, "the root stays");
+    // Kept across a restart of the proxy.
+    drop(r);
+    let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.latch().targets_version["org"], 0);
+    drop(p);
+    // The lower version is taken now.
+    let r = e.start();
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(3, &org_files()),
+    );
+    assert_eq!(s, 200, "{b}");
+}

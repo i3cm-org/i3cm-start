@@ -251,7 +251,7 @@ impl Ctl {
         let result: Result<Value, Stop> = (|| {
             self.proxy.volume_create(&volume, &labels).map_err(|e| {
                 // The proxy never opens a name again that exists or was closed.
-                if e.detail().contains("backup.exists") {
+                if e.code() == "backup.exists" {
                     Stop::failed_with("backup.exists", e.detail().to_string(), 5)
                 } else {
                     e

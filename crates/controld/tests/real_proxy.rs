@@ -447,6 +447,7 @@ fn an_open_backup_never_blocks_the_start() {
     f.w().volume_in_use = false;
     let a = s.handle(command("backup"));
     assert_eq!(a.code, 0, "{a:?}");
+    let last = a.data["volume"].as_str().unwrap().to_string();
     assert!(f.w().view.volumes.iter().all(|v| v.name != open));
     let a = s.handle(command("check"));
     assert!(a.data["items"]
@@ -463,7 +464,17 @@ fn an_open_backup_never_blocks_the_start() {
         .proxy
         .volume_create(&done, &controld::runtime::basis_labels("i3cm", ""))
         .unwrap_err();
-    assert!(err.to_string().contains("backup.exists"), "{err}");
+    assert_eq!(err.code(), "backup.exists", "{err}");
+    // The command meets the proxy's refusal (the controller does not see the volume): its
+    // code gives exit 5.
+    f.w().view.volumes.retain(|v| v.name != last);
+    let a = s.handle(command("backup"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (5, Some("backup.exists")),
+        "{a:?}"
+    );
+    assert!(!f.ctl("op.json").exists());
 }
 
 fn open_kernel_restart(f: &Fakes) {

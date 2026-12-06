@@ -665,6 +665,9 @@ pub fn leak_code(code: &str) -> &'static str {
         "start.never",
         "self.not_self",
         "self.inspect",
+        "backup.exists",
+        "backup.open",
+        "backup.name_invalid",
     ];
     KNOWN
         .iter()
