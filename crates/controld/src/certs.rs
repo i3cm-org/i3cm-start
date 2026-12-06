@@ -23,8 +23,6 @@ const EXIT_REFUSED: i32 = 7;
 const EXIT_USAGE: i32 = 2;
 /// Exit code of a missing prerequisite.
 const EXIT_PREREQUISITE: i32 = 3;
-/// Exit code of a named case.
-const EXIT_STOPPED: i32 = 4;
 
 /// What `add-cert` was given on the command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -134,14 +132,13 @@ impl Ctl {
             now,
         )
         .map_err(tuf_failed)?;
-        // ASSUMPTION: `cert.name_taken` ends the command with exit 4 and leaves the running
-        // controller alone; it is not a lasting halt of the instance.
+        // `cert.name_taken` refuses the command (exit 3); the controller goes on.
         if let Some(old) = &existing {
             if !same_list(old, &list) {
                 return Err(Stop::failed_with(
                     "cert.name_taken",
                     format!("a list named {} exists with other data", a.name),
-                    EXIT_STOPPED,
+                    EXIT_PREREQUISITE,
                 ));
             }
         }
@@ -237,9 +234,9 @@ impl Ctl {
         // socket changes nothing).
         if !self.proxy_trusts(name)? {
             return Err(Stop::failed_with(
-                "cert.unconfirmed",
-                format!("the proxy does not trust the list {name}"),
-                EXIT_USAGE,
+                "admin.not_approved",
+                format!("the proxy does not trust the list {name}; nothing was changed"),
+                EXIT_PREREQUISITE,
             ));
         }
         let dir = self.list_dir(name)?;
@@ -386,9 +383,9 @@ impl Ctl {
         // A pending entry at the proxy grants nothing; a trusted one must go first.
         if self.proxy_trusts(name)? {
             return Err(Stop::failed_with(
-                "cert.still_trusted",
-                format!("the proxy still holds the list {name}"),
-                EXIT_USAGE,
+                "admin.not_approved",
+                format!("the proxy still holds the list {name}; nothing was removed"),
+                EXIT_PREREQUISITE,
             ));
         }
         let dir = self.list_dir(name)?;

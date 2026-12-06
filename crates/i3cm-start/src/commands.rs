@@ -27,6 +27,7 @@ pub fn request(c: &Command) -> CommandRequest {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -86,6 +87,7 @@ pub fn version(json: bool) -> i32 {
         command: "version".into(),
         positional: vec![],
         options: Default::default(),
+        ..Default::default()
     };
     let sock = ctl_socket();
     let answer = if sock.exists() {

@@ -219,6 +219,19 @@ impl Host for ExecHost {
         }
     }
 
+    fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>> {
+        let f =
+            controld::names::FileName::new(name).map_err(|e| Box::new(Answer::from_stop(&e)))?;
+        std::fs::read(self.paths.incoming_file(&f)).map_err(|e| {
+            Box::new(Answer::fail(
+                1,
+                "call.invalid",
+                format!("the handed-over file cannot be read: {e}"),
+                "repeat the command",
+            ))
+        })
+    }
+
     fn ask(&self, text: &str) -> Option<String> {
         print!("{text}");
         std::io::stdout().flush().ok()?;
@@ -238,7 +251,7 @@ pub fn run(c: &Command, terminal: bool) -> i32 {
         // ASSUMPTION: an admin command run as another user is refused before anything is
         // done; the admin socket would refuse it anyway.
         Answer::fail(
-            exit::USAGE,
+            exit::PREREQUISITE,
             "admin.not_root",
             format!("{} needs exec as the user of the container (0)", c.name),
             "run it with exec without --user",

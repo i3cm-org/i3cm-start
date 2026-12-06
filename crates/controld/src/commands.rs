@@ -127,6 +127,23 @@ impl Shared {
         if name == "version" {
             return self.version();
         }
+        // Internal steps travel in `step`, never as switches.
+        if let Some(sw) = crate::ctlsock::INTERNAL_SWITCHES
+            .iter()
+            .find(|s| req.has(s))
+        {
+            return Answer::fail(
+                2,
+                "call.invalid",
+                format!("{sw} is not an option of {name}"),
+                "i3cm-start help",
+            );
+        }
+        if let Some(st) = &req.step {
+            if !["prepare", "commit", "rollback", "log"].contains(&st.as_str()) {
+                return Answer::fail(2, "call.invalid", format!("unknown step {st}"), "");
+            }
+        }
         if !SERVED.contains(&name) {
             return Answer::fail(
                 1,
@@ -742,6 +759,15 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         .cloned()
         .unwrap_or(start_login.clone());
     let other = tenant != start_tenant || login != start_login;
+    // Another account is always named with its tenant, even in the tenant of the start.
+    if other && req.value("--tenant").is_none() {
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "another account than the person of the start needs --tenant",
+            "i3cm-start invite <login> --tenant <m>",
+        ));
+    }
     if other && !(policy::names::is_simple_name(&tenant) && policy::names::is_simple_name(&login)) {
         return Ok(Answer::fail(
             2,
@@ -784,9 +810,9 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     // Every check above runs before an approval is asked for, so no approval is left behind
     // by a call that fails anyway.
     // Another account than the person of the start needs the one-time approval at the admin
-    // socket of the proxy; the `exec` side gives it and calls again with `--approved` (the
+    // socket of the proxy; the `exec` side gives it and calls again at the step `commit` (the
     // proxy checks the approval itself when the kernel-cli container is created).
-    if other && !req.has("--approved") {
+    if other && !req.is_step("commit") {
         let mut a = Answer::fail(
             EXIT_PREREQUISITE,
             "invite.not_allowed",
@@ -806,7 +832,18 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64 + i64::from(MAX_INVITE_HOURS) * 3600)
         .filter(|until| *until > c.cfg.now());
-    let link = c.invite(&tenant, &login, ttl)?;
+    // Without the approval at the admin socket the proxy refuses the kernel-cli container.
+    let link = match c.invite(&tenant, &login, ttl) {
+        Err(e) if other && e.detail().contains("cli.foreign_person") => {
+            return Ok(Answer::fail(
+                EXIT_PREREQUISITE,
+                "admin.not_approved",
+                format!("the proxy holds no approval for {login} in {tenant}"),
+                "run the command with exec as the user of the container (0)",
+            ))
+        }
+        r => r?,
+    };
     files::write_state(&path, link.as_bytes(), 0o600)?;
     let hours = ttl.unwrap_or(MAX_INVITE_HOURS);
     let mut text = format!(
@@ -893,20 +930,23 @@ fn name_option(req: &CommandRequest) -> Result<String, Box<Answer>> {
     }
 }
 
-/// `add-cert` on the controller's side. With `--root-file` (the root the `exec` side wrote
+/// `add-cert` on the controller's side. At `prepare` with `rootFile` (the root the `exec` side wrote
 /// to `ctl/incoming/`): checks, fetches and verifies the list and notes it as pending; the
-/// answer carries the body for the admin call. With `--rollback`: takes a pending list back
+/// answer carries the body for the admin call. At `rollback`: takes a pending list back
 /// after the proxy refused it.
 fn add_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let name = match name_option(req) {
         Ok(n) => n,
         Err(a) => return Ok(*a),
     };
-    if req.has("--rollback") {
+    if req.is_step("rollback") {
+        if let Some(f) = req.handed("rootFile") {
+            crate::certs::discard_incoming(&c.cfg.paths, f);
+        }
         c.cert_rollback(&name)?;
         return Ok(Answer::ok("", json!({"name": name, "rolledBack": true})));
     }
-    let Some(file) = req.value("--root-file") else {
+    let Some(file) = req.handed("rootFile") else {
         return Ok(Answer::fail(
             2,
             "call.invalid",
@@ -980,15 +1020,15 @@ fn confirm_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     ))
 }
 
-/// `remove-cert` on the controller's side. Without `--commit`: what still depends on the
-/// list (without `--confirm` then exit 8). With `--commit` (after the proxy removed it): the
+/// `remove-cert` on the controller's side. At `prepare`: what still depends on the
+/// list (without `--confirm` then exit 8). At `commit` (after the proxy removed it): the
 /// files go, `trusted-keys` is written anew.
 fn remove_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let name = match name_option(req) {
         Ok(n) => n,
         Err(a) => return Ok(*a),
     };
-    if req.has("--commit") {
+    if req.is_step("commit") {
         c.cert_removed(&name)?;
         return Ok(Answer::ok(
             format!("list {name} removed\n"),
@@ -1013,11 +1053,11 @@ fn remove_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     Ok(Answer::ok("", json!({"name": name, "dependants": deps})))
 }
 
-/// `dev-install <file>` on the controller's side; `--package-file` names the content the
-/// `exec` side handed over in `ctl/incoming/`, `--sha256` its checksum. With `--check`:
+/// `dev-install <file>` on the controller's side; `packageFile` names the content the
+/// `exec` side handed over in `ctl/incoming/`, `sha256` its checksum. At `prepare`:
 /// whether exactly this package is installed already (then the handed-over file is removed
-/// and the answer says `unchanged`). With `--discard`: the handed-over file is removed (the
-/// proxy refused the approval). Otherwise: the package is installed.
+/// and the answer says `unchanged`). At `rollback`: the handed-over file is removed (the
+/// proxy refused the approval). At `commit`: the package is installed.
 fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let Some(file) = req.positional.first().cloned() else {
         return Ok(Answer::fail(
@@ -1036,12 +1076,12 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         ));
     };
     let (name, version) = (name.to_string(), version.to_string());
-    let sha = req.value("--sha256").unwrap_or_default().to_string();
-    let incoming = req.value("--package-file").unwrap_or_default().to_string();
+    let sha = req.handed("sha256").unwrap_or_default().to_string();
+    let incoming = req.handed("packageFile").unwrap_or_default().to_string();
     let drop_incoming = |c: &Ctl| {
         crate::certs::discard_incoming(&c.cfg.paths, &incoming);
     };
-    if req.has("--discard") {
+    if req.is_step("rollback") {
         drop_incoming(c);
         return Ok(Answer::ok("", json!({"file": file, "discarded": true})));
     }
@@ -1077,7 +1117,7 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         let size = entry.map(|p| json!(p.size)).unwrap_or(Value::Null);
         // Installed, but the restart that makes it take effect did not end: finish it.
         if entry.is_some_and(|p| !p.kernel_restarted) {
-            if req.has("--check") {
+            if req.is_step("prepare") {
                 let mut d = data(size, false);
                 d["restartPending"] = json!(true);
                 return Ok(Answer::ok("", d));
@@ -1097,8 +1137,17 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             data(size, true),
         ));
     }
-    if req.has("--check") {
+    if req.is_step("prepare") {
         return Ok(Answer::ok("", data(Value::Null, false)));
+    }
+    if !req.is_step("commit") {
+        drop_incoming(c);
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "dev-install runs through the exec side as user 0",
+            "i3cm-start dev-install <file> < file",
+        ));
     }
     let content =
         crate::certs::take_incoming(&c.cfg.paths, &incoming, policy::archive::MAX_PACKAGE_FILE)?;
@@ -1117,7 +1166,7 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
 const DATA_VOLUMES: [&str; 3] = ["_pgdata", "_modules", "_data"];
 
 /// `reset-state --confirm`, the controller's two parts around the admin socket. With
-/// `--check`: refused with 3 while a data volume exists. With `--commit`: `ctl/` is renamed
+/// `prepare`: refused with 3 while a data volume exists. At `commit`: `ctl/` is renamed
 /// (never deleted) and the controller begins again.
 fn reset_state(
     c: &mut Ctl,
@@ -1162,10 +1211,10 @@ fn reset_state(
             ));
         }
     }
-    if req.has("--check") {
+    if req.is_step("prepare") {
         return Ok(Answer::ok(String::new(), json!({"state": ctl.exists()})));
     }
-    if !req.has("--commit") {
+    if !req.is_step("commit") {
         return Ok(Answer::fail(
             2,
             "call.invalid",

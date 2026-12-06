@@ -4,7 +4,8 @@
 use crate::ctl::{parse_strict, valid_persons, PersonsBody, MAX_PERSONS};
 use crate::http::{content_length, read_body, Head};
 use crate::store::{
-    format_time, DevPackageDoc, ModuleKeyDoc, PersonDoc, RegistryDoc, TrustListDoc,
+    format_time, DevOnceDoc, DevPackageDoc, InviteOnceDoc, ModuleKeyDoc, PersonDoc, RegistryDoc,
+    TrustListDoc,
 };
 use crate::{bounded, certs, parse_mode, Answer, CertDoc, Proxy};
 use policy::names::split_package_file;
@@ -49,6 +50,31 @@ struct NameBody {
     name: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeBody {
+    kind: String,
+    id: String,
+}
+
+/// Lifetime of a one-time approval (seconds).
+pub const APPROVAL_TTL: i64 = 600;
+/// Most open approvals of one kind.
+pub const MAX_APPROVALS: usize = 8;
+
+/// Whether an approval given at `at` is still open at `now`.
+pub fn approval_live(at: &str, now: i64) -> bool {
+    trustcheck::time::parse(at).is_some_and(|t| t <= now + 60 && now - t < APPROVAL_TTL)
+}
+
+fn too_many() -> Answer {
+    Answer::deny(
+        403,
+        "admin.too_many",
+        "8 one-time approvals of this kind are open; wait 10 minutes or revoke one",
+    )
+}
+
 fn invalid(detail: &str) -> Answer {
     Answer::deny(403, "admin.invalid", detail)
 }
@@ -90,15 +116,8 @@ impl Proxy {
         let call = &path["/admin/".len()..];
         let answer = match call {
             "dev-install" => self.dev_install(&body),
-            "invite" => self.change_latch(&body, |latch, p: PersonDoc| {
-                if !valid_persons(std::slice::from_ref(&p)) {
-                    return Err(invalid("invalid tenant or login"));
-                }
-                if !latch.invite_once.contains(&p) {
-                    latch.invite_once.push(p);
-                }
-                Ok(())
-            }),
+            "invite" => self.invite_once(&body),
+            "revoke-once" => self.revoke_once(&body),
             "persons" => self.change_latch(&body, |latch, b: PersonsBody| {
                 if !valid_persons(&b.persons) || b.persons.len() > MAX_PERSONS {
                     return Err(invalid("invalid tenant or login"));
@@ -176,11 +195,90 @@ impl Proxy {
         }
     }
 
+    /// A new id for a one-time approval: 128 random bits.
+    fn approval_id(&self) -> Result<String, Answer> {
+        let mut b = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+            .map_err(|e| Answer::deny(500, "random.unavailable", &e.to_string()))?;
+        Ok(trustcheck::hex::encode(&b))
+    }
+
+    /// `POST /admin/invite {tenant, login}`: a new one-time approval with its own id.
+    fn invite_once(&self, body: &[u8]) -> Answer {
+        let p: PersonDoc = match parse_strict(body) {
+            Ok(p) => p,
+            Err(a) => return a,
+        };
+        if !valid_persons(std::slice::from_ref(&p)) {
+            return invalid("invalid tenant or login");
+        }
+        let id = match self.approval_id() {
+            Ok(id) => id,
+            Err(a) => return a,
+        };
+        let now = (self.cfg.clock)();
+        let mut inner = self.lock();
+        let mut latch = inner.latch.clone();
+        latch.invite_once.retain(|o| approval_live(&o.at, now));
+        if latch.invite_once.len() >= MAX_APPROVALS {
+            return too_many();
+        }
+        latch.invite_once.push(InviteOnceDoc {
+            id: id.clone(),
+            tenant: p.tenant,
+            login: p.login,
+            at: format_time(now),
+        });
+        match self.persist(&mut inner, None, Some(latch), None) {
+            Ok(()) => Answer::json(200, json!({ "id": id })),
+            Err(a) => a,
+        }
+    }
+
+    /// `POST /admin/revoke-once {kind, id}`: strikes exactly this approval; a missing one
+    /// (used, expired) is no error.
+    fn revoke_once(&self, body: &[u8]) -> Answer {
+        let b: RevokeBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        if !trustcheck::hex::is_lower_hex(&b.id, 32) {
+            return invalid("invalid id");
+        }
+        let mut inner = self.lock();
+        let mut latch = inner.latch.clone();
+        let changed = match b.kind.as_str() {
+            "invite" => {
+                let n = latch.invite_once.len();
+                latch.invite_once.retain(|o| o.id != b.id);
+                n != latch.invite_once.len()
+            }
+            "dev" => {
+                let n = latch.dev_packages.len();
+                latch.dev_packages.retain(|o| o.id != b.id);
+                n != latch.dev_packages.len()
+            }
+            _ => return invalid("kind is invite or dev"),
+        };
+        if changed {
+            if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                return a;
+            }
+        }
+        Answer::json(200, json!({ "revoked": changed }))
+    }
+
     fn dev_install(&self, body: &[u8]) -> Answer {
         let d: DevPackageDoc = match parse_strict(body) {
             Ok(d) => d,
             Err(a) => return a,
         };
+        let id = match self.approval_id() {
+            Ok(id) => id,
+            Err(a) => return a,
+        };
+        let now = (self.cfg.clock)();
         let mut inner = self.lock();
         let mut latch = inner.latch.clone();
         if !latch.development {
@@ -200,11 +298,18 @@ impl Proxy {
         {
             return Answer::deny(403, "admin.reserved", "the name lies under a module prefix");
         }
-        if !latch.dev_packages.contains(&d) {
-            latch.dev_packages.push(d);
+        latch.dev_packages.retain(|o| approval_live(&o.at, now));
+        if latch.dev_packages.len() >= MAX_APPROVALS {
+            return too_many();
         }
+        latch.dev_packages.push(DevOnceDoc {
+            id: id.clone(),
+            file: d.file,
+            sha256: d.sha256,
+            at: format_time(now),
+        });
         match self.persist(&mut inner, None, Some(latch), None) {
-            Ok(()) => Answer::json(200, json!({"ok": true})),
+            Ok(()) => Answer::json(200, json!({ "id": id })),
             Err(a) => a,
         }
     }
@@ -242,6 +347,108 @@ impl Proxy {
     // ASSUMPTION: reserved short names of the list of i3cm-org are checked by the command
     // (it holds `reserved.json`); the proxy checks `org`, `dev`, the form, the namespace
     // rules and the root document.
+    /// The checks of a list of one's own that need no network, against the state as it is
+    /// now: at `cert-add` and again at `cert-confirm`. Prefixes are compared with every other
+    /// list, pending ones included.
+    fn offline_checks(
+        &self,
+        inner: &crate::Inner,
+        name: &str,
+        registries: &[String],
+        module_prefix: &str,
+        module_keys: &[String],
+        root: &TrustedRoot,
+    ) -> Result<(), Answer> {
+        let effective =
+            (self.cfg.clock)().max(trustcheck::time::parse(&inner.trust.highest_time).unwrap_or(0));
+        if root.expires <= effective {
+            return Err(invalid("the root is expired"));
+        }
+        if registries.is_empty() || registries.len() > 16 {
+            return Err(invalid("one to sixteen registry prefixes"));
+        }
+        let others: Vec<(String, String)> = inner
+            .latch
+            .registries
+            .iter()
+            .filter(|r| r.source != name)
+            .map(|r| (r.prefix.clone(), r.source.clone()))
+            .collect();
+        // Prefixes of pending lists of other names count as well.
+        let pending: Vec<(String, String)> = certs(&inner.latch)
+            .into_iter()
+            .filter(|c| !c.confirmed && c.name != name)
+            .flat_map(|c| {
+                c.registries
+                    .iter()
+                    .map(|r| (r.clone(), c.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let others: Vec<(String, String)> = others.into_iter().chain(pending).collect();
+        for p in registries {
+            let canonical = p.ends_with('/')
+                && policy::image::canonical_name(p.trim_end_matches('/'))
+                    .ok()
+                    .as_deref()
+                    == Some(p.trim_end_matches('/'));
+            if !canonical {
+                return Err(invalid(&format!(
+                    "{p:?} is not a canonical registry prefix"
+                )));
+            }
+            if overlaps(p, ORG_REGISTRY) {
+                return Err(invalid("a prefix may not touch the prefix of i3cm-org"));
+            }
+            if others.iter().any(|(o, s)| s != ORG_LIST && overlaps(p, o)) {
+                return Err(invalid("the prefix overlaps the prefix of another list"));
+            }
+            if inner
+                .latch
+                .images
+                .iter()
+                .any(|i| i.source == ORG_LIST && i.name.starts_with(p.as_str()))
+            {
+                return Err(invalid("an image of i3cm-org lies under the prefix"));
+            }
+        }
+        let mp = bounded(module_prefix);
+        if module_prefix.is_empty()
+            || !mp
+                .trim_end_matches('-')
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return Err(invalid("invalid module prefix"));
+        }
+        let own_prefixes: BTreeSet<String> = certs(&inner.latch)
+            .iter()
+            .filter(|c| c.name != name)
+            .map(|c| bounded(&c.module_prefix))
+            .collect();
+        if inner
+            .latch
+            .module_prefixes
+            .iter()
+            .map(|p| bounded(p))
+            .filter(|p| !own_prefixes.contains(p))
+            .any(|r| overlaps(&mp, &r))
+        {
+            return Err(invalid("the module prefix touches a reserved prefix"));
+        }
+        if own_prefixes.iter().any(|o| overlaps(&mp, o)) {
+            return Err(invalid("the module prefix overlaps another list"));
+        }
+        if module_keys.len() > 16
+            || module_keys
+                .iter()
+                .any(|k| !trustcheck::hex::is_lower_hex(k, 64))
+        {
+            return Err(invalid("at most sixteen ed25519 keys, hex"));
+        }
+        Ok(())
+    }
+
     fn cert_add(&self, body: &[u8]) -> Answer {
         let b: CertAddBody = match parse_strict(body) {
             Ok(b) => b,
@@ -261,78 +468,15 @@ impl Proxy {
             Err(e) => return invalid(&format!("root: {e}")),
         };
         let mut inner = self.lock();
-        let effective =
-            (self.cfg.clock)().max(trustcheck::time::parse(&inner.trust.highest_time).unwrap_or(0));
-        if root.expires <= effective {
-            return invalid("the root is expired");
-        }
-        if b.registries.is_empty() || b.registries.len() > 16 {
-            return invalid("one to sixteen registry prefixes");
-        }
-        let others: Vec<(String, String)> = inner
-            .latch
-            .registries
-            .iter()
-            .filter(|r| r.source != b.name)
-            .map(|r| (r.prefix.clone(), r.source.clone()))
-            .collect();
-        for p in &b.registries {
-            let canonical = p.ends_with('/')
-                && policy::image::canonical_name(p.trim_end_matches('/'))
-                    .ok()
-                    .as_deref()
-                    == Some(p.trim_end_matches('/'));
-            if !canonical {
-                return invalid(&format!("{p:?} is not a canonical registry prefix"));
-            }
-            if overlaps(p, ORG_REGISTRY) {
-                return invalid("a prefix may not touch the prefix of i3cm-org");
-            }
-            if others.iter().any(|(o, s)| s != ORG_LIST && overlaps(p, o)) {
-                return invalid("the prefix overlaps the prefix of another list");
-            }
-            if inner
-                .latch
-                .images
-                .iter()
-                .any(|i| i.source == ORG_LIST && i.name.starts_with(p.as_str()))
-            {
-                return invalid("an image of i3cm-org lies under the prefix");
-            }
-        }
-        let mp = bounded(&b.module_prefix);
-        if b.module_prefix.is_empty()
-            || !mp
-                .trim_end_matches('-')
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        {
-            return invalid("invalid module prefix");
-        }
-        let own_prefixes: BTreeSet<String> = certs(&inner.latch)
-            .iter()
-            .filter(|c| c.name != b.name)
-            .map(|c| bounded(&c.module_prefix))
-            .collect();
-        if inner
-            .latch
-            .module_prefixes
-            .iter()
-            .map(|p| bounded(p))
-            .filter(|p| !own_prefixes.contains(p))
-            .any(|r| overlaps(&mp, &r))
-        {
-            return invalid("the module prefix touches a reserved prefix");
-        }
-        if own_prefixes.iter().any(|o| overlaps(&mp, o)) {
-            return invalid("the module prefix overlaps another list");
-        }
-        if b.module_keys.len() > 16
-            || b.module_keys
-                .iter()
-                .any(|k| !trustcheck::hex::is_lower_hex(k, 64))
-        {
-            return invalid("at most sixteen ed25519 keys, hex");
+        if let Err(a) = self.offline_checks(
+            &inner,
+            &b.name,
+            &b.registries,
+            &b.module_prefix,
+            &b.module_keys,
+            &root,
+        ) {
+            return a;
         }
         // The same list with the same root again changes nothing; other data under the same
         // name is a named case for the person (remove it first).
@@ -402,6 +546,17 @@ impl Proxy {
             Ok(r) => r,
             Err(e) => return invalid(&format!("root: {e}")),
         };
+        // The checks without network again, against the state at the time of confirmation.
+        if let Err(a) = self.offline_checks(
+            &inner,
+            &cert.name,
+            &cert.registries,
+            &cert.module_prefix,
+            &cert.module_keys,
+            &root,
+        ) {
+            return a;
+        }
         let mut latch = inner.latch.clone();
         latch.own_lists = all
             .iter()

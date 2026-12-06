@@ -567,3 +567,52 @@ fn settings_file_is_read_strictly() {
     assert!(Settings::read(&path, uid()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prefixes_are_checked_against_pending_lists_too() {
+    let e = env("certpending");
+    let r = e.start();
+    let add = |name: &str, registry: &str, prefix: &str| {
+        serde_json::to_vec(&json!({
+            "name": name, "url": "https://lists.acme.example/i3cm",
+            "registries": [registry], "modulePrefix": prefix,
+            "moduleKeys": [], "root": String::from_utf8(root_bytes(3, 1)).unwrap()
+        }))
+        .unwrap()
+    };
+    let a = add("acme", "registry.acme.example/i3cm/", "acme-");
+    assert_eq!(send(&r.admin_socket, "POST", "/admin/cert-add", &a).0, 200);
+    // A second pending list with an overlapping registry or module prefix: refused.
+    for b in [
+        add("other", "registry.acme.example/i3cm/sub/", "other-"),
+        add("other", "registry.other.example/i3cm/", "acme-x-"),
+    ] {
+        let (s, v) = send(&r.admin_socket, "POST", "/admin/cert-add", &b);
+        assert_eq!(s, 403, "{v}");
+        assert!(v["message"].as_str().unwrap().contains("overlaps"), "{v}");
+    }
+    // Lists that do not touch: both are taken and confirmed (the checks run again then).
+    let ok = add("other", "registry.other.example/i3cm/", "other-");
+    let (s, v) = send(&r.admin_socket, "POST", "/admin/cert-add", &ok);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/cert-confirm",
+            br#"{"name":"acme"}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/cert-confirm",
+            br#"{"name":"other"}"#
+        )
+        .0,
+        200
+    );
+}

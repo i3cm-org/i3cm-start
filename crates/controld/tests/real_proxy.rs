@@ -220,6 +220,7 @@ fn a_backup_is_written_checked_and_closed() {
             command: "backup".into(),
             positional: vec![],
             options: Default::default(),
+            ..Default::default()
         })
     };
     let backups = |f: &Fakes| -> Vec<String> {
@@ -339,6 +340,7 @@ fn command(name: &str) -> controld::ctlsock::CommandRequest {
         command: name.into(),
         positional: vec![],
         options: Default::default(),
+        ..Default::default()
     }
 }
 

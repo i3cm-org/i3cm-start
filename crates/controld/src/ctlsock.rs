@@ -18,7 +18,7 @@ use std::time::Duration;
 pub const MAX_REQUEST: usize = 64 * 1024;
 
 /// One command as the command line parsed it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandRequest {
     /// Name.
@@ -27,12 +27,54 @@ pub struct CommandRequest {
     pub positional: Vec<String>,
     /// Options; a switch has an empty value.
     pub options: BTreeMap<String, Vec<String>>,
+    /// An internal step of a command with the admin socket (`prepare`, `commit`,
+    /// `rollback`, `log`); never from the command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// What the `exec` side hands over to a step: the name of a file in `ctl/incoming/`
+    /// (`rootFile`, `packageFile`), its SHA-256 (`sha256`), the id of an operation (`id`).
+    // ASSUMPTION: these values travel in a field of their own beside `step`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub handover: BTreeMap<String, String>,
 }
+
+/// Switches that once carried internal steps; refused on the command line and at the command
+/// socket.
+pub const INTERNAL_SWITCHES: [&str; 8] = [
+    "--check",
+    "--commit",
+    "--rollback",
+    "--approved",
+    "--root-file",
+    "--package-file",
+    "--sha256",
+    "--discard",
+];
 
 impl CommandRequest {
     /// Whether a switch or option is given.
     pub fn has(&self, o: &str) -> bool {
         self.options.contains_key(o)
+    }
+
+    /// Whether this is the given internal step.
+    pub fn is_step(&self, s: &str) -> bool {
+        self.step.as_deref() == Some(s)
+    }
+
+    /// A handed-over value.
+    pub fn handed(&self, k: &str) -> Option<&str> {
+        self.handover.get(k).map(String::as_str)
+    }
+
+    /// The same request at another step, with handed-over values.
+    pub fn at_step(&self, step: &str, handover: &[(&str, &str)]) -> CommandRequest {
+        let mut r = self.clone();
+        r.step = Some(step.to_string());
+        for (k, v) in handover {
+            r.handover.insert(k.to_string(), v.to_string());
+        }
+        r
     }
 
     /// The value of an option.
@@ -308,6 +350,7 @@ mod tests {
             command: "status".into(),
             positional: vec![],
             options: BTreeMap::new(),
+            ..Default::default()
         };
         let a = call(&p, &req, Duration::from_secs(5)).unwrap();
         assert_eq!(a.text, "did status");

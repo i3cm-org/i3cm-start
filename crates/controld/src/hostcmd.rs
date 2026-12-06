@@ -20,12 +20,18 @@ pub trait Host {
     /// Copies stdin (at most `max` bytes) as the controller's user into `ctl/incoming/` and
     /// returns the file name there and the SHA-256 of the content.
     fn stdin_to_incoming(&self, hint: &str, max: u64) -> Result<(String, String), Box<Answer>>;
+    /// Reads a file the `exec` side wrote into `ctl/incoming/` (it stays there).
+    fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>>;
     /// Shows `text` at the terminal and reads one line typed by the person.
     fn ask(&self, text: &str) -> Option<String>;
 }
 
 /// Exit code of a call in the wrong form.
 const EXIT_USAGE: i32 = 2;
+/// Exit code of a missing prerequisite.
+const EXIT_PREREQUISITE: i32 = 3;
+/// Exit code of a refused content (also `admin.mismatch`).
+const EXIT_REFUSED: i32 = 7;
 /// Exit code of a missing confirmation.
 const EXIT_CONFIRMATION: i32 = 8;
 
@@ -34,8 +40,7 @@ fn admin_failed(call: &str, r: Result<(u16, Value), String>) -> Answer {
         Ok((status, v)) => {
             let code = v["code"].as_str().unwrap_or("admin.refused").to_string();
             let exit = match code.as_str() {
-                "cert.name_taken" => 4,
-                "admin.not_development" => 3,
+                "cert.name_taken" | "admin.too_many" | "admin.not_development" => 3,
                 "cert.root" | "cert.sha256" => 7,
                 _ if status >= 500 => 1,
                 _ => EXIT_USAGE,
@@ -59,13 +64,23 @@ fn admin_failed(call: &str, r: Result<(u16, Value), String>) -> Answer {
     }
 }
 
-fn with_option(req: &CommandRequest, key: &str, value: &str) -> CommandRequest {
-    let mut r = req.clone();
-    r.options
-        .entry(key.to_string())
-        .or_default()
-        .push(value.to_string());
-    r
+/// The controller named other values than the person's call: nothing is approved.
+fn mismatch(what: &str) -> Answer {
+    Answer::fail(
+        EXIT_REFUSED,
+        "admin.mismatch",
+        format!("the controller named another {what} than the call; nothing was approved"),
+        "repeat the command; if it happens again, restart the container",
+    )
+}
+
+/// Strikes the one-time approval of this call (after a failure). A missing one is fine.
+fn revoke(host: &dyn Host, kind: &str, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    let body = serde_json::to_vec(&json!({ "kind": kind, "id": id })).expect("JSON");
+    let _ = host.admin("POST", "/admin/revoke-once", &body);
 }
 
 /// Runs one of the admin commands; anything else is not an admin command.
@@ -100,7 +115,7 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
 /// `reset-state --confirm`: the controller checks that no data volume exists, the proxy goes
 /// back to "before ready", then the controller sets `ctl/` aside and begins again.
 fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
-    let a = host.controller(&with_option(req, "--check", ""));
+    let a = host.controller(&req.at_step("prepare", &[]));
     if a.code != 0 {
         return a;
     }
@@ -108,40 +123,93 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     if !matches!(&r, Ok((s, _)) if *s < 300) {
         return admin_failed("reset-state", r);
     }
-    host.controller(&with_option(req, "--commit", ""))
+    host.controller(&req.at_step("commit", &[]))
+}
+
+/// The values of `add-cert` from the person's call, in the form of the admin call.
+fn cert_values(req: &CommandRequest) -> Value {
+    let name = req.value("--name").unwrap_or_default();
+    let all = |o: &str| req.options.get(o).cloned().unwrap_or_default();
+    let prefix = req
+        .value("--module-prefix")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{name}-"));
+    json!({
+        "name": name,
+        "url": req.value("--url").unwrap_or_default(),
+        "registries": all("--registry"),
+        "modulePrefix": prefix,
+        "moduleKeys": all("--module-key"),
+    })
 }
 
 fn add_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
-    // 1. The root, from stdin, handed to the controller as a file.
-    let (file, _) = match host.stdin_to_incoming("root.json", crate::certs::MAX_ROOT) {
+    let name = req.value("--name").unwrap_or_default().to_string();
+    let expect = req.value("--expect-sha256").unwrap_or_default().to_string();
+    // 1. The root, from stdin, written by the exec side; its own SHA-256.
+    let (file, sha) = match host.stdin_to_incoming("root.json", crate::certs::MAX_ROOT) {
         Ok(f) => f,
         Err(a) => return *a,
     };
-    // 2. The controller checks, fetches and verifies the list and notes it.
-    let a = host.controller(&with_option(req, "--root-file", &file));
+    let root = match host.read_incoming(&file) {
+        Ok(r) => r,
+        Err(a) => return *a,
+    };
+    if sha != expect {
+        return Answer::fail(
+            EXIT_REFUSED,
+            "cert.sha256",
+            format!("the root on stdin has the SHA-256 {sha}, not {expect}"),
+            "check the root and the fingerprint the publisher gave",
+        );
+    }
+    // 2. The controller checks, fetches and verifies the list and notes it (prepare).
+    let a = host.controller(&req.at_step("prepare", &[("rootFile", &file)]));
     if a.code != 0 {
         return a;
     }
-    // 3. The proxy notes it as pending after its own checks.
-    let body = serde_json::to_vec(&a.data["admin"]).expect("JSON");
+    let back = || {
+        if a.data["unchanged"] != true {
+            let _ = host.controller(&req.at_step("rollback", &[]));
+        }
+    };
+    // 3. The proxy notes it as pending: with the values of the call, never the
+    //    controller's; the controller must have named the same.
+    let mut values = cert_values(req);
+    let named = &a.data["admin"];
+    let same = ["name", "url", "registries", "modulePrefix", "moduleKeys"]
+        .iter()
+        .all(|k| named[*k] == values[*k]);
+    if !same {
+        back();
+        return mismatch("list");
+    }
+    values["root"] = json!(String::from_utf8_lossy(&root));
+    let body = serde_json::to_vec(&values).expect("JSON");
     match host.admin("POST", "/admin/cert-add", &body) {
-        Ok((200, _)) => {
-            let mut a = a;
+        Ok((200, v)) => {
+            // The proxy names the SHA-256 of the root it took.
+            if v["rootSha256"].as_str() != Some(sha.as_str()) {
+                if v["unchanged"] != true {
+                    let b = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
+                    let _ = host.admin("POST", "/admin/cert-remove", &b);
+                }
+                back();
+                return Answer::fail(
+                    EXIT_REFUSED,
+                    "cert.sha256",
+                    "the proxy took a root with another SHA-256; nothing was noted",
+                    "repeat the command",
+                );
+            }
+            let mut a = a.clone();
             if let Some(o) = a.data.as_object_mut() {
                 o.remove("admin");
             }
             a
         }
         other => {
-            let name = a.data["name"].as_str().unwrap_or_default();
-            if a.data["unchanged"] != true {
-                let mut back = req.clone();
-                back.options.clear();
-                back.options.insert("--name".into(), vec![name.to_string()]);
-                back.options
-                    .insert("--rollback".into(), vec![String::new()]);
-                let _ = host.controller(&back);
-            }
+            back();
             admin_failed("cert-add", other)
         }
     }
@@ -179,7 +247,7 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     };
     if cert["confirmed"] == true {
         // Already in force: hand its state to the proxy again, nothing else.
-        let a = host.controller(req);
+        let a = host.controller(&req.at_step("commit", &[]));
         if a.code != 0 {
             return a;
         }
@@ -216,7 +284,6 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         cert["rootSha256"].as_str().unwrap_or_default(),
         list("moduleKeys"),
     );
-    // ASSUMPTION: a typed name that does not match is a missing confirmation (exit 8).
     let typed = host.ask(&text);
     if typed.as_deref().map(str::trim) != Some(name.as_str()) {
         return Answer::fail(
@@ -228,7 +295,7 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
     let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
     match host.admin("POST", "/admin/cert-confirm", &body) {
-        Ok((200, _)) => host.controller(req),
+        Ok((200, _)) => host.controller(&req.at_step("commit", &[])),
         other => admin_failed("cert-confirm", other),
     }
 }
@@ -236,7 +303,7 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
 fn remove_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     let name = req.value("--name").unwrap_or_default().to_string();
     // 1. What depends on it (without --confirm the controller answers 8).
-    let a = host.controller(req);
+    let a = host.controller(&req.at_step("prepare", &[]));
     if a.code != 0 {
         return a;
     }
@@ -248,8 +315,8 @@ fn remove_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         Ok((404, _)) => {}
         other => return admin_failed("cert-remove", other),
     }
-    // 3. The controller removes its files and has trusted-keys written anew.
-    host.controller(&with_option(req, "--commit", ""))
+    // 3. The controller removes its files once the proxy no longer holds the list.
+    host.controller(&req.at_step("commit", &[]))
 }
 
 fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
@@ -278,7 +345,7 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
     };
     if state["development"] != true {
         return Answer::fail(
-            3,
+            EXIT_PREREQUISITE,
             "dev.not_development",
             "dev-install works only on a development instance",
             "sign the package and publish it in a list of one's own (add-cert, confirm-cert)",
@@ -300,40 +367,51 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
     // 2. The controller's own checks (development, base set running) before stdin is read
     //    and before anything is approved.
-    let a = host.controller(&with_option(req, "--check", ""));
+    let a = host.controller(&req.at_step("prepare", &[]));
     if a.code != 0 {
         return a;
     }
-    // 3. The package, from stdin.
+    // 3. The package, from stdin; the SHA-256 is the exec side's own.
     let (incoming, sha) = match host.stdin_to_incoming(&file, policy::archive::MAX_PACKAGE_FILE) {
         Ok(f) => f,
         Err(a) => return *a,
     };
-    let mut ctl = req.clone();
-    ctl.options.insert("--sha256".into(), vec![sha.clone()]);
-    ctl.options.insert("--package-file".into(), vec![incoming]);
+    let hand: [(&str, &str); 2] = [("packageFile", &incoming), ("sha256", &sha)];
+    let discard = || {
+        let _ = host.controller(&req.at_step("rollback", &hand));
+    };
     // 4. The same package again changes nothing.
-    let a = host.controller(&with_option(&ctl, "--check", ""));
+    let a = host.controller(&req.at_step("prepare", &hand));
     if a.code != 0 || a.data["unchanged"] == true {
         return a;
     }
+    if a.data["file"].as_str() != Some(file.as_str()) || a.data["sha256"].as_str() != Some(&sha) {
+        discard();
+        return mismatch("package");
+    }
     // Installed already, only the restart of the kernel is missing: no new approval.
     if a.data["restartPending"] == true {
-        return host.controller(&ctl);
+        return host.controller(&req.at_step("commit", &hand));
     }
-    // 5. The proxy approves exactly this file once.
+    // 5. The proxy approves exactly this file once (values of the call and of the exec side).
     let body = serde_json::to_vec(&json!({ "file": file, "sha256": sha })).expect("JSON");
-    match host.admin("POST", "/admin/dev-install", &body) {
-        Ok((200, _)) => host.controller(&ctl),
+    let id = match host.admin("POST", "/admin/dev-install", &body) {
+        Ok((200, v)) => v["id"].as_str().unwrap_or_default().to_string(),
         other => {
-            let _ = host.controller(&with_option(&ctl, "--discard", ""));
+            discard();
             let mut a = admin_failed("dev-install", other);
             if a.id.as_deref() == Some("admin.not_development") {
                 a.id = Some("dev.not_development".into());
             }
-            a
+            return a;
         }
+    };
+    // 6. The controller installs; after a failure the approval of this call is struck.
+    let a = host.controller(&req.at_step("commit", &hand));
+    if a.code != 0 {
+        revoke(host, "dev", &id);
     }
+    a
 }
 
 /// Whether a package name lies under a module prefix (as the proxy decides it: both end in
@@ -349,23 +427,36 @@ fn reserved_by(name: &str, prefix: &str) -> bool {
     !prefix.trim_end_matches('-').is_empty() && dash(name).starts_with(&dash(prefix))
 }
 
-/// `invite`: the controller decides; for an account the proxy does not know it asks for the
-/// one-time approval, which is given at the admin socket before the controller is called
-/// again with `--approved`.
+/// `invite`: the controller decides; for an account the proxy does not know it answers
+/// "ready for approval" after all its checks, the exec side approves the pair of the
+/// person's call once and the controller is called again (commit).
 fn invite(host: &dyn Host, req: &CommandRequest) -> Answer {
-    let a = host.controller(req);
+    let a = host.controller(&req.at_step("prepare", &[]));
     if a.id.as_deref() != Some("invite.not_allowed") || a.data["approvable"] != true {
         return a;
     }
-    let body = serde_json::to_vec(&json!({
-        "tenant": a.data["tenant"], "login": a.data["login"],
-    }))
-    .expect("JSON");
-    match host.admin("POST", "/admin/invite", &body) {
-        Ok((200, _)) => host.controller(&with_option(req, "--approved", "")),
-        Err(_) => a,
-        other => admin_failed("invite", other),
+    // The pair of the call; `--tenant` is required for another account.
+    let (Some(login), Some(tenant)) = (req.positional.first(), req.value("--tenant")) else {
+        return Answer::fail(
+            EXIT_USAGE,
+            "call.invalid",
+            "another account needs the login and --tenant",
+            "i3cm-start invite <login> --tenant <m>",
+        );
+    };
+    if a.data["tenant"].as_str() != Some(tenant) || a.data["login"].as_str() != Some(login) {
+        return mismatch("account");
     }
+    let body = serde_json::to_vec(&json!({ "tenant": tenant, "login": login })).expect("JSON");
+    let id = match host.admin("POST", "/admin/invite", &body) {
+        Ok((200, v)) => v["id"].as_str().unwrap_or_default().to_string(),
+        other => return admin_failed("invite", other),
+    };
+    let a = host.controller(&req.at_step("commit", &[]));
+    if a.code != 0 {
+        revoke(host, "invite", &id);
+    }
+    a
 }
 
 #[cfg(test)]

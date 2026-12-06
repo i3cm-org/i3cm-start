@@ -53,6 +53,7 @@ fn changed_arguments_halt_and_the_controller_ends_with_exit_4() {
             command: name.into(),
             positional: vec![],
             options,
+            ..Default::default()
         };
         controld::ctlsock::call(&sock, &req, std::time::Duration::from_secs(10)).unwrap()
     };

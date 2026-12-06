@@ -588,6 +588,7 @@ impl Proxy {
             .filter(|c| c.confirmed && !c.module_prefix.is_empty())
             .map(|c| (bounded(&c.module_prefix), c.name))
             .collect();
+        let now = (self.cfg.clock)();
         let person = |p: &PersonDoc| Person {
             tenant: p.tenant.clone(),
             login: p.login.clone(),
@@ -634,7 +635,15 @@ impl Proxy {
             public_name: l.public_name.clone(),
             behind_proxy: l.behind_proxy,
             persons: l.persons.iter().map(person).collect(),
-            invite_once: l.invite_once.iter().map(person).collect(),
+            invite_once: l
+                .invite_once
+                .iter()
+                .filter(|o| admin::approval_live(&o.at, now))
+                .map(|o| Person {
+                    tenant: o.tenant.clone(),
+                    login: o.login.clone(),
+                })
+                .collect(),
             registries: l
                 .registries
                 .iter()
@@ -689,6 +698,7 @@ impl Proxy {
             dev_packages: l
                 .dev_packages
                 .iter()
+                .filter(|d| admin::approval_live(&d.at, now))
                 .map(|d| DevPackage {
                     file: d.file.clone(),
                     sha256: d.sha256.clone(),

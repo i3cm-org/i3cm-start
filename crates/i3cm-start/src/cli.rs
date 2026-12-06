@@ -894,6 +894,25 @@ mod tests {
     }
 
     #[test]
+    fn internal_steps_are_no_switches() {
+        for sw in controld::ctlsock::INTERNAL_SWITCHES {
+            for c in [
+                "remove-cert --name acme",
+                "invite bob --tenant dev",
+                "dev-install a-1.0.0.tar.gz",
+                "reset-state --confirm",
+            ] {
+                assert!(cmd(&format!("{c} {sw}")).is_err(), "{c} {sw}");
+                assert!(cmd(&format!("{c} {sw} x")).is_err(), "{c} {sw} x");
+            }
+            assert!(!help_text(None).contains(sw), "{sw}");
+            for c in COMMANDS {
+                assert!(!help_text(Some(c.name)).contains(sw), "{} {sw}", c.name);
+            }
+        }
+    }
+
+    #[test]
     fn commands_follow_their_table() {
         let c = cmd("status --resources --json").unwrap();
         assert!(c.json() && c.options.contains_key("--resources"));

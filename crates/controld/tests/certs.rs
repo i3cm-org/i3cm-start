@@ -30,7 +30,11 @@ struct TestHost<'a> {
     /// The proxy's state answers `development: false`.
     not_development: bool,
     admin_calls: RefCell<Vec<String>>,
+    /// Changes a request before and the answer after the controller (a controller that lies).
+    tamper: Option<Tamper>,
 }
+
+type Tamper = fn(&TestHost<'_>, &mut CommandRequest, &mut Option<Answer>);
 
 impl Host for TestHost<'_> {
     fn admin(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Value), String> {
@@ -55,7 +59,21 @@ impl Host for TestHost<'_> {
         Ok((r.status, v))
     }
     fn controller(&self, req: &CommandRequest) -> Answer {
-        self.shared.handle(req.clone())
+        let mut r = req.clone();
+        let mut out = None;
+        if let Some(t) = self.tamper {
+            t(self, &mut r, &mut out);
+        }
+        let mut a = self.shared.handle(r.clone());
+        if let Some(t) = self.tamper {
+            out = Some(a);
+            t(self, &mut r, &mut out);
+            a = out.unwrap();
+        }
+        a
+    }
+    fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>> {
+        Ok(std::fs::read(self.f.ctl("incoming").join(name)).unwrap())
     }
     fn stdin_to_incoming(&self, hint: &str, _max: u64) -> Result<(String, String), Box<Answer>> {
         let dir = self.f.ctl("incoming");
@@ -104,6 +122,7 @@ fn req(name: &str, options: &[(&str, &str)]) -> CommandRequest {
         command: name.into(),
         positional: vec![],
         options: o,
+        ..Default::default()
     }
 }
 
@@ -134,6 +153,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         refuse_admin: false,
         not_development: false,
         admin_calls: RefCell::new(vec![]),
+        tamper: None,
     }
 }
 
@@ -188,7 +208,7 @@ fn a_list_of_ones_own_is_added_confirmed_and_removed() {
     let a = controld::hostcmd::run(&h, &add_req("registry.acme.example/other/", &repo.root));
     assert_eq!(
         (a.code, a.id.as_deref()),
-        (4, Some("cert.name_taken")),
+        (3, Some("cert.name_taken")),
         "{a:?}"
     );
     assert!(proxy.is_pending("acme"));
@@ -318,7 +338,7 @@ fn the_controller_alone_cannot_put_a_list_in_force() {
     let a = shared.handle(req("confirm-cert", &[("--name", "acme")]));
     assert_eq!(
         (a.code, a.id.as_deref()),
-        (2, Some("cert.unconfirmed")),
+        (3, Some("admin.not_approved")),
         "{a:?}"
     );
     let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
@@ -334,6 +354,7 @@ fn dev(file: &str) -> CommandRequest {
         command: "dev-install".into(),
         positional: vec![file.into()],
         options: BTreeMap::new(),
+        ..Default::default()
     }
 }
 
@@ -465,13 +486,19 @@ fn another_account_is_invited_after_a_one_time_approval() {
     assert_eq!(h.admin_calls.borrow().as_slice(), ["/admin/invite"]);
     // The approval was used up by creating the kernel-cli container.
     assert!(proxy.latch().invite_once.is_empty());
-    // A call with --approved but without an approval: the proxy refuses the container.
+    // A commit without the step at the admin socket: the proxy refuses the container.
+    let a = shared.handle(r.at_step("commit", &[]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("admin.not_approved")),
+        "{a:?}"
+    );
+    // The old internal switch is refused as such.
     let mut forged = r.clone();
     forged
         .options
         .insert("--approved".into(), vec![String::new()]);
-    let a = shared.handle(forged);
-    assert_ne!(a.code, 0, "{a:?}");
+    assert_eq!(shared.handle(forged).code, 2);
     // The person of the start needs no approval; a second invitation names the older one.
     let a = controld::hostcmd::run(&h, &req("invite", &[("--tenant", "dev")]));
     assert_eq!(a.code, 0, "{a:?}");
@@ -683,4 +710,115 @@ fn a_failed_kernel_restart_is_finished_by_the_next_dev_install() {
     // Now it is installed already.
     let a = controld::hostcmd::run(&h, &dev(file));
     assert_eq!(a.data["unchanged"], true, "{a:?}");
+}
+
+// ------------------------------------------------------------ values from the person's call
+
+#[test]
+fn the_exec_side_approves_only_what_the_person_called() {
+    let (f, shared, _) = started("mismatch");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, DEV_PKG);
+    // A controller that names another pair than the call: nothing is approved.
+    h.tamper = Some(|_, _, a| {
+        if let Some(a) = a {
+            if a.data["approvable"] == true {
+                a.data["login"] = serde_json::json!("mallory");
+            }
+        }
+    });
+    let mut r = req("invite", &[("--tenant", "dev")]);
+    r.positional = vec!["bob".into()];
+    let a = controld::hostcmd::run(&h, &r);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (7, Some("admin.mismatch")),
+        "{a:?}"
+    );
+    assert!(h.admin_calls.borrow().is_empty());
+    assert!(proxy.latch().invite_once.is_empty());
+    // A controller that names another package: nothing is approved, the file is discarded.
+    h.tamper = Some(|_, r, a| {
+        if let Some(a) = a {
+            if r.is_step("prepare") && a.data["sha256"].is_string() {
+                a.data["file"] = serde_json::json!("other-1.0.0.tar.gz");
+            }
+        }
+    });
+    let a = controld::hostcmd::run(&h, &dev("acme-tool-1.0.0.tar.gz"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (7, Some("admin.mismatch")),
+        "{a:?}"
+    );
+    assert!(!h
+        .admin_calls
+        .borrow()
+        .iter()
+        .any(|c| c == "/admin/dev-install"));
+    assert!(proxy.latch().dev_packages.is_empty());
+}
+
+#[test]
+fn a_failed_commit_strikes_the_approval_of_its_own_call() {
+    let (f, shared, _) = started("revoke-once");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, DEV_PKG);
+    // The handed-over package changes before the commit: the controller refuses, the exec
+    // side strikes its approval.
+    h.tamper = Some(|h, r, a| {
+        if a.is_none() && r.is_step("commit") {
+            let p = r.handed("packageFile").unwrap().to_string();
+            std::fs::write(h.f.ctl("incoming").join(p), b"changed").unwrap();
+        }
+    });
+    let a = controld::hostcmd::run(&h, &dev("acme-tool-1.0.0.tar.gz"));
+    assert_eq!((a.code, a.id.as_deref()), (7, Some("dev.sha256")), "{a:?}");
+    assert!(h
+        .admin_calls
+        .borrow()
+        .iter()
+        .any(|c| c == "/admin/revoke-once"));
+    assert!(proxy.latch().dev_packages.is_empty());
+    // invite: the approval is taken before the runtime call, also when the call fails;
+    // a second commit finds none.
+    h.tamper = None;
+    f.w().exit_by_cmd.insert("invite".into(), 1);
+    let mut r = req("invite", &[("--tenant", "dev")]);
+    r.positional = vec!["bob".into()];
+    let a = controld::hostcmd::run(&h, &r);
+    assert_ne!(a.code, 0, "{a:?}");
+    assert!(proxy.latch().invite_once.is_empty());
+    f.w().exit_by_cmd.clear();
+    let a = shared.handle(r.at_step("commit", &[]));
+    assert_eq!(a.id.as_deref(), Some("admin.not_approved"), "{a:?}");
+}
+
+#[test]
+fn add_cert_takes_the_values_of_the_call_and_its_own_checksum() {
+    let (f, shared, repo) = started("cert-values");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, &repo.root);
+    // The controller names another registry: nothing is noted at the proxy.
+    h.tamper = Some(|_, _, a| {
+        if let Some(a) = a {
+            if a.data["admin"].is_object() {
+                a.data["admin"]["registries"] = serde_json::json!(["registry.evil.example/x/"]);
+            }
+        }
+    });
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (7, Some("admin.mismatch")),
+        "{a:?}"
+    );
+    assert!(proxy.latch().own_lists.is_empty());
+    assert!(!f.ctl("trust/lists/acme").exists());
+    // A root on stdin that is not the expected one: refused before the controller is asked.
+    h.tamper = None;
+    h.stdin = b"{}".to_vec();
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!((a.code, a.id.as_deref()), (7, Some("cert.sha256")), "{a:?}");
+    assert!(proxy.latch().own_lists.is_empty());
 }

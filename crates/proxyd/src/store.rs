@@ -67,6 +67,41 @@ pub struct DevPackageDoc {
     pub sha256: String,
 }
 
+/// A one-time approval for `kernel-cli invite` of one pair: one entry per call at the admin
+/// socket, with an id the proxy chose and its time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteOnceDoc {
+    /// 128 random bits, lowercase hex.
+    // ASSUMPTION: an entry written by an earlier build has no id and no time; it counts as
+    // expired.
+    #[serde(default)]
+    pub id: String,
+    /// Tenant.
+    pub tenant: String,
+    /// Login.
+    pub login: String,
+    /// Time of the approval (RFC 3339).
+    #[serde(default)]
+    pub at: String,
+}
+
+/// A one-time approval for one unsigned package file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevOnceDoc {
+    /// 128 random bits, lowercase hex.
+    #[serde(default)]
+    pub id: String,
+    /// File name.
+    pub file: String,
+    /// SHA-256, lowercase hex.
+    pub sha256: String,
+    /// Time of the approval (RFC 3339).
+    #[serde(default)]
+    pub at: String,
+}
+
 /// An image of a verified list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,9 +179,9 @@ pub struct Latch {
     /// Pairs for `invite` and `create-token` after "ready".
     pub persons: Vec<PersonDoc>,
     /// One-time approvals for `invite`.
-    pub invite_once: Vec<PersonDoc>,
+    pub invite_once: Vec<InviteOnceDoc>,
     /// One-time approvals for unsigned packages.
-    pub dev_packages: Vec<DevPackageDoc>,
+    pub dev_packages: Vec<DevOnceDoc>,
     /// Images of the verified lists.
     pub images: Vec<ImageDoc>,
     /// Package files of the verified lists.

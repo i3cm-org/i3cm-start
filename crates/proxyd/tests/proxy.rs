@@ -1169,3 +1169,63 @@ fn inspect_of_networks_and_volumes_is_checked_and_filtered() {
     // A query or a body is not part of an inspect.
     assert_eq!(get("/v1.44/networks/i3cm-P-ctl?verbose=1").0, 403);
 }
+
+#[test]
+fn one_time_approvals_have_an_id_a_limit_and_an_expiry() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let e = env("approvals");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut cfg = e.config(true);
+    let c2 = clock.clone();
+    cfg.clock = Arc::new(move || c2.load(Ordering::SeqCst));
+    let r = proxyd::start(cfg).unwrap();
+    let invite = br#"{"tenant":"main","login":"eve"}"#;
+    // Two calls for the same pair: two entries with two ids.
+    let (s, a) = send(&r.admin_socket, "POST", "/admin/invite", invite);
+    assert_eq!(s, 200, "{a}");
+    let (_, b) = send(&r.admin_socket, "POST", "/admin/invite", invite);
+    let (ia, ib) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+    assert_eq!(ia.len(), 32);
+    assert_ne!(ia, ib);
+    assert_eq!(r.proxy.latch().invite_once.len(), 2);
+    // revoke-once strikes exactly this one; again: 200 without effect.
+    let revoke = |id: &str| serde_json::to_vec(&json!({"kind": "invite", "id": id})).unwrap();
+    let (s, v) = send(&r.admin_socket, "POST", "/admin/revoke-once", &revoke(ia));
+    assert_eq!((s, v["revoked"].as_bool()), (200, Some(true)));
+    let (s, v) = send(&r.admin_socket, "POST", "/admin/revoke-once", &revoke(ia));
+    assert_eq!((s, v["revoked"].as_bool()), (200, Some(false)));
+    let l = r.proxy.latch();
+    assert_eq!(l.invite_once.len(), 1);
+    assert_eq!(l.invite_once[0].id, ib);
+    // At most 8 open of one kind.
+    for _ in 0..7 {
+        assert_eq!(
+            send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+            200
+        );
+    }
+    let (s, v) = send(&r.admin_socket, "POST", "/admin/invite", invite);
+    assert_eq!((s, v["code"].as_str()), (403, Some("admin.too_many")));
+    // After 10 minutes they are gone, and new ones are taken again.
+    clock.store(NOW + 601, Ordering::SeqCst);
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+        200
+    );
+    assert_eq!(r.proxy.latch().invite_once.len(), 1);
+    // dev-install answers an id too; revoke-once with the kind dev.
+    let dev = br#"{"file":"my-tool-0.1.0.tar.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    let (s, d) = send(&r.admin_socket, "POST", "/admin/dev-install", dev);
+    assert_eq!(s, 200, "{d}");
+    let body = serde_json::to_vec(&json!({"kind": "dev", "id": d["id"]})).unwrap();
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/revoke-once", &body).0,
+        200
+    );
+    assert!(r.proxy.latch().dev_packages.is_empty());
+    let bad = br#"{"kind":"other","id":"00000000000000000000000000000000"}"#;
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/revoke-once", bad).0,
+        403
+    );
+}

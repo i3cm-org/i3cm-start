@@ -880,6 +880,115 @@ impl Proxy {
         }
     }
 
+    /// Takes the oldest open approval matching a `kernel-cli invite` for a pair the proxy
+    /// does not keep (after "ready"), or an upload of an unlisted file into `pkg`. Without a
+    /// matching approval the call is refused; two calls never share one approval.
+    fn take_approval(
+        &self,
+        view: &RuntimeView,
+        method: &str,
+        segs: &[&str],
+        body: &[u8],
+    ) -> Result<(), Answer> {
+        enum Need {
+            Invite(PersonDoc),
+            Dev(String, String),
+        }
+        let need = if method == "POST" && segs == ["containers", "create"] {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            if v["Labels"][LABEL_ROLE].as_str() != Some(Role::KernelCli.as_str()) {
+                return Ok(());
+            }
+            let args: Vec<String> = v["Cmd"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_string))
+                .collect();
+            match policy::commands::parse_kernel_command(&args) {
+                Ok(policy::commands::KernelCommand::Invite { tenant, login, .. }) => {
+                    Need::Invite(PersonDoc { tenant, login })
+                }
+                _ => return Ok(()),
+            }
+        } else if method == "PUT"
+            && segs.len() == 3
+            && segs[0] == "containers"
+            && segs[2] == "archive"
+            && view
+                .container(segs[1])
+                .is_some_and(|c| c.role() == Some(Role::Pkg))
+        {
+            let Some((name, content)) = archive_entry(body) else {
+                return Ok(());
+            };
+            if name == TRUSTED_KEYS {
+                return Ok(());
+            }
+            Need::Dev(name, trustcheck::hex::encode(&Sha256::digest(&content)))
+        } else {
+            return Ok(());
+        };
+        let now = (self.cfg.clock)();
+        let mut inner = self.lock();
+        let mut latch = inner.latch.clone();
+        let taken = match &need {
+            Need::Invite(p) => {
+                if !latch.ready || latch.persons.contains(p) {
+                    return Ok(());
+                }
+                let at = latch
+                    .invite_once
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| {
+                        o.tenant == p.tenant
+                            && o.login == p.login
+                            && crate::admin::approval_live(&o.at, now)
+                    })
+                    .min_by(|a, b| a.1.at.cmp(&b.1.at))
+                    .map(|(i, _)| i);
+                at.map(|i| latch.invite_once.remove(i)).is_some()
+            }
+            Need::Dev(file, hex) => {
+                if latch
+                    .packages
+                    .iter()
+                    .any(|p| &p.file == file && &p.sha256 == hex)
+                {
+                    return Ok(());
+                }
+                let at = latch
+                    .dev_packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| {
+                        &o.file == file
+                            && &o.sha256 == hex
+                            && crate::admin::approval_live(&o.at, now)
+                    })
+                    .min_by(|a, b| a.1.at.cmp(&b.1.at))
+                    .map(|(i, _)| i);
+                at.map(|i| latch.dev_packages.remove(i)).is_some()
+            }
+        };
+        if !taken {
+            return Err(match need {
+                Need::Invite(_) => Answer::deny(
+                    403,
+                    "cli.foreign_person",
+                    "invite after ready only for a pair the proxy keeps or a one-time approval",
+                ),
+                Need::Dev(..) => Answer::deny(
+                    403,
+                    "archive.package",
+                    "the file is neither listed nor approved once",
+                ),
+            });
+        }
+        self.persist(&mut inner, None, Some(latch), None)
+    }
+
     fn forward(
         &self,
         state: &ProxyState,
@@ -922,6 +1031,11 @@ impl Proxy {
                     body = build_archive(TRUSTED_KEYS, 0o444, uid, uid, &content);
                 }
             }
+        }
+        // A one-time approval the call needs is taken before the runtime sees the call, and
+        // it is not put back if the call fails.
+        if let Err(a) = self.take_approval(view, &method, &segs, &body) {
+            return a;
         }
         // Logs of kernel-cli: never for containers created before this proxy started, and
         // only once (the slot is taken before the call).
@@ -1034,7 +1148,7 @@ impl Proxy {
             }
         }
         if ok {
-            if let Err(a) = self.after_success(&method, &path, &target, &body, closes_backup) {
+            if let Err(a) = self.after_success(&method, &path, &target, closes_backup) {
                 return a;
             }
         }
@@ -1100,7 +1214,6 @@ impl Proxy {
         method: &str,
         path: &str,
         target: &str,
-        body: &[u8],
         closes_backup: Option<String>,
     ) -> Result<(), Answer> {
         let mut inner = self.lock();
@@ -1142,45 +1255,6 @@ impl Proxy {
                 let before = pulled.images.len();
                 pulled.images.retain(|p| p.digest != d);
                 pulled_changed |= pulled.images.len() != before;
-            }
-        }
-        if method == "POST" && path == "/v1.44/containers/create" {
-            // A one-time approval for `invite` is used up by creating the container.
-            if let Ok(v) = serde_json::from_slice::<Value>(body) {
-                if v["Labels"][LABEL_ROLE].as_str() == Some(Role::KernelCli.as_str()) {
-                    let args: Vec<String> = v["Cmd"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|a| a.as_str().map(str::to_string))
-                        .collect();
-                    if let Ok(policy::commands::KernelCommand::Invite { tenant, login, .. }) =
-                        policy::commands::parse_kernel_command(&args)
-                    {
-                        let p = PersonDoc { tenant, login };
-                        if !latch.persons.contains(&p) && latch.invite_once.contains(&p) {
-                            latch.invite_once.retain(|x| x != &p);
-                            latch_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if method == "PUT" && path.ends_with("/archive") {
-            // A one-time approval for a development package is used up by the upload.
-            if let Some((name, content)) = archive_entry(body) {
-                let hex = trustcheck::hex::encode(&Sha256::digest(&content));
-                let listed = latch
-                    .packages
-                    .iter()
-                    .any(|p| p.file == name && p.sha256 == hex);
-                let before = latch.dev_packages.len();
-                if !listed {
-                    latch
-                        .dev_packages
-                        .retain(|d| !(d.file == name && d.sha256 == hex));
-                }
-                latch_changed |= latch.dev_packages.len() != before;
             }
         }
         if !latch_changed && !pulled_changed {

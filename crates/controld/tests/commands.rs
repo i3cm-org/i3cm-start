@@ -34,6 +34,7 @@ fn cmd(name: &str, positional: &[&str], options: &[(&str, &str)]) -> CommandRequ
         command: name.into(),
         positional: positional.iter().map(|s| s.to_string()).collect(),
         options: o,
+        ..Default::default()
     }
 }
 
@@ -173,7 +174,10 @@ fn invite_issues_a_new_link_and_prints_it_only_on_request() {
         .last()
         .unwrap()
         .ends_with(&["--ttl".to_string(), "24".to_string()]));
+    // Another account needs --tenant; with it, an approval at the admin socket.
     let a = run(&s, "invite", &["someone"], &[]);
+    assert_eq!((a.code, a.id.as_deref()), (2, Some("call.invalid")));
+    let a = run(&s, "invite", &["someone"], &[("--tenant", "dev")]);
     assert_eq!((a.code, a.id.as_deref()), (3, Some("invite.not_allowed")));
     let a = run(&s, "invite", &[], &[("--print", ""), ("--json", "")]);
     assert_eq!((a.code, a.id.as_deref()), (2, Some("call.invalid")));
