@@ -1,5 +1,6 @@
 //! The `exec` side of the commands that talk to the admin socket of the proxy first
-//! (`add-cert`, `confirm-cert`, `remove-cert`, `dev-install`): the command runs as user 0 in the container,
+//! (`add-cert`, `confirm-cert`, `remove-cert`, `dev-install`, and `invite` for another
+//! account): the command runs as user 0 in the container,
 //! speaks to `proxy-admin.sock` itself and to the controller as its user. The order keeps
 //! trust where it belongs: the proxy decides what a list is trusted for, the controller only
 //! fetches and hands over what the proxy then checks again.
@@ -74,6 +75,7 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
         "confirm-cert" => confirm_cert(host, req),
         "remove-cert" => remove_cert(host, req),
         "dev-install" => dev_install(host, req),
+        "invite" => invite(host, req),
         other => Answer::fail(
             1,
             "command.not_implemented",
@@ -309,6 +311,25 @@ fn reserved_by(name: &str, prefix: &str) -> bool {
         }
     };
     !prefix.trim_end_matches('-').is_empty() && dash(name).starts_with(&dash(prefix))
+}
+
+/// `invite`: the controller decides; for an account the proxy does not know it asks for the
+/// one-time approval, which is given at the admin socket before the controller is called
+/// again with `--approved`.
+fn invite(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let a = host.controller(req);
+    if a.id.as_deref() != Some("invite.not_allowed") || a.data["approvable"] != true {
+        return a;
+    }
+    let body = serde_json::to_vec(&json!({
+        "tenant": a.data["tenant"], "login": a.data["login"],
+    }))
+    .expect("JSON");
+    match host.admin("POST", "/admin/invite", &body) {
+        Ok((200, _)) => host.controller(&with_option(req, "--approved", "")),
+        Err(_) => a,
+        other => admin_failed("invite", other),
+    }
 }
 
 #[cfg(test)]

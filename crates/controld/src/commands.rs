@@ -49,9 +49,16 @@ pub const CHANGING: [&str; 8] = [
     "dev-install",
 ];
 
-/// The commands that talk to the admin socket of the proxy first (the `exec` side as user
-/// 0); the controller does its part when the `exec` side calls it afterwards.
-pub const ADMIN: [&str; 4] = ["add-cert", "confirm-cert", "remove-cert", "dev-install"];
+/// The commands that talk to the admin socket of the proxy (the `exec` side as user 0); the
+/// controller does its part when the `exec` side calls it. `invite` needs it only for an
+/// account the proxy does not know.
+pub const ADMIN: [&str; 5] = [
+    "add-cert",
+    "confirm-cert",
+    "remove-cert",
+    "dev-install",
+    "invite",
+];
 
 /// Exit code of a busy controller (also while the start runs).
 pub const EXIT_BUSY: i32 = 5;
@@ -673,15 +680,27 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         .first()
         .cloned()
         .unwrap_or(start_login.clone());
-    if tenant != start_tenant || login != start_login {
-        // ASSUMPTION: other accounts need the one-time approval at the admin socket of the
-        // proxy, which this build does not use; the command refuses them.
+    let other = tenant != start_tenant || login != start_login;
+    if other && !(policy::names::is_simple_name(&tenant) && policy::names::is_simple_name(&login)) {
         return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "tenant and login are simple names (a-z, 0-9, -)",
+            "i3cm-start invite <login> --tenant <m>",
+        ));
+    }
+    // Another account than the person of the start needs the one-time approval at the admin
+    // socket of the proxy; the `exec` side gives it and calls again with `--approved` (the
+    // proxy checks the approval itself when the kernel-cli container is created).
+    if other && !req.has("--approved") {
+        let mut a = Answer::fail(
             EXIT_PREREQUISITE,
             "invite.not_allowed",
-            format!("this build invites only {start_login} in {start_tenant}"),
-            format!("i3cm-start invite --tenant {start_tenant}"),
-        ));
+            format!("{login} in {tenant} is not an account the proxy knows"),
+            "run the command with exec as the user of the container (0): it approves the account once",
+        );
+        a.data = json!({"tenant": tenant, "login": login, "approvable": true});
+        return Ok(a);
     }
     let ttl = match req.value("--ttl") {
         None => None,
@@ -701,21 +720,35 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             }
         },
     };
-    let link = c.invite(&tenant, &login, ttl)?;
     let path = c.invite_path(&tenant, &login);
+    // An older invitation can only exist if its file was there; its latest expiry is the
+    // time of that file plus the longest validity.
+    // ASSUMPTION: the validity of the older invitation is not recorded; the longest one
+    // (72 h) gives its latest expiry.
+    let older = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64 + i64::from(MAX_INVITE_HOURS) * 3600)
+        .filter(|until| *until > c.cfg.now());
+    let link = c.invite(&tenant, &login, ttl)?;
     files::write_state(&path, link.as_bytes(), 0o600)?;
     let hours = ttl.unwrap_or(MAX_INVITE_HOURS);
-    // ASSUMPTION: the kernel's `invite` command does not revoke an open earlier invitation of
-    // the same account, and the controller holds no token after the start to revoke it
-    // through the API; the answer says so instead of claiming a revocation.
+    let mut text = format!(
+        "invitation for {login} in {tenant}: {} (valid {hours} h, once)\n",
+        path.display()
+    );
+    if let Some(until) = older {
+        text.push_str(&format!(
+            "an earlier invitation of this account stays valid until it is used, at the latest until {}\n",
+            files::format_time(until)
+        ));
+    }
     let mut a = Answer::ok(
-        format!(
-            "invitation for {login} in {tenant}: {} (valid {hours} h, once)\n\
-             an earlier open invitation of this account stays valid until it is used or expires\n",
-            path.display()
-        ),
+        text,
         json!({"tenant": tenant, "login": login, "file": path.display().to_string(),
-               "hours": hours, "previousRevoked": false}),
+               "hours": hours, "previousRevoked": false,
+               "previousValidUntil": older.map(files::format_time)}),
     );
     if req.has("--print") {
         a.secret = Some(link);

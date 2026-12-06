@@ -435,3 +435,54 @@ fn dev_install_refusals() {
     assert!(e.to_string().contains("archive.package"), "{e}");
     assert!(f.w().installed.iter().all(|i| !i.starts_with("acme-tool")));
 }
+
+// ------------------------------------------------------------ invite for another account
+
+#[test]
+fn another_account_is_invited_after_a_one_time_approval() {
+    let (f, shared, _) = started("invite-other");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, b"");
+    let bob = || req("invite", &[("--tenant", "dev"), ("--print", "")]);
+    let mut r = bob();
+    r.positional = vec!["bob".into()];
+    // Straight at the command socket: refused, nothing created.
+    let a = shared.handle(r.clone());
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("invite.not_allowed")),
+        "{a:?}"
+    );
+    // Through the exec side: approved once at the admin socket, then invited.
+    let a = controld::hostcmd::run(&h, &r);
+    assert_eq!(a.code, 0, "{a:?}\n{:#?}", f.lines());
+    assert!(a.secret.as_deref().is_some_and(|l| l.contains("#invite=")));
+    assert!(f.ctl("secrets/invite-dev-bob.txt").exists());
+    assert_eq!(h.admin_calls.borrow().as_slice(), ["/admin/invite"]);
+    // The approval was used up by creating the kernel-cli container.
+    assert!(proxy.latch().invite_once.is_empty());
+    // A call with --approved but without an approval: the proxy refuses the container.
+    let mut forged = r.clone();
+    forged
+        .options
+        .insert("--approved".into(), vec![String::new()]);
+    let a = shared.handle(forged);
+    assert_ne!(a.code, 0, "{a:?}");
+    // The person of the start needs no approval; a second invitation names the older one.
+    let a = controld::hostcmd::run(&h, &req("invite", &[("--tenant", "dev")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(h.admin_calls.borrow().len(), 1);
+    let a = controld::hostcmd::run(&h, &req("invite", &[("--tenant", "dev")]));
+    assert!(a.data["previousValidUntil"].is_string(), "{a:?}");
+    assert!(a.text.contains("at the latest until"), "{}", a.text);
+    // Names that are not simple are refused before anything is approved.
+    let mut bad = bob();
+    bad.positional = vec!["Bob!".into()];
+    let a = controld::hostcmd::run(&h, &bad);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (2, Some("call.invalid")),
+        "{a:?}"
+    );
+    assert_eq!(h.admin_calls.borrow().len(), 1);
+}

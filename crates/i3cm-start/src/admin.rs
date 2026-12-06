@@ -229,6 +229,10 @@ impl Host for ExecHost {
 
 /// Runs an admin command. Only user 0 reaches the admin socket.
 pub fn run(c: &Command, terminal: bool) -> i32 {
+    // `invite` for the person of the start needs no admin socket.
+    if c.name == "invite" && sys::euid() != 0 {
+        return crate::commands::run(c, terminal);
+    }
     let a = if sys::euid() != 0 {
         // ASSUMPTION: an admin command run as another user is refused before anything is
         // done; the admin socket would refuse it anyway.
