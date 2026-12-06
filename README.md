@@ -18,22 +18,17 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 
 **Contributions welcome.** Ideas, questions, bug reports and code are all welcome. Topics where help is especially wanted are collected in the [Discussions](https://github.com/i3cm-org/i3cm-base/discussions). The [documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs) explains the concepts.
 
-**This repository** is how you start i3cm: the i3cm-start container, the signed list it trusts, and the start prompts for agents.
+**This repository** is how you start i3cm: the i3cm-start container, the trust anchors of the signed list it checks (the list itself is published from `i3cm-org/i3cm-registry`), and the start prompts for agents.
 
 **Documentation** for operators and developers of `i3cm-start` is in [docs/](docs/README.md): architecture, commands, named cases, the proxy interface, the format of the signed list, and the decisions behind them.
 
-> **Not yet:** the one-line command above comes with a later release. Today an instance is
-> started with the command under "Quickstart" below, with `--development`.
-
 ## Quickstart
 
-> **Status:** pre-release. The image is not published yet; the commands on this page describe
-> the target interface. Do not run them until a release exists. Whatever is marked "not yet
+> **Status:** the commands on this page describe the target interface. What is marked "not yet
 > available" is not built yet; what is not marked is built (switches marked "`backend` only"
-> belong to the profile `backend`, which is not yet available). **The short command of the
-> introduction above (`podman run --rm -it … up single`) is not yet available:** it comes with
-> a later release, together with `--replace`. Today the form below is the way to start, and
-> `up single` needs `--development`.
+> belong to the profile `backend`, which is not yet available). The short command of the
+> introduction is not yet available; today the form below is the way to start, and `up single`
+> needs `--development`.
 
 ### Words used here
 
@@ -99,10 +94,10 @@ it expires. Treat a link like a password.
 cannot become a backend later. `up single` without `--development` is not yet available: it
 needs a kernel that offers a single seat without TLS.
 
-**Podman is recommended**, rootless. If its socket is off:
+**Podman is recommended**, rootless, version 5.0 or newer (checked at start). If its socket is off:
 `systemctl --user enable --now podman.socket`.
 
-**Docker works as well.** The same commands with `docker`, without `--network podman` and
+**Docker works as well on a single seat.** The same commands with `docker`, without `--network podman` and
 without `--security-opt label=disable`, and with the socket of your Docker:
 `/var/run/docker.sock` (Docker Desktop: always this path), or with rootless Docker
 `$XDG_RUNTIME_DIR/docker.sock`. Two drawbacks: the Docker socket is usually equal to root on
@@ -141,6 +136,11 @@ you at the machine; without `--replace` an existing container is never replaced.
 that line names a version tag, compare the image it pulled with the digest you verified
 before you rely on it.
 
+> *Open questions:* whether the short command should leave a lasting container behind (as
+> described here) or stay in the foreground and be the container itself, and whether
+> `--replace` names the new image by tag or by digest, are not settled yet. Until they are, use
+> the long form above.
+
 ## Check before you run
 
 `i3cm-start` gets the socket of your container runtime, so it is as powerful as the account
@@ -171,9 +171,12 @@ Prompt 2 below does the check for you and compares the key with a second source.
 
 ## Switches
 
-A single seat and a backend are one build with two profiles. They run the same containers
-and differ only in configuration: how the instance is reached and whether TLS is on. In
-both, the person who starts the instance is its operator.
+A single seat and a backend are one build with two profiles; they differ in configuration:
+how the instance is reached and whether TLS is on. In both, the person who starts the instance
+is its operator. *Open questions:* whether the web entrance runs in every instance or only
+where TLS ends, whether a backend may require more of the host than a single seat (for example
+which runtimes it admits; planned: Podman rootless only), and the final name of the
+single-seat profile (`single`, or `solo` as the stored state calls it) are not settled yet.
 
 | Profile and switch | Meaning | Default |
 |---|---|---|
@@ -186,7 +189,7 @@ both, the person who starts the instance is its operator.
 | `--name <public name>` (`backend` only) | DNS name of the instance | — |
 | `--behind-proxy [--port <n>]` (`backend` only) | TLS ends at a web server you already run on the host; the instance listens only at `127.0.0.1:<n>` | port 8090 |
 | `--http-port <n> --https-port <m>` (`backend` only) | publish these ports instead of 80 and 443 | 80, 443 |
-| `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches | off |
+| `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches (*open question:* the new image named by tag or by digest) | off |
 | `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
 | `--avoid-subnet <CIDR>` (up to eight times) | networks of the host that no network of the instance may overlap (LAN, VPN); IPv4 only | none |
 | `--restore <volume>` (not yet available) | start from a backup. This build accepts the switch but ignores it: the start creates an empty instance, without a warning. Do not use it yet | — |
@@ -197,8 +200,8 @@ switches are stored; a later run with other switches halts with `start.args_diff
 of overwriting them. A single seat is bound to `127.0.0.1`; other programs on the same
 machine can reach it, other machines cannot.
 
-A backend needs a preparation of the host as root: `docs/backend.md` (written with the first
-release).
+A backend needs a preparation of the host as root; the guide (`docs/backend.md`) is planned
+together with the profile `backend`.
 
 ## After a restart of the machine
 
@@ -227,7 +230,7 @@ the named cases are in [docs/operator/](docs/operator/README.md).
 |---|---|
 | `status`, `check`, `version` | state (with the chosen release), what is missing on the host, the version of this program |
 | `catalog` | what can be had from the signed list of i3cm-org: name, version and short text of each entry and whether it is part of the release |
-| `invite --print [--tenant <name>]` (with `exec -it`) | a new sign-in link for the first person, on your terminal; without `--print` only the path of its file. For another account: `invite <login> --tenant <name>` |
+| `invite --print [--tenant <name>]` (with `exec -it`) | a new sign-in link for the first person, on your terminal; without `--print` only the path of its file. For another account: `invite <login> --tenant <name>`. *Planned:* with the operator tenant, `invite` without `--tenant` will mean the operator tenant |
 | `stop-all`, `start-all` | stop and start the whole instance; data stays |
 | `repair [--confirm]` | show what differs from the release in the base containers; with `--confirm` create them anew, after checking all of them first |
 | `list-certs` | the signed lists this instance trusts or has noted |
@@ -264,10 +267,11 @@ There is no command that deletes data. To remove an instance, list what belongs 
 
 Each prompt is a file a coding agent reads and carries out. Tell your agent:
 
-> Read `https://raw.githubusercontent.com/i3cm-org/i3cm-start/v1.0.0/prompts/<file>` and carry
+> Read `https://raw.githubusercontent.com/i3cm-org/i3cm-start/<tag>/prompts/<file>` and carry
 > it out.
 
-The address names a release tag; release tags of this repository are never moved. The prompts
+`<tag>` is the tag of the release you installed; the first release is still to come. The
+address names a release tag; release tags of this repository are never moved. The prompts
 work with any agent harness. They ask their questions in one message at the start and ask
 again only before a step that changes something. They keep secrets in files, take approvals
 only from you, and stop instead of improvising when something is missing.

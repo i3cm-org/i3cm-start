@@ -66,7 +66,9 @@ them with `status --resources` and remove them with your runtime.
   `invite` then grants the proxy a one-time approval for exactly this pair: valid 10 minutes,
   struck when used or when the command fails.
 - `--operator` (the first person in an operator tenant) answers exit 3
-  `invite.no_operator_tenant`: this build creates no operator tenant yet.
+  `invite.no_operator_tenant`: this build creates no operator tenant yet. *Planned:* with the
+  operator tenant, `invite` without `--tenant` will mean the operator tenant, and `--tenant` the
+  working tenant.
 - **An older link stays valid** until it expires. The kernel of this release cannot revoke an
   open invitation, and there is no command for it. The answer says so, with the latest expiry of
   the older link. Treat links like passwords.

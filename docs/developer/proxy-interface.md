@@ -116,7 +116,8 @@ These never reach the runtime as such.
 - After ready it takes only the existing choice again (`200`). Any other set, or the same set
   with a higher serial, needs a one-time approval (`release.not_approved`); the approval belongs
   to `upgrade`, which is *planned*. If no choice was made yet, the first one is taken once without
-  approval.
+  approval. *Open question:* this applies to every role; whether images of the entrance, the UI
+  or drones may follow a corrected release of the same set without approval is not settled.
 - Asking for the existing choice decides on the proxy's state: if the list has struck or
   withdrawn the set meanwhile, the answer is still `200` with the choice, and nothing changes.
 

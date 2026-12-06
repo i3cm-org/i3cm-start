@@ -18,3 +18,8 @@ What was decided, in a few numbered points.
 ## Consequences
 
 What follows, good and bad: what becomes easy, what becomes harder, what must be watched.
+
+## Open questions
+
+Only while the status is `proposed`: what is not settled yet, with the alternatives. Remove the
+section when the record is accepted.

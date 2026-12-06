@@ -41,7 +41,7 @@ One key per line, each value in JSON notation (valid YAML). It holds no secrets.
 | Key | Meaning |
 |---|---|
 | `format` | always 1 |
-| `instance`, `mode`, `development` | name, profile (`solo` or `backend`), development instance |
+| `instance`, `mode`, `development` | name, profile (`solo` or `backend`; the command and the messages call the single-seat profile `single`; *open question:* the final name is not settled), development instance |
 | `listen`, `tls` | `loopback` or `public`; `none`, `acme`, `cert` or `external` |
 | `port`, `publicName`, `behindProxy`, `httpPort`, `httpsPort`, `tlsCert` | how the instance is reached |
 | `tenant`, `login`, `operator`, `operatorTenant` | the working tenant and the first person (no operator tenant in this build: `null`) |
@@ -103,4 +103,5 @@ None of these can be changed from the command line.
 | persons the proxy knows | 8 |
 | tenant and login in file names | 56 bytes each |
 | file names | `[A-Za-z0-9._-]`, no leading dot, at most 128 bytes |
-| short names of lists and instances | `[a-z][a-z0-9]{1,11}` |
+| short names of lists | `[a-z][a-z0-9]{1,11}` |
+| instance names | `[a-z][a-z0-9]{0,11}`, see `--instance` |

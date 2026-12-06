@@ -38,3 +38,9 @@ an online service of its own.
 - Withdrawing an image or a release is a change to the list, and every instance sees it.
 - A list that was rebuilt with lower versions is refused until the operator runs `trust-reset`
   for it.
+- The proxy checks delegated roles one level deep and does not track the version of a delegated
+  role; the list of i3cm-org uses no delegation today, and version tracking is needed before the
+  first one is introduced.
+- Controller and proxy share one implementation of the checks (`trustcheck`, `cosign`) instead of
+  general-purpose libraries ([0019](0019-own-checks-of-list-and-signatures.md)). A defect there
+  would affect both; known-answer vectors from independent tools are part of the tests.

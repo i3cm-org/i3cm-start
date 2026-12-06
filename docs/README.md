@@ -7,8 +7,8 @@ documentation in [i3cm-base](https://github.com/i3cm-org/i3cm-base/tree/main/doc
 
 **State of this documentation:** it describes what is built on `main`. Anything marked
 *planned* or *in progress* is specified but not built yet, and calling it gives
-`command.not_implemented` or a refusal with a code that says so. There is no published image
-yet; see the [README](../README.md) for the status of releases.
+`command.not_implemented` or a refusal with a code that says so. See the
+[README](../README.md) for what can be started today.
 
 | You want to | Read |
 |---|---|

@@ -18,8 +18,8 @@ start, and how to check the image before you do, is in the [README](../../README
 |---|---|
 | profile `single` with `--development` (reachable on `127.0.0.1` only, without TLS) | built |
 | profile `single` without `--development` | *planned*: needs a kernel that serves a single seat without TLS (`start.no_solo_http`) |
-| profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable` |
-| the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself |
+| profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable`. *Open questions:* whether the entrance runs in every instance, and whether a backend may require more of the host than a single seat |
+| the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself. *Open questions:* whether the one line leaves a lasting container behind or stays in the foreground, and whether `--replace` names the image by tag or by digest |
 | `--restore <volume>`, `restore` | *planned*. `--restore` is accepted but ignored by this build: the start runs as without it and creates an empty instance, without a warning. Do not use it |
 | commands `status`, `check`, `catalog`, `invite`, `stop-all`, `start-all`, `repair`, `backup`, `reset-state`, `trust-reset`, `add-cert`, `confirm-cert`, `list-certs`, `remove-cert`, `dev-install` | built |
 | commands `upgrade`, `mode`, `adopt`, `rejoin`, `secret` | *planned*; they answer `command.not_implemented` |
@@ -52,9 +52,9 @@ The line formats and the JSON form of answers are in
 
 | Runtime | Use |
 |---|---|
-| Podman, rootless | recommended. The socket belongs to your user; the instance can do what your user can do. Minimum version 5.0 |
-| Docker, rootless | works. Docker cannot enforce image signatures in the runtime |
-| Docker with a root daemon | works on a single seat. The socket is equal to root on the machine |
+| Podman, rootless | recommended. The socket belongs to your user; the instance can do what your user can do. Minimum version 5.0 (checked at start) |
+| Docker, rootless | works on a single seat. Docker cannot enforce image signatures in the runtime. For a backend (*planned*), which runtimes are admitted is an open question |
+| Docker with a root daemon | works on a single seat. The socket is equal to root on the machine. For a backend (*planned*), which runtimes are admitted is an open question |
 
 The proxy needs Docker API version 1.44 or newer (it creates the kernel with four networks at
 once). Below the minimum, the start waits with `runtime.too_old`. If the socket is not mounted,

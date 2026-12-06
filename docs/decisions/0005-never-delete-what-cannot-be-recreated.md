@@ -31,3 +31,8 @@ on its own will sooner or later delete the one copy of something.
 - Removing an instance takes a few runtime commands.
 - Old backups and set-aside states accumulate until a person removes them.
 - Every unexpected state ends in a halt with a way out, not in a guess.
+- **Known limit, a defect to be fixed:** the check for missing data volumes
+  (`state.state_without_data`) relies on the recorded stages. If the controller's state file
+  `stage.json` is lost while the proxy still holds "ready", this build creates empty data volumes
+  instead of halting. The correction is planned. Until then, do not delete or restore files in the
+  state volume by hand.

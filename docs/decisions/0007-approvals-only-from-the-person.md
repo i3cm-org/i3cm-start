@@ -34,3 +34,7 @@ taken-over controller could invite itself into a tenant or install its own packa
   access to the runtime.
 - Agents with a terminal on the machine are such a person. The start prompts forbid them these
   commands.
+- Where the exec side only asks the controller (that it rests, or that it has ended), a
+  taken-over controller can answer falsely. The command then reports a success that did not
+  happen; the proxy's own checks still hold, so nothing is gained at the proxy. A later version
+  lets PID 1 end the controller itself.

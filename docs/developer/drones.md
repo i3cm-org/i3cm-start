@@ -42,7 +42,7 @@ Schema: [`schema/drone-manifest.schema.json`](../../schema/drone-manifest.schema
 | `size` | `S`, `M` or `L`: the size class (memory, CPU, processes) |
 | `tools` | at most 4 entries `{name, image, size, count, …}`: tool containers in the inner network, reachable under their logical name on ports 8700 (HTTP) and 8701 (files). The counts of all tools add up to at most 4. `kern`, `egress`, `drone` and `relay` are not tool names |
 | `egress` | fixed outbound targets, at most 10 `{host, port}`; TLS with SNI to these names and ports only. Ports: 443, 465 or 993 (STARTTLS is not available). The operator may shorten the list for a deployment, never extend it |
-| `egressDynamic` | a frame for outbound targets whose names are tenant data (for example the mail servers of mailboxes): at most one entry per port, and the `max` values add up to at most 20. The names take effect only after an operator granted them for the deployment |
+| `egressDynamic` | a frame for outbound targets whose names are tenant data (for example the mail servers of mailboxes): at most one entry per port, and the `max` values add up to at most 20. The names take effect only after an operator granted them for the deployment (*open question:* who grants such names is not settled) |
 | `data` | `none`, `optional` or `required`: a volume for the drone only, at `/data` |
 | `dataMb` | size of that volume |
 | `hostSecret` | a random value created on the host that never leaves it |
@@ -56,7 +56,7 @@ Schema: [`schema/drone-manifest.schema.json`](../../schema/drone-manifest.schema
 |---|---|
 | user, file system | UID 10001, read-only root file system, `/tmp` as tmpfs of 8 MiB |
 | entry point of role `drone` | `/i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token` |
-| the kernel | `http://kern:8480`, plain HTTP through the relay of the deployment in the inner network |
+| the kernel | `http://kern:8480`, plain HTTP through the relay of the deployment in the inner network (*open question:* whether plain HTTP between a drone and the kernel on the same host is accepted; see [0021](../decisions/0021-drone-relay-and-shared-network.md)) |
 | token | `/run/secrets/token`, owner 10001, mode 0400 (below) |
 | trusted keys for worker packages | `/run/secrets/trusted-keys`: one ed25519 key in hex per line, `#` for comments, mode 0444; present in every drone, not a secret; written by the proxy |
 | host secret (`hostSecret`) | `/run/secrets/host-secret`, 32 random bytes in hex |

@@ -36,6 +36,11 @@ flowchart LR
   controld -- "HTTP on P-ctl" --> kernel
 ```
 
+The controller reaches the kernel over plain HTTP in the internal network `P-ctl`, which the
+kernel and the `i3cm-start` container share. *Open question:* whether this shared network, and
+plain HTTP between a drone and the kernel on the same host, are accepted as they are is not
+settled yet ([decisions/0021](decisions/0021-drone-relay-and-shared-network.md)).
+
 ## The image
 
 - `FROM scratch`: one static binary `/usr/bin/i3cm-start` (musl, `linux/amd64` and
@@ -74,7 +79,10 @@ every 60 s. A child that ends with exit 4 (a named case a person must decide) is
 until the container restarts. The controller ends with exit 0 on purpose only after a run of at
 least 2 s (for example at the end of a `reset-state`); an exit 0 of the proxy always counts as a
 crash. On `SIGTERM` PID 1 gives the controller 20 s (of which it uses 15 s to revoke its start
-tokens) and the proxy 5 s, which is why the container needs `--stop-timeout 30`.
+tokens) and the proxy 5 s, which is why the container needs `--stop-timeout 30`. The containers of
+the instance are not stopped: they keep running without supervision (no proxy, no reconcile)
+until the container starts again. To stop everything, run `stop-all` first
+([operator/README.md](operator/README.md#restarts)).
 
 ## Sockets and directories
 
@@ -124,8 +132,8 @@ refused.
 
 | Group | Roles | State in this build |
 |---|---|---|
-| base set | `db`, `kernel`, `ui`, `proxy` (entrance) | `db`, `kernel` and `ui` are started; the entrance `proxy` is *planned* (today `ui` publishes the port) |
-| helpers and one-shots | `kernel-cli`, `db-cli`, `pkg`, `secret`, `runner`, `assets` | `kernel-cli`, `db-cli`, `pkg` and `secret` are used |
+| base set | `db`, `kernel`, `ui`, `proxy` (entrance) | `db`, `kernel` and `ui` are started; the entrance `proxy` is *planned* (today `ui` publishes the port; *open question:* whether the entrance runs in every instance or only where TLS ends) |
+| helpers and one-shots | `kernel-cli`, `db-cli`, `pkg`, `secret`, `runner`, `assets` | `kernel-cli`, `db-cli`, `pkg` and `secret` are used; `runner` and `assets` have templates, but what they are for (*open question:* tool models as a volume or an image) is not settled |
 | deployments | `drone`, `tool`, `egress`, `relay` | templates and checks exist; starting deployments is *planned* |
 
 ## Stages of the start
@@ -162,7 +170,10 @@ delegations, versions never backwards, expiry, lengths and hashes). Every signat
 check is done by the `trustcheck` crate, the same crate the proxy uses. The controller hands
 the verified documents to the proxy (`POST /i3cm/trust-update`), and the proxy checks them again
 before it takes over the images, packages and releases they name. A controller that was taken
-over therefore cannot make the proxy trust anything the list does not sign.
+over therefore cannot make the proxy trust anything the list does not sign. Limits: delegated
+roles are checked one level deep and without tracking their version (the list of i3cm-org uses
+no delegation today), and controller and proxy share one implementation of the checks
+([decisions/0019](decisions/0019-own-checks-of-list-and-signatures.md)).
 
 Image signatures made with a fixed key (cosign, without a transparency log) are verified by the
 `cosign` crate when an image target names a key. Module packages carry their own signatures,
@@ -186,6 +197,10 @@ back (`GET /i3cm/trust`); it never trusts its own memory of what was chosen.
 - **After ready**, the proxy takes no other choice, not even a higher serial of the same set,
   without an approval from the person at the machine. That approval belongs to `upgrade`, which
   is *planned*; until then a newer release only shows as `notice release.newer`.
+  *Open question:* this rule applies to every role. Whether images of the entrance, the UI or
+  drones may follow a corrected release of the same set without the person's approval, or
+  whether a set should be unchangeable once published, is not settled; until `upgrade` exists,
+  no correction reaches a ready instance.
 - **Images of the choice and of the previous choice stay valid on their own**, even when the
   list withdraws them or expires. A running instance is never left without images it may use.
 

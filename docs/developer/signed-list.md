@@ -59,7 +59,7 @@ duplicate keys are errors, and name and version inside the file must match its p
 | `roles` | the roles the image may take. Kernel image: `kernel`, `kernel-cli`, `pkg`. PostgreSQL: `db`, `db-cli`. Drone image: `drone`, `secret`, `relay`, `egress`. Entrance: `proxy`. UI: `ui`. The image of `i3cm-start` itself has exactly `roles: ["start"]` and appears in no release |
 | `source` | `own`, `foreign` or `mirror` (with `origin`) |
 | `cosignKey` | name of a key under `keys/` with which the image is signed, or `null` |
-| `asset` | for role `assets` only: the name of the asset volume |
+| `asset` | for role `assets` only: the name of the asset volume (*open question:* tool models as a volume or as an image; nothing uses this role yet) |
 | `platforms`, `imageBytes` | information only. `imageBytes` may be any JSON value and is not checked; `catalog --json` passes it on as it is, the text form does not show it. The form in the example (bytes per platform) is a convention, not a rule |
 | `withdrawn` | a withdrawn image is not pulled for new containers |
 

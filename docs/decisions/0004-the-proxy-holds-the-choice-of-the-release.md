@@ -24,6 +24,13 @@ could choose images the proxy never agreed to.
    approval from the person at the machine (part of `upgrade`, planned).
 5. A newer release is reported (`notice release.newer`), never applied on its own.
 
+## Open questions
+
+- Point 4 applies to every role, also to a higher serial of the same set. Whether images of the
+  entrance, the UI or drones may follow a corrected release of the same set without the person's
+  approval (only kernel and database needing it), or whether a set should be unchangeable once
+  published, is not settled. Until `upgrade` exists, no correction reaches a ready instance.
+
 ## Alternatives considered
 
 - **Always the newest release of the list:** an instance would change under its users at any
