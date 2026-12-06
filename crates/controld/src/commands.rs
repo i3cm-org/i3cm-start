@@ -97,8 +97,8 @@ pub struct Shared {
     pub halted: Arc<Mutex<Option<Stop>>>,
     /// `ctl/log/host-actions.jsonl`.
     pub actions: Arc<Mutex<crate::actions::ActionLog>>,
-    /// The id a `reset-state` rests under (R1) and since when.
-    pub reset_pending: Arc<Mutex<Option<(String, i64)>>>,
+    /// The id a `reset-state` rests under (R1), since when, and how many calls took it.
+    pub reset_pending: Arc<Mutex<Option<(String, i64, u32)>>>,
     /// The named case before `state.reset_pending` took its place (back after a rollback).
     pub reset_before: Arc<Mutex<Option<Stop>>>,
     /// A random id of this process, so that the `exec` side sees a new controller.
@@ -204,7 +204,7 @@ impl Shared {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
-                    .is_some_and(|(id, _)| req.handed("id") == Some(id.as_str()));
+                    .is_some_and(|(id, _, _)| req.handed("id") == Some(id.as_str()));
                 if !resting {
                     return Answer::ok(
                         "the reset is done; this controller began afresh\n",
@@ -1304,14 +1304,14 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
     };
     // Resting is the named case `state.reset_pending` in memory; ending it brings back the
     // case it replaced.
-    let set_pending = |v: Option<(String, i64)>| {
+    let set_pending = |v: Option<(String, i64, u32)>| {
         let mut halted = shared.halted.lock().unwrap_or_else(|p| p.into_inner());
         let mut before = shared
             .reset_before
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         match &v {
-            Some((id, _)) => {
+            Some((id, _, _)) => {
                 if halted
                     .as_ref()
                     .is_some_and(|h| h.code() != "state.reset_pending")
@@ -1346,7 +1346,7 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
     // Before the proxy recorded it, the rest ends after ten minutes.
     // ASSUMPTION: the ten minutes are judged at the next step of a reset-state, not by a
     // clock of their own; until then `status` shows `state.reset_pending`.
-    if let Some((id, since)) = pending() {
+    if let Some((id, since, _)) = pending() {
         if now - since >= crate::reset::PENDING_SECONDS && proxy_reset.as_deref() != Some(&id) {
             set_pending(None);
             drop_id_file();
@@ -1401,10 +1401,19 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                      reset-state --abort",
                 ));
             }
-            // The proxy's id holds when it has begun one; otherwise a new one.
-            let id = match handed.or(proxy_reset) {
+            // The proxy's id holds when it has begun one; then the id this controller rests
+            // under (a second call at the same time takes the same one); otherwise a new one.
+            let resting = pending();
+            let id = match handed
+                .or(proxy_reset)
+                .or_else(|| resting.as_ref().map(|(i, _, _)| i.clone()))
+            {
                 Some(id) => id,
                 None => crate::reset::new_id()?,
+            };
+            let takers = match &resting {
+                Some((i, _, n)) if *i == id => n + 1,
+                _ => 1,
             };
             if !paths.ctl().exists() {
                 return Ok(Answer::fail(
@@ -1415,9 +1424,13 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                 ));
             }
             files::write_state(&paths.ctl_file(crate::reset::ID_FILE), id.as_bytes(), 0o600)?;
-            set_pending(Some((id.clone(), now)));
+            set_pending(Some((id.clone(), now, takers)));
             // The controller rests in its named case already: no stage and no reconcile runs.
-            Ok(Answer::ok(String::new(), json!({ "id": id })))
+            // The answer names this process, so that the exec side knows a new one after R4.
+            Ok(Answer::ok(
+                String::new(),
+                json!({ "id": id, "run": shared.run_id }),
+            ))
         }
         Some("commit") => {
             let Some(id) = handed else {
@@ -1428,7 +1441,7 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                     "",
                 ));
             };
-            let resting = pending().is_some_and(|(p, _)| p == id);
+            let resting = pending().is_some_and(|(p, _, _)| p == id);
             if !resting {
                 // Not the controller that rested under this id (a new one after R5).
                 return Ok(Answer::ok(
@@ -1479,11 +1492,17 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                 }
                 return Ok(Answer::ok(String::new(), json!({"aborted": true})));
             }
-            // Before R2 the rest ends; after R2 it stays (the proxy holds the reset).
-            if let Some((id, _)) = pending() {
-                if proxy_reset.as_deref() != Some(&id) {
-                    set_pending(None);
-                    drop_id_file();
+            // Before R2 the rest ends, once every call that took the id rolled back; after R2
+            // it stays (the proxy holds the reset).
+            if let Some((id, since, takers)) = pending() {
+                let mine = handed.as_deref().is_none_or(|h| h == id);
+                if mine && proxy_reset.as_deref() != Some(&id) {
+                    if takers > 1 {
+                        set_pending(Some((id, since, takers - 1)));
+                    } else {
+                        set_pending(None);
+                        drop_id_file();
+                    }
                 }
             }
             Ok(Answer::ok(String::new(), json!({"rolledBack": true})))

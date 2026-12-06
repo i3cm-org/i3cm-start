@@ -38,6 +38,8 @@ struct TestHost<'a> {
     restarted: RefCell<Option<Shared>>,
     /// R3 fails (the state directory cannot be renamed).
     fail_rename: bool,
+    /// Runs just before R3 (another call overtakes this one).
+    before_r3: Option<fn(&TestHost<'_>)>,
 }
 
 type Tamper = fn(&TestHost<'_>, &mut CommandRequest, &mut Option<Answer>);
@@ -95,12 +97,15 @@ impl Host for TestHost<'_> {
     fn ask(&self, _text: &str) -> Option<String> {
         self.typed.borrow_mut().pop()
     }
-    fn set_aside_ctl(&self, id: &str) -> Result<Option<String>, String> {
+    fn set_aside_ctl(&self, id: &str) -> Result<String, String> {
+        if let Some(hook) = self.before_r3 {
+            hook(self);
+        }
         if self.fail_rename {
             return Err("permission denied".into());
         }
         controld::reset::set_aside(&self.f.dir.join("state").join("ctl"), id, now())
-            .map(|p| p.map(|p| p.display().to_string()))
+            .map(|p| p.display().to_string())
             .map_err(|e| e.to_string())
     }
     fn pause(&self) {
@@ -186,6 +191,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         restart_with: None,
         restarted: RefCell::new(None),
         fail_rename: false,
+        before_r3: None,
     }
 }
 
@@ -1050,5 +1056,111 @@ fn a_reset_the_proxy_refuses_ends_the_rest_and_brings_back_the_case() {
     assert_eq!(
         shared.halt().map(|h| h.code().to_string()).as_deref(),
         Some("state.state_without_data")
+    );
+}
+
+static RACE_ID: Mutex<Option<String>> = Mutex::new(None);
+static RACE_ASIDE: Mutex<Option<String>> = Mutex::new(None);
+
+/// A second `reset-state --confirm` (B) runs into the first (A): B starts its R1 right after
+/// the R1 of A and overtakes A before its R3.
+fn race(tag: &str, overtake: fn(&TestHost<'_>)) -> (Fakes, Shared, Answer) {
+    let (f, shared, _) = started(tag);
+    halt_without_data(&f, &shared);
+    let mut h = host(&f, &shared, b"");
+    h.restart_with = Some(restarted_controller);
+    h.tamper = Some(|h, r, out| {
+        if r.is_step("prepare") && out.is_some() {
+            let b = h
+                .shared
+                .handle(req("reset-state", &[("--confirm", "")]).at_step("prepare", &[]));
+            assert_eq!(b.code, 0, "{b:?}");
+            // Both calls get the same id.
+            assert_eq!(b.data["id"], out.as_ref().unwrap().data["id"]);
+            *RACE_ID.lock().unwrap() = b.data["id"].as_str().map(str::to_string);
+        }
+    });
+    h.before_r3 = Some(overtake);
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    (f, shared, a)
+}
+
+#[test]
+fn two_resets_at_once_share_one_id_and_succeed_only_with_the_state_set_aside() {
+    use std::sync::atomic::Ordering;
+    // B does R2 and R3 before A's R3: A finds the directory B set aside.
+    let (f, shared, a) = race("reset-race-r3", |h| {
+        let id = RACE_ID.lock().unwrap().clone().unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+        assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
+        let to =
+            controld::reset::set_aside(&h.f.dir.join("state").join("ctl"), &id, now()).unwrap();
+        *RACE_ASIDE.lock().unwrap() = Some(to.display().to_string());
+    });
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        a.data["setAside"].as_str(),
+        RACE_ASIDE.lock().unwrap().as_deref()
+    );
+    assert!(!f.ctl("start.yaml").exists());
+    assert!(controld::commands::RESTART_ASKED.load(Ordering::SeqCst));
+    assert_eq!(
+        shared.halt().map(|h| h.code().to_string()).as_deref(),
+        Some("state.reset")
+    );
+    assert!(f.proxyd.as_ref().unwrap().proxy.latch().reset.is_none());
+}
+
+#[test]
+fn a_reset_rolled_back_by_a_second_call_still_sets_the_state_aside() {
+    // B does R2 with the same id and rolls back: A goes on and really sets ctl/ aside.
+    let (f, _shared, a) = race("reset-race-rollback", |h| {
+        let id = RACE_ID.lock().unwrap().clone().unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+        assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
+        let b = h
+            .shared
+            .handle(req("reset-state", &[("--confirm", "")]).at_step("rollback", &[("id", &id)]));
+        assert_eq!(b.code, 0, "{b:?}");
+    });
+    assert_eq!(a.code, 0, "{a:?}");
+    let aside = std::path::PathBuf::from(a.data["setAside"].as_str().unwrap());
+    assert!(aside.join("start.yaml").exists());
+    assert!(!f.ctl("start.yaml").exists());
+}
+
+#[test]
+fn a_reset_whose_directory_is_no_longer_the_checked_one_fails() {
+    let (f, shared, _) = started("reset-other-dir");
+    halt_without_data(&f, &shared);
+    let mut h = host(&f, &shared, b"");
+    h.restart_with = Some(restarted_controller);
+    // Just before R3, ctl/ carries another id and nothing is set aside under this one.
+    h.before_r3 = Some(|h| {
+        std::fs::write(h.f.ctl("reset.id"), "0123456789abcdef").unwrap();
+    });
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("reset.rename")),
+        "{a:?}"
+    );
+    assert!(f.ctl("start.yaml").exists());
+    // The proxy holds the reset; ctl/ has a reset.id: every pass halts with the case.
+    let fresh = restarted_controller(&f);
+    halt_by_reconcile(&fresh, "state.reset_incomplete");
+}
+
+#[test]
+fn a_controller_that_did_not_begin_again_is_reported() {
+    // Without a restart (no new controller), R4 does not count as done.
+    let (f, shared, _) = started("reset-alive");
+    halt_without_data(&f, &shared);
+    let h = host(&f, &shared, b"");
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("reset.controller_alive")),
+        "{a:?}"
     );
 }

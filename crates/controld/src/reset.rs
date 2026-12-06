@@ -55,16 +55,27 @@ pub fn aside_path(state: &Path, now: i64) -> PathBuf {
     p
 }
 
-/// R3: renames `ctl/` beside itself if it carries the id of this reset. `Ok(None)`: it does
-/// not (it is no longer the checked directory, or it is gone): nothing to rename.
-pub fn set_aside(ctl: &Path, id: &str, now: i64) -> std::io::Result<Option<PathBuf>> {
-    if read_id(ctl).as_deref() != Some(id) {
-        return Ok(None);
-    }
+/// R3: renames `ctl/` beside itself if it carries the id of this reset, and returns the
+/// set-aside directory. When `ctl/` does not carry the id, a directory set aside under this id
+/// by another call of the same reset counts; otherwise nothing was set aside, and that is an
+/// error (`ctl/` is not the checked directory).
+pub fn set_aside(ctl: &Path, id: &str, now: i64) -> std::io::Result<PathBuf> {
     let state = ctl.parent().unwrap_or_else(|| Path::new("/"));
-    let to = aside_path(state, now);
-    std::fs::rename(ctl, &to)?;
-    Ok(Some(to))
+    if read_id(ctl).as_deref() == Some(id) {
+        let to = aside_path(state, now);
+        std::fs::rename(ctl, &to)?;
+        return Ok(to);
+    }
+    match aside_of(ctl, id) {
+        Some(name) => Ok(state.join(name)),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "{} does not carry the id {id}, and no directory is set aside under it",
+                ctl.display()
+            ),
+        )),
+    }
 }
 
 /// The set-aside directory of the reset with this id, beside `ctl/` (the newest one).
@@ -91,21 +102,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ctl = dir.join("ctl");
         std::fs::create_dir_all(&ctl).unwrap();
-        assert!(set_aside(&ctl, "abcdef12", 0).unwrap().is_none());
+        assert!(set_aside(&ctl, "abcdef12", 0).is_err());
         std::fs::write(ctl.join(ID_FILE), "other123").unwrap();
-        assert!(set_aside(&ctl, "abcdef12", 0).unwrap().is_none());
+        assert!(set_aside(&ctl, "abcdef12", 0).is_err());
         std::fs::write(ctl.join(ID_FILE), "abcdef12\n").unwrap();
-        let to = set_aside(&ctl, "abcdef12", 0).unwrap().unwrap();
+        let to = set_aside(&ctl, "abcdef12", 0).unwrap();
         assert!(to.ends_with("ctl.discarded-19700101T000000Z"));
         assert!(!ctl.exists());
         assert_eq!(
             aside_of(&ctl, "abcdef12").as_deref(),
             Some("ctl.discarded-19700101T000000Z")
         );
+        // Another call of the same reset: the directory set aside counts.
+        assert_eq!(set_aside(&ctl, "abcdef12", 5).unwrap(), to);
         // The same second again: a counter.
         std::fs::create_dir_all(&ctl).unwrap();
         std::fs::write(ctl.join(ID_FILE), "abcdef12").unwrap();
-        let to = set_aside(&ctl, "abcdef12", 0).unwrap().unwrap();
+        let to = set_aside(&ctl, "abcdef12", 0).unwrap();
         assert!(to.ends_with("ctl.discarded-19700101T000000Z-2"), "{to:?}");
         assert!(valid_id(&new_id().unwrap()));
         assert!(!valid_id("UPPER123") && !valid_id("short"));

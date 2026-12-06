@@ -25,8 +25,8 @@ pub trait Host {
     /// Shows `text` at the terminal and reads one line typed by the person.
     fn ask(&self, text: &str) -> Option<String>;
     /// R3 of `reset-state`, as user 0: renames `ctl/` beside itself if `ctl/reset.id` carries
-    /// `id`; the new name, or `None` when there was nothing to rename.
-    fn set_aside_ctl(&self, id: &str) -> Result<Option<String>, String>;
+    /// `id`, or finds the directory another call of the same reset set aside; its name.
+    fn set_aside_ctl(&self, id: &str) -> Result<String, String>;
     /// A short wait between two looks at the controller.
     fn pause(&self) {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -145,6 +145,8 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     if a.code != 0 {
         return a;
     }
+    // The process that rested under the id: after R4 only another one counts as new.
+    let rested = a.data["run"].clone();
     let Some(id) = a.data["id"].as_str().map(str::to_string) else {
         return Answer::fail(
             1,
@@ -184,53 +186,48 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
             return admin_failed("reset-state", Err(e));
         }
     }
-    // R3, as user 0.
+    // R3, as user 0: done by this call, or by another call of the same reset; anything
+    // else means nothing was set aside.
     let aside =
         match host.set_aside_ctl(&id) {
             Ok(a) => a,
             Err(e) => return Answer::fail(
                 1,
                 "reset.rename",
-                format!("the state directory could not be set aside: {e}"),
+                format!("the state directory was not set aside: {e}"),
                 "the controller halts with state.reset_incomplete; repeat reset-state --confirm \
                  or end it with reset-state --abort",
             ),
         };
-    // R4.
+    // R4. It is done only when a controller other than the one that rested under the id
+    // answers "done" (the old one, no longer resting, would answer the same).
+    // ASSUMPTION: the new controller is recognised by a random id of its process in the
+    // answer, not by `state.json`, which carries no count of starts.
     let commit = req.at_step("commit", &[("id", &id)]);
     let a = host.controller(&commit);
     if a.code != 0 {
         return a;
     }
-    // ASSUMPTION: the new controller is recognised by a random id of its process in the
-    // answer (it does not know the reset and answers "done"), not by `state.json`, which
-    // carries no count of starts.
-    if a.data["done"] != true {
-        let old = a.data["run"].clone();
-        let mut restarted = false;
-        for _ in 0..RESTART_LOOKS {
-            host.pause();
-            let b = host.controller(&commit);
-            if b.code == 0 && b.data["done"] == true && b.data["run"] != old {
-                restarted = true;
-                break;
-            }
+    let new_one = |b: &Answer| b.code == 0 && b.data["done"] == true && b.data["run"] != rested;
+    let mut restarted = new_one(&a);
+    for _ in 0..RESTART_LOOKS {
+        if restarted {
+            break;
         }
-        if !restarted {
-            return Answer::fail(
-                1,
-                "reset.controller_alive",
-                "the controller did not begin again after the state was set aside",
-                "restart the container of i3cm-start",
-            );
-        }
+        host.pause();
+        restarted = new_one(&host.controller(&commit));
+    }
+    if !restarted {
+        return Answer::fail(
+            1,
+            "reset.controller_alive",
+            "the controller did not begin again after the state was set aside",
+            "restart the container of i3cm-start",
+        );
     }
     // R6; without it, "ready" ends the reset.
     let _ = host.admin("POST", "/admin/reset-done", &body);
-    let text = match &aside {
-        Some(a) => format!("state set aside as {a}; the start begins again\n"),
-        None => "the state was set aside before; the start begins again\n".into(),
-    };
+    let text = format!("state set aside as {aside}; the start begins again\n");
     Answer::ok(text, json!({"id": id, "setAside": aside}))
 }
 
