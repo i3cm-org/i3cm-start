@@ -184,7 +184,7 @@ The image is built from `Containerfile` (`FROM scratch`, one static musl binary 
 `trust/SHA256SUMS`; until a real root is pinned there, the image build stops on purpose.
 `tools/check-anchors.sh` checks each anchor against its line and against a build argument
 that a release takes from a second source, and `tools/test-check-anchors.sh` holds its cases.
-The CI job `image-test` builds the image twice with throwaway test anchors in a copy of the
+The workflow `image-test` builds the image twice with throwaway test anchors in a copy of the
 context and never publishes it. A local `cargo build` needs no musl target.
 
 ## License

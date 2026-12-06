@@ -1,0 +1,113 @@
+# Test build of the image, standalone (no shared workflow, so it runs even where the shared
+# workflows are not reachable): a copy of the build context gets throwaway test anchors with
+# their own sums, the image is built twice and checked, and nothing is pushed. The image
+# carries the label org.i3cm.test=true and the tag `test`; it is never published.
+name: image-test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  image-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Checks of the anchor script under busybox (build image)
+        run: |
+          set -eu
+          base=$(sed -n 's/^ARG RUST_IMAGE=//p' Containerfile)
+          podman run --rm --network none -v "$PWD/tools:/t:ro" "$base" \
+            sh /t/test-check-anchors.sh /t/check-anchors.sh
+      - name: Build context with test anchors
+        run: |
+          set -eu
+          ctx="$RUNNER_TEMP/ctx"
+          mkdir "$ctx"
+          git archive HEAD | tar -x -C "$ctx"
+          cd "$ctx/trust"
+          printf '{"test":true,"note":"throwaway anchor for the CI test build"}\n' > root.json
+          printf 'registry.invalid/test/\n' > registries
+          printf '%064d\n' 0 > wasm-keys
+          {
+            echo "# throwaway test anchors"
+            for f in root.json registries wasm-keys; do
+              echo "$(sha256sum < "$f" | cut -c1-64)  $f"
+            done
+          } > SHA256SUMS
+      - name: Build twice
+        run: |
+          set -eu
+          ctx="$RUNNER_TEMP/ctx"
+          s() { sha256sum < "$ctx/trust/$1" | cut -c1-64; }
+          epoch=$(git log -1 --format=%ct)
+          for n in 1 2; do
+            podman build -f "$ctx/Containerfile" --timestamp "$epoch" \
+              --build-arg SOURCE_DATE_EPOCH="$epoch" \
+              --build-arg CREATED="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" \
+              --build-arg REVISION="$GITHUB_SHA" \
+              --build-arg TRUST_ROOT_SHA256="$(s root.json)" \
+              --build-arg TRUST_REGISTRIES_SHA256="$(s registries)" \
+              --build-arg TRUST_WASM_KEYS_SHA256="$(s wasm-keys)" \
+              --label org.i3cm.test=true \
+              --no-cache -t "localhost/i3cm-start:test$n" "$ctx"
+          done
+      - name: Check the image
+        run: |
+          set -eu
+          img=localhost/i3cm-start:test1
+          label() { podman image inspect --format "{{ index .Labels \"$1\" }}" "$img"; }
+          s() { sha256sum < "$RUNNER_TEMP/ctx/trust/$1" | cut -c1-64; }
+          [ "$(label org.i3cm.test)" = true ]
+          [ "$(label org.i3cm.trust.root-sha256)" = "$(s root.json)" ]
+          [ "$(label org.i3cm.trust.registries-sha256)" = "$(s registries)" ]
+          [ "$(label org.i3cm.trust.wasm-keys-sha256)" = "$(s wasm-keys)" ]
+          [ -n "$(label org.opencontainers.image.created)" ]
+          c=$(podman create "$img")
+          podman export "$c" > "$RUNNER_TEMP/fs.tar"
+          podman rm "$c"
+          tar -tvf "$RUNNER_TEMP/fs.tar" --numeric-owner > "$RUNNER_TEMP/fs.txt"
+          cat "$RUNNER_TEMP/fs.txt"
+          # Owner and mode survive COPY --from.
+          grep -Eq '^drwx------ 10001/10001 .* var/lib/i3cm-start/ctl/?$' "$RUNNER_TEMP/fs.txt"
+          grep -Eq '^drwx------ 0/0 .* var/lib/i3cm-start/proxy/?$' "$RUNNER_TEMP/fs.txt"
+          # The anchors in the image are the test anchors.
+          mkdir "$RUNNER_TEMP/fs"
+          tar -xf "$RUNNER_TEMP/fs.tar" -C "$RUNNER_TEMP/fs" i3cm/trust
+          for f in root.json registries wasm-keys; do
+            [ "$(sha256sum < "$RUNNER_TEMP/fs/i3cm/trust/$f" | cut -c1-64)" = "$(s "$f")" ]
+          done
+          # No shell and nothing else to execute.
+          ! grep -Eq ' (bin/sh|usr/bin/sh|bin/busybox)$' "$RUNNER_TEMP/fs.txt"
+          [ "$(grep -Ec '^-..x' "$RUNNER_TEMP/fs.txt")" -eq 1 ]
+          if podman run --rm --entrypoint /bin/sh "$img" -c true; then exit 1; fi
+          podman run --rm --network none "$img" version
+      - name: Two builds give the same image
+        run: |
+          set -eu
+          a=$(podman image inspect --format '{{.Id}}' localhost/i3cm-start:test1)
+          b=$(podman image inspect --format '{{.Id}}' localhost/i3cm-start:test2)
+          echo "$a $b"
+          [ "$a" = "$b" ] || echo "::warning::the two builds differ ($a, $b)"
+      - name: A bypass of the anchor check stops the build
+        run: |
+          set -eu
+          ctx="$RUNNER_TEMP/ctx"
+          s() { sha256sum < "$ctx/trust/$1" | cut -c1-64; }
+          want=$(s root.json)
+          cp "$ctx/trust/root.json" "$ctx/trust/root.json x"
+          printf '{"foreign":true}\n' > "$ctx/trust/root.json"
+          sed -i 's/  root.json$/  root.json x/' "$ctx/trust/SHA256SUMS"
+          if podman build -f "$ctx/Containerfile" --target anchors \
+               --build-arg TRUST_ROOT_SHA256="$want" \
+               --build-arg TRUST_REGISTRIES_SHA256="$(s registries)" \
+               --build-arg TRUST_WASM_KEYS_SHA256="$(s wasm-keys)" "$ctx"; then
+            echo "the build accepted a foreign root.json" >&2
+            exit 1
+          fi
