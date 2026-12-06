@@ -533,6 +533,17 @@ fn an_open_kernel_restart_is_continued_only_by_the_commands_that_may() {
     }
 }
 
+/// The code of the proxy in a refusal: the word after the status.
+fn refused_code(e: &controld::stop::Stop) -> Option<String> {
+    let words: Vec<&str> = e.detail().split_whitespace().collect();
+    let i = words
+        .iter()
+        .position(|w| w.len() == 3 && w.bytes().all(|b| b.is_ascii_digit()))?;
+    words
+        .get(i + 1)
+        .map(|s| s.trim_end_matches(':').to_string())
+}
+
 fn admin_call(f: &Fakes, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
     use controld::http::{self, Endpoint, Request};
     let b = body.to_string();
@@ -570,12 +581,7 @@ fn one_shot_containers_start_once_and_are_checked_again_at_the_start() {
             .unwrap();
         c.render(&free).unwrap()
     };
-    let code = |e: controld::stop::Stop| {
-        e.detail()
-            .split_whitespace()
-            .nth(3)
-            .map(|s| s.trim_end_matches(':').to_string())
-    };
+    let code = |e: controld::stop::Stop| refused_code(&e);
     // init-tenant and an invite for a foreign pair, created before "ready", started after.
     let spec = kernel_cli(&c, &["init-tenant", "other", "--admin", "root"]);
     f.put_container("i3cm-basis-kernel-cli-0000000a", spec);
@@ -625,4 +631,103 @@ fn one_shot_containers_start_once_and_are_checked_again_at_the_start() {
         .containers
         .iter()
         .all(|x| !x.name.starts_with("i3cm-basis-kernel-cli-")));
+}
+
+#[test]
+fn closing_a_backup_and_starting_a_writer_exclude_each_other() {
+    use policy::commands::DbCommand;
+    use policy::template::VolumeChoice;
+    let f = Fakes::with_real_proxy("backup-writer");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let labels = controld::runtime::basis_labels("i3cm", "");
+    let helper = |c: &Ctl, volume: &str| {
+        let mut free = c.with_base(|b| b.db_cli(DbCommand::Dump)).unwrap();
+        free.volumes = vec![VolumeChoice {
+            source: volume.into(),
+            target: policy::commands::BACKUP_DIR.into(),
+        }];
+        c.render(&free).unwrap()
+    };
+    let manifest = policy::archive::build_archive(
+        policy::archive::BACKUP_MANIFEST,
+        0o444,
+        policy::template::POSTGRES_UID,
+        policy::template::POSTGRES_UID,
+        br#"{"format":1,"complete":true}"#,
+    );
+    let code = |e: controld::stop::Stop| refused_code(&e);
+    // (a) A writer created while the backup is open, started after the manifest.
+    let first = format!("i3cm-backup-{}", controld::backup::stamp(now()));
+    c.proxy.volume_create(&first, &labels).unwrap();
+    c.proxy
+        .create("i3cm-basis-db-cli-000000a1", &helper(&c, &first))
+        .unwrap();
+    c.proxy
+        .create("i3cm-basis-db-cli-000000a2", &helper(&c, &first))
+        .unwrap();
+    c.proxy
+        .create("i3cm-basis-db-cli-000000a3", &helper(&c, &first))
+        .unwrap();
+    c.proxy
+        .put_archive(
+            "i3cm-basis-db-cli-000000a2",
+            policy::commands::BACKUP_DIR,
+            &manifest,
+        )
+        .unwrap();
+    assert!(proxy.latch().backup_open.is_none());
+    let e = c.proxy.start("i3cm-basis-db-cli-000000a1").unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("backup.not_open"));
+    // (d) A second PUT after the first closed it: refused.
+    let e = c
+        .proxy
+        .put_archive(
+            "i3cm-basis-db-cli-000000a3",
+            policy::commands::BACKUP_DIR,
+            &manifest,
+        )
+        .unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("archive.backup"));
+    // (b) A running writer when the manifest comes: 409, the backup stays open.
+    let second = format!("i3cm-backup-{}", controld::backup::stamp(now() + 30));
+    c.proxy.volume_create(&second, &labels).unwrap();
+    let id = {
+        c.proxy
+            .create("i3cm-basis-db-cli-000000b1", &helper(&c, &second))
+            .unwrap();
+        c.proxy.start("i3cm-basis-db-cli-000000b1").unwrap();
+        f.w()
+            .view
+            .container("i3cm-basis-db-cli-000000b1")
+            .unwrap()
+            .id
+            .clone()
+    };
+    f.w().boxes.get_mut(&id).unwrap().status = "running".into();
+    c.proxy
+        .create("i3cm-basis-db-cli-000000b2", &helper(&c, &second))
+        .unwrap();
+    let e = c
+        .proxy
+        .put_archive(
+            "i3cm-basis-db-cli-000000b2",
+            policy::commands::BACKUP_DIR,
+            &manifest,
+        )
+        .unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("backup.writer_running"));
+    assert_eq!(proxy.latch().backup_open.as_deref(), Some(second.as_str()));
+    // The writer ended: now the manifest closes it.
+    f.w().boxes.get_mut(&id).unwrap().status = "exited".into();
+    c.proxy
+        .put_archive(
+            "i3cm-basis-db-cli-000000b2",
+            policy::commands::BACKUP_DIR,
+            &manifest,
+        )
+        .unwrap();
+    assert!(proxy.latch().backup_open.is_none());
+    assert_eq!(proxy.latch().backup_closed_up_to, second);
 }

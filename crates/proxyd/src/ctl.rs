@@ -320,6 +320,19 @@ fn digest_in(text: &str) -> Option<String> {
     trustcheck::hex::is_lower_hex(hex, 64).then(|| format!("sha256:{hex}"))
 }
 
+impl Proxy {
+    /// Writes latch.json again when a former write failed after a backup was closed.
+    fn write_latch_again(&self) {
+        let mut inner = self.lock();
+        if inner.latch_unwritten {
+            let latch = inner.latch.clone();
+            if self.persist(&mut inner, None, Some(latch), None).is_ok() {
+                inner.latch_unwritten = false;
+            }
+        }
+    }
+}
+
 /// The answer to every changing call while a reset-state is begun.
 fn window_answer() -> Answer {
     Answer::deny(
@@ -367,6 +380,7 @@ impl Proxy {
         if let Some(a) = self.window(head) {
             return a;
         }
+        self.write_latch_again();
         match path {
             TRUST_PATH => match body(head, reader, JSON_LIMIT, false) {
                 Ok(b) if b.is_empty() && head.method == "GET" && !head.target.contains('?') => {
@@ -1159,6 +1173,26 @@ impl Proxy {
         // backup.
         let mut start_guard = None;
         let mut started_once: Option<String> = None;
+        // Closing a backup with manifest.json: under the same lock, the name must still be
+        // open (of two PUTs only the first sees it open) and no running container of the
+        // instance may carry the volume writable.
+        if let Some(name) = &closes_backup {
+            start_guard = Some(self.backup_lock.lock().unwrap_or_else(|p| p.into_inner()));
+            if self.lock().latch.backup_open.as_deref() != Some(name.as_str()) {
+                return Answer::deny(403, "archive.backup", "no backup is open");
+            }
+            match self.writer_running(state, name) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Answer::deny(
+                        409,
+                        "backup.writer_running",
+                        "a running container carries the backup volume writable",
+                    )
+                }
+                Err(a) => return a,
+            }
+        }
         if method == "POST" && segs.len() == 3 && segs[0] == "containers" && segs[2] == "start" {
             start_guard = Some(self.backup_lock.lock().unwrap_or_else(|p| p.into_inner()));
             match self.check_start(state, view, segs[1]) {
@@ -1370,6 +1404,20 @@ impl Proxy {
         }
     }
 
+    /// Whether a running container of this instance carries the volume writable (read from
+    /// the runtime now, only running containers).
+    fn writer_running(&self, state: &ProxyState, volume: &str) -> Result<bool, Answer> {
+        let v = crate::view::get(&self.cfg.runtime_socket, "/v1.44/containers/json")
+            .map_err(|e| Answer::runtime(&e))?;
+        Ok(v.as_array().into_iter().flatten().any(|c| {
+            state.owns(&crate::view::labels(&c["Labels"]))
+                && c["State"].as_str().is_none_or(|s| s == "running")
+                && c["Mounts"].as_array().into_iter().flatten().any(|m| {
+                    m["Name"].as_str() == Some(volume) && m["RW"].as_bool().unwrap_or(true)
+                })
+        }))
+    }
+
     /// The check of a start, read with `inspect`: the id of a one-shot container that may
     /// start (its approval is used up by the start), or `None` for other roles.
     fn check_start(
@@ -1542,6 +1590,7 @@ impl Proxy {
         let mut latch = inner.latch.clone();
         let mut pulled = inner.pulled.clone();
         let (mut latch_changed, mut pulled_changed) = (false, false);
+        let closing = closes_backup.is_some();
         if let Some(name) = closes_backup {
             if latch.backup_open.as_deref() == Some(name.as_str()) {
                 latch.backup_open = None;
@@ -1590,9 +1639,17 @@ impl Proxy {
         let r = self.persist(
             &mut inner,
             None,
-            latch_changed.then_some(latch),
+            latch_changed.then_some(latch.clone()),
             pulled_changed.then_some(pulled),
         );
+        // The volume is closed at the runtime (manifest.json is written, it cannot be taken
+        // back): in memory it counts as closed at once, and latch.json is written again at
+        // the next own call.
+        if r.is_err() && closing {
+            inner.latch.backup_open = latch.backup_open.clone();
+            inner.latch.backup_closed_up_to = latch.backup_closed_up_to.clone();
+            inner.latch_unwritten = true;
+        }
         drop(inner);
         if let Err(a) = &r {
             self.log_event(&a.code, "bookkeeping after a runtime call failed");

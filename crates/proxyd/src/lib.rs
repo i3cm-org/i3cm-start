@@ -158,6 +158,8 @@ pub(crate) struct Inner {
     /// One-shot containers whose create took a one-time approval: container id and the time
     /// of the approval (in memory only; gone with a restart of the proxy).
     pub(crate) once_approved: BTreeMap<String, String>,
+    /// Memory holds a closed backup that latch.json does not yet (its write failed).
+    pub(crate) latch_unwritten: bool,
     probe: Option<Probe>,
 }
 
@@ -484,6 +486,7 @@ impl Proxy {
                 deployments: Vec::new(),
                 logs_taken: BTreeSet::new(),
                 once_approved: BTreeMap::new(),
+                latch_unwritten: false,
                 probe: None,
             }),
             take_lock: Mutex::new(()),
