@@ -66,6 +66,8 @@ pub struct Ctl {
     pub images: Images,
     /// An operation that was open when the run began.
     pub open_op: Option<Operation>,
+    /// Members whose drift was reported by the reconcile already.
+    pub drift_seen: std::collections::BTreeSet<String>,
 }
 
 /// How a member of the base set was found.
@@ -182,6 +184,7 @@ impl Ctl {
             release: None,
             images: Images::default(),
             open_op: None,
+            drift_seen: Default::default(),
         }
     }
 
@@ -313,8 +316,8 @@ impl Ctl {
         res.and(rm)
     }
 
-    /// Creates a member of the base set if it is missing; reports drift; starts it unless
-    /// `stop-all` is in force.
+    /// Creates a member of the base set if it is missing and starts it unless `stop-all` is
+    /// in force. A member whose hash differs is drift: it is left as it is (and started).
     pub fn ensure_member(&self, m: Member) -> Result<Ensured, Stop> {
         let (spec, hash) = self
             .with_base(|b| b.render(m))?
@@ -330,13 +333,7 @@ impl Ctl {
             Some(c) if c.label(policy::names::LABEL_SPEC) == Some(hash.as_str()) => {
                 Ensured::Present
             }
-            Some(_) => {
-                self.cfg.out.notice(
-                    "basis.drift",
-                    &format!("{name} differs from its template; it is left as it is (repair replaces it)"),
-                );
-                Ensured::Drift
-            }
+            Some(_) => Ensured::Drift,
         };
         if !self.yaml().stopped {
             let running = found.is_some_and(|c| c.state == "running");
@@ -347,7 +344,28 @@ impl Ctl {
         Ok(ensured)
     }
 
-    fn wait_kernel(&self) -> Result<(), Stop> {
+    /// [`Ctl::ensure_member`] with a notice for drift.
+    pub fn ensure_reported(&self, m: Member) -> Result<Ensured, Stop> {
+        let e = self.ensure_member(m)?;
+        if e == Ensured::Drift {
+            self.drift_notice(m);
+        }
+        Ok(e)
+    }
+
+    /// The notice for drift of a member.
+    pub fn drift_notice(&self, m: Member) {
+        self.cfg.out.notice(
+            "basis.drift",
+            &format!(
+                "{} differs from its template; it is left as it is (repair replaces it)",
+                m.name(&self.prefix())
+            ),
+        );
+    }
+
+    /// Waits until the kernel answers `/health`.
+    pub fn wait_kernel(&self) -> Result<(), Stop> {
         let k = self.kernel();
         let deadline = Instant::now() + self.cfg.times.healthy;
         loop {
@@ -438,13 +456,13 @@ impl Ctl {
     fn resume(&mut self) -> Result<String, Stop> {
         self.stage(4, "Database", |c| {
             c.ensure_objects()?;
-            c.ensure_member(Member::Db).map(|_| ())
+            c.ensure_reported(Member::Db).map(|_| ())
         })?;
         self.stage(5, "Kernel", |c| {
             c.s6_open_restart()?;
             let members = c.with_base(|b| b.members())?;
             for m in members.into_iter().filter(|m| *m != Member::Db) {
-                c.ensure_member(m)?;
+                c.ensure_reported(m)?;
             }
             if c.yaml().stopped {
                 c.cfg.out.notice(
@@ -935,7 +953,7 @@ impl Ctl {
                 &[(policy::archive::TRUSTED_KEYS, 0o444, 0, b"")],
             )?;
         }
-        self.ensure_member(Member::Db)?;
+        self.ensure_reported(Member::Db)?;
         let deadline = Instant::now() + self.cfg.times.healthy;
         loop {
             let ready = self.with_base(|b| b.db_cli(policy::commands::DbCommand::Ready))?;
@@ -966,7 +984,7 @@ impl Ctl {
     fn s5(&mut self) -> Result<(), Stop> {
         let members = self.with_base(|b| b.members())?;
         for m in members.into_iter().filter(|m| *m != Member::Db) {
-            self.ensure_member(m)?;
+            self.ensure_reported(m)?;
         }
         self.wait_kernel()
     }

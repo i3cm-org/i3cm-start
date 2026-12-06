@@ -17,6 +17,7 @@ pub(crate) mod testutil;
 pub mod config;
 pub mod kernel;
 pub mod operator;
+pub mod reconcile;
 pub mod run;
 
 use config::Config;
@@ -63,5 +64,10 @@ pub fn main(cfg: Config) -> i32 {
     }
     loop {
         std::thread::sleep(ctl.cfg.times.reconcile);
+        if let Err(e) = ctl.reconcile() {
+            if report(&out, &e) {
+                return stop::EXIT_STOPPED;
+            }
+        }
     }
 }
