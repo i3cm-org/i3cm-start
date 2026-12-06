@@ -11,6 +11,7 @@ pub mod out;
 pub mod runtime;
 pub mod state;
 pub mod stop;
+pub mod term;
 pub mod token;
 
 #[cfg(test)]
@@ -55,6 +56,15 @@ pub fn report(out: &out::Out, e: &Stop) -> bool {
 /// set every five minutes. A named case makes it rest while it keeps serving the command
 /// socket; only a command socket that cannot be bound ends it, with exit 4.
 pub fn main(cfg: Config) -> i32 {
+    // On SIGTERM the start tokens are revoked with a controller of its own (the running one
+    // may hold its lock for a whole stage); S7 issues no new token once the end is asked for.
+    let term_cfg = cfg.clone();
+    term::install(move |until| {
+        let mut c = run::Ctl::new(term_cfg.clone());
+        if c.load_for_term().is_ok() {
+            c.revoke_on_term(until);
+        }
+    });
     match drive(&cfg) {
         Ok(_) => loop {
             // After a named case the controller does not end: it rests (no stage, no

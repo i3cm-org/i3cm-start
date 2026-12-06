@@ -1342,6 +1342,13 @@ impl Ctl {
                 t
             }
             None => {
+                // No new token once the controller is told to end.
+                if crate::term::requested() {
+                    return Err(Stop::failed(
+                        "start.terminated",
+                        "the controller is ending; no start token is issued",
+                    ));
+                }
                 // The mark comes first: whatever happens after it, the next run finds a record
                 // that leads to the revocation of a token in the file.
                 issued.tokens.retain(|t| t.tenant != tenant);
@@ -1503,6 +1510,69 @@ impl Ctl {
             issued.write(&issued_path)?;
         }
         Ok(())
+    }
+
+    /// Reads what [`Ctl::revoke_on_term`] needs (`start.yaml`, for the kernel address).
+    pub fn load_for_term(&mut self) -> Result<(), Stop> {
+        let y = StartYaml::read(&self.cfg.paths.ctl_file("start.yaml"))?
+            .ok_or_else(|| Stop::failed("start.no_state", "no start.yaml"))?;
+        self.yaml = Some(y);
+        Ok(())
+    }
+
+    /// On `SIGTERM`: revokes the start tokens whose files exist, each with the token itself,
+    /// within `until`. A mark without a file is kept (the token may be written right now; the
+    /// next run finds the mark). Errors are reported, never raised: the process ends anyway.
+    pub fn revoke_on_term(&self, until: Instant) {
+        let issued_path = self.cfg.paths.secret("issued.json");
+        let Ok(mut issued) = Issued::read(&issued_path) else {
+            return;
+        };
+        let mut k = self.kernel();
+        let mut revoked = Vec::new();
+        for t in issued.tokens.clone() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            k.timeout = left;
+            let path = self.cfg.paths.secret(&t.file);
+            let Ok(Some(b)) = read_optional(&path) else {
+                continue;
+            };
+            let token = String::from_utf8(b).unwrap_or_default();
+            let gone = !valid_token(&token)
+                || match k.me(&token) {
+                    Ok(TokenState::Refused) => true,
+                    Ok(TokenState::Valid(_)) => {
+                        let id = if t.token_id.is_empty() {
+                            k.own_token_id(&token, self.cfg.now()).ok()
+                        } else {
+                            Some(t.token_id.clone())
+                        };
+                        id.is_some_and(|id| k.revoke_self(&token, &id).is_ok())
+                            && matches!(k.me(&token), Ok(TokenState::Refused))
+                    }
+                    Err(_) => false,
+                };
+            if gone {
+                let _ = std::fs::remove_file(&path);
+                revoked.push(t.file.clone());
+            } else {
+                self.cfg.out.notice(
+                    "token.not_revoked",
+                    &format!(
+                        "the start token of {} is left to the next start; it expires within a day",
+                        t.tenant
+                    ),
+                );
+            }
+        }
+        if !revoked.is_empty() {
+            issued.tokens.retain(|t| !revoked.contains(&t.file));
+            issued.format = 1;
+            let _ = issued.write(&issued_path);
+        }
     }
 
     fn s9(&mut self) -> Result<(), Stop> {
