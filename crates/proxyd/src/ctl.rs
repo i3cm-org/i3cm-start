@@ -36,6 +36,8 @@ pub const RELEASE_PATH: &str = "/i3cm/release";
 /// Own operation of the controller: the id and repo digests of the own image, compared with
 /// the verified list of i3cm-org.
 pub const SELF_PATH: &str = "/i3cm/self";
+/// Own operation of the controller: the check of a create of the base set, without effect.
+pub const CHECK_CREATE_PATH: &str = "/i3cm/check-create";
 /// Largest number of persons.
 pub const MAX_PERSONS: usize = 8;
 /// Mount point of the result volume in the proxy's own helper.
@@ -432,6 +434,10 @@ impl Proxy {
                     }
                     Answer::from_http(&e)
                 }
+            },
+            CHECK_CREATE_PATH => match body(head, reader, JSON_LIMIT, false) {
+                Ok(b) => self.gated(head, || self.check_create(head, &b)),
+                Err(e) => Answer::from_http(&e),
             },
             SELF_CONNECT_PATH | TAKE_FILE_PATH => match body(head, reader, JSON_LIMIT, false) {
                 Ok(b) => self.gated(head, || self.policy_call(head, &b, None)),
@@ -1009,6 +1015,68 @@ impl Proxy {
                 "dropped": dropped,
             }),
         )
+    }
+
+    /// `POST /i3cm/check-create?name=…`: the same check as a create of a member of the base
+    /// set, without effect: nothing goes to the runtime, no approval is taken, the state
+    /// stays. The container of the same name, and only it, is taken as gone (it is the one
+    /// to be replaced). The body (it carries environment values) is never logged.
+    fn check_create(&self, head: &Head, body: &[u8]) -> Answer {
+        if head.method != "POST" {
+            return Answer::deny(403, "endpoint.not_allowed", "check-create is POST");
+        }
+        let Some(query) = head.target.split_once('?').map(|(_, q)| q) else {
+            return Answer::deny(
+                400,
+                "query.missing",
+                "the name of the container is required",
+            );
+        };
+        let name = match parse_query(Some(query)) {
+            Ok(q) => q.get("name").cloned().unwrap_or_default(),
+            Err(d) => return Answer::from_denial(&d),
+        };
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return Answer::deny(400, "body.invalid", &e.to_string()),
+        };
+        let role = v["Labels"][LABEL_ROLE].as_str().and_then(Role::parse);
+        let basis = v["Labels"][LABEL_DEPLOYMENT].as_str() == Some("basis");
+        if !(basis && role.is_some_and(Role::singleton_in_basis)) {
+            return Answer::deny(
+                403,
+                "endpoint.not_allowed",
+                "check-create is only for members of the base set",
+            );
+        }
+        let probe = match self.probe() {
+            Ok(p) => p,
+            Err(e) => return Answer::runtime(&e),
+        };
+        let ViewData {
+            mut view, subnets, ..
+        } = match read_view(&self.cfg.runtime_socket) {
+            Ok(v) => v,
+            Err(e) => return Answer::runtime(&e),
+        };
+        let state = {
+            let inner = self.lock();
+            self.state(&inner, probe, Some((&view, &subnets)))
+        };
+        view.containers.retain(|c| c.name != name);
+        let target = format!("/v1.44/containers/create?{query}");
+        let headers = headers_of(head);
+        let req = Request {
+            method: "POST",
+            target: &target,
+            headers: &headers,
+            body,
+        };
+        match policy::authorize(&state, &view, &req) {
+            Ok(Forward::Runtime { .. }) => Answer::json(200, json!({"allowed": true})),
+            Ok(_) => Answer::deny(403, "endpoint.not_allowed", "not a create"),
+            Err(d) => Answer::from_denial(&d),
+        }
     }
 
     fn policy_call(&self, head: &Head, body: &[u8], data: Option<ViewData>) -> Answer {

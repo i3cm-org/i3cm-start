@@ -1134,3 +1134,101 @@ fn x26_15_a_restart_after_a_higher_serial_renders_from_the_choice() {
         .create("i3cm-basis-kernel-cli-000000e1", &spec)
         .unwrap_or_else(|e| panic!("{e}"));
 }
+#[test]
+fn s2_takes_the_chosen_image_from_the_list_from_the_host_or_by_its_digest() {
+    let mut f = Fakes::with_real_proxy("s2-order");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    drop(c);
+    // The list no longer names the kernel image of the choice.
+    f.repo.files.remove(&format!("images/{BASE}/0.11.3.json"));
+    raise_serial(&mut f, 4);
+    f.repo.publish(2);
+    let kernel = format!("{BASE}@sha256:{}", digest(0x22));
+    // Present on the host: enough.
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    drop(c);
+    // Not on the host: pulled by name and digest.
+    f.w().images.remove(&kernel);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(f.w().images.contains(&kernel));
+    drop(c);
+    // Nowhere: the stage waits and names role, name and digest; running containers stay.
+    f.w().images.remove(&kernel);
+    f.w().pull_fails = true;
+    let mut c = Ctl::new(f.config());
+    let e = c.run().unwrap_err();
+    assert_eq!((e.code(), e.exit_code()), ("image.not_available", 3), "{e}");
+    assert!(
+        e.detail().contains("kernel") && e.detail().contains(&digest(0x22)),
+        "{e}"
+    );
+    assert_eq!(
+        f.w().status("i3cm-basis-kernel").as_deref(),
+        Some("running")
+    );
+    // The person loads it; the next pass goes on.
+    f.w().images.insert(kernel.clone());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(!f.w().images.iter().any(|i| i.contains(&digest(0x99))));
+}
+
+#[test]
+fn x26_15_images_of_the_choice_hold_without_the_list_and_check_create_has_no_effect() {
+    let mut f = Fakes::with_real_proxy("x26-15-choice");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    // A trust update strikes the kernel digest of the choice.
+    f.repo.files.remove(&format!("images/{BASE}/0.11.3.json"));
+    raise_serial(&mut f, 4);
+    f.repo.publish(2);
+    c.forget_list_fetch();
+    c.reconcile()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let spec = c
+        .render(
+            &c.with_base(|b| b.free(controld::basis::Member::Kernel))
+                .unwrap(),
+        )
+        .unwrap();
+    // check-create: the kernel of the same name counts as gone; nothing changes.
+    let before = (
+        f.proxyd.as_ref().unwrap().proxy.latch(),
+        runtime_changes(&f).len(),
+    );
+    c.proxy
+        .check_create("i3cm-basis-kernel", &spec)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(runtime_changes(&f).len(), before.1);
+    assert_eq!(f.proxyd.as_ref().unwrap().proxy.latch(), before.0);
+    // A second container of the role still counts.
+    let other = f.put_container("i3cm-basis-kernel-old", spec.clone());
+    let e = c
+        .proxy
+        .check_create("i3cm-basis-kernel", &spec)
+        .unwrap_err();
+    assert_eq!(refused_code(&e).as_deref(), Some("role.exists"), "{e}");
+    f.w().view.containers.retain(|x| x.id != other);
+    // A helper of the choice is created with the struck digest.
+    let own = f.proxyd.as_ref().unwrap().proxy.latch().persons[0].clone();
+    let free = c
+        .with_base(|b| b.kernel_cli(vec!["invite".into(), own.tenant.clone(), own.login.clone()]))
+        .unwrap();
+    c.proxy
+        .create("i3cm-basis-kernel-cli-000000e2", &c.render(&free).unwrap())
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Also behind the expiry of the list.
+    f.proxy_ahead
+        .store(40 * 86_400, std::sync::atomic::Ordering::SeqCst);
+    let free = c
+        .with_base(|b| b.kernel_cli(vec!["invite".into(), own.tenant.clone(), own.login.clone()]))
+        .unwrap();
+    c.proxy
+        .create("i3cm-basis-kernel-cli-000000e3", &c.render(&free).unwrap())
+        .unwrap_or_else(|e| panic!("{e}"));
+    c.proxy
+        .check_create("i3cm-basis-kernel", &spec)
+        .unwrap_or_else(|e| panic!("{e}"));
+}

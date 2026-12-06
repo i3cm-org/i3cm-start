@@ -536,6 +536,53 @@ pub(crate) fn check_released<'s>(
     Ok((reg, rule))
 }
 
+/// Whether the choice or the previous choice of the state names this image (name and
+/// digest, for any role).
+pub(crate) fn in_choice(state: &ProxyState, image: &crate::image::PinnedImage) -> bool {
+    state.release_images.as_ref().is_some_and(|v| {
+        v.iter()
+            .any(|r| r.name == image.name && r.digest == image.digest)
+    })
+}
+
+/// An image of the choice or the previous choice holds on its own: the table of the list,
+/// a withdrawn digest or set and an expired list do not touch it. Still checked: its
+/// registry against the trusted prefixes.
+pub(crate) fn check_chosen(state: &ProxyState, image: &crate::image::PinnedImage) -> Check {
+    if state.registry_for(&image.name).is_none() {
+        return deny(
+            "image.untrusted_registry",
+            format!("{} is not under a trusted registry prefix", image.name),
+        );
+    }
+    Ok(())
+}
+
+/// The image of a container for a role: an image of the choice by the choice (role from
+/// the choice), any other by the verified lists and the rule for the role.
+pub(crate) fn check_pinned_for_role(
+    state: &ProxyState,
+    role: Role,
+    image: &crate::image::PinnedImage,
+) -> Check {
+    if in_choice(state, image) {
+        check_chosen(state, image)?;
+        return check_role_image(state, role, image);
+    }
+    let (reg, rule) = check_released(state, image)?;
+    let allowed = match &reg.source {
+        Source::List(_) => role.allowed_for_own_list() && role != Role::Assets,
+        Source::Org => true,
+    } && rule.roles.contains(&role);
+    if !allowed {
+        return deny(
+            "image.role",
+            format!("image {} may not take the role {role}", image.name),
+        );
+    }
+    check_role_image(state, role, image)
+}
+
 fn check_image(
     state: &ProxyState,
     spec: &ContainerSpec,
@@ -545,6 +592,11 @@ fn check_image(
         return deny("image.missing", "no image");
     };
     let image = parse_pinned(reference)?;
+    if in_choice(state, &image) {
+        check_chosen(state, &image)?;
+        check_role_image(state, role, &image)?;
+        return Ok(image);
+    }
     let (reg, rule) = check_released(state, &image)?;
     let allowed = match &reg.source {
         // Until asset volumes are decided, an image of a list of one's own never takes the
@@ -630,8 +682,7 @@ pub fn check_start(state: &ProxyState, role: Role, facts: &StartFacts) -> Check 
         );
     }
     let image = parse_pinned(&facts.image)?;
-    check_released(state, &image)?;
-    check_role_image(state, role, &image)?;
+    check_pinned_for_role(state, role, &image)?;
     match role {
         Role::KernelCli => {
             let parsed = parse_kernel_command(&facts.cmd)?;

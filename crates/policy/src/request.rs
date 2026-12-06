@@ -587,6 +587,11 @@ fn own_container<'v>(
 
 fn check_pull(state: &ProxyState, from: &str) -> Check {
     let image = parse_pinned(from)?;
+    // An image of the choice is pulled by name and digest even when the list no longer
+    // names it or has expired.
+    if crate::create::in_choice(state, &image) {
+        return crate::create::check_chosen(state, &image);
+    }
     crate::create::check_released(state, &image).map(|_| ())
 }
 

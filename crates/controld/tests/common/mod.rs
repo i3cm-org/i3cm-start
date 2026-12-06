@@ -314,6 +314,8 @@ pub struct World {
     pub db_cli_keeps_running: bool,
     /// The registry has no image to pull.
     pub pull_fails: bool,
+    /// The code `check-create` refuses with.
+    pub check_create_refuses: Option<String>,
     /// The runtime fails to start the kernel.
     pub kernel_start_fails: bool,
     pub trust_updates: u32,
@@ -900,6 +902,12 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
             return ok(json!({"list": "org", "rootVersion": 1,
                              "targetsVersion": targets["signed"]["version"]}));
         }
+        ("POST", "/i3cm/check-create") => {
+            if let Some(code) = w.check_create_refuses.clone() {
+                return deny(&code, "refused by the test");
+            }
+            return ok(json!({"allowed": true}));
+        }
         ("POST", "/i3cm/release") => {
             let v: Value = serde_json::from_slice(&req.body).unwrap();
             w.release = v["set"].as_str().map(str::to_string);
@@ -1301,6 +1309,7 @@ impl Fakes {
             volume_in_use: false,
             db_cli_keeps_running: false,
             pull_fails: false,
+            check_create_refuses: None,
             kernel_start_fails: false,
             trust_updates: 0,
             release: None,

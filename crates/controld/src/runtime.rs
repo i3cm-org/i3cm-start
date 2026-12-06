@@ -389,6 +389,21 @@ impl Proxy {
             .unwrap_or_default())
     }
 
+    /// `POST /i3cm/check-create`: whether the proxy would admit this create (the container
+    /// of the same name taken as gone), without effect.
+    pub fn check_create(&self, name: &str, spec: &policy::ContainerSpec) -> Result<(), Stop> {
+        let r = self.call(
+            "POST",
+            &format!("/i3cm/check-create?name={}", encode(name)),
+            &spec.to_json(),
+        )?;
+        if r.ok() {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("check-create {name}"), &r))
+        }
+    }
+
     /// `POST /containers/{name}/start`; "already started" counts as done.
     pub fn start(&self, name: &str) -> Result<(), Stop> {
         object_name(name)?;
@@ -670,6 +685,14 @@ pub fn leak_code(code: &str) -> &'static str {
         "backup.name_invalid",
         "backup.writer_running",
         "start.once",
+        "image.not_in_release",
+        "image.untrusted_registry",
+        "image.role",
+        "role.exists",
+        "reset.in_progress",
+        "reset.busy",
+        "release.not_approved",
+        "volume.protected",
     ];
     KNOWN
         .iter()

@@ -1654,3 +1654,29 @@ fn a_start_checks_once_and_against_the_state_of_now() {
     let e = check_start(&s, Role::KernelCli, &facts(&init, true, "created")).unwrap_err();
     assert_eq!(e.code, "cli.after_ready");
 }
+
+#[test]
+fn images_of_the_choice_hold_without_the_table_of_the_list() {
+    let mut s = solo_dev();
+    let (name, body) = valid(&s, Role::Kernel);
+    let reference = body["Image"].as_str().unwrap().to_string();
+    let (image, digest) = reference.split_once("@sha256:").unwrap();
+    s.release_images = Some(vec![policy::state::ReleaseImage {
+        role: Role::Kernel,
+        name: image.into(),
+        digest: digest.into(),
+    }]);
+    // The list no longer names it at all.
+    s.images.clear();
+    assert_allow(&create(&s, &view(&s), &name, &body));
+    // The role comes from the choice: as db-cli it is not the image of db.
+    let (n2, mut b2) = valid(&s, Role::DbCli);
+    b2["Image"] = json!(reference.clone());
+    assert_deny(&create(&s, &view(&s), &n2, &b2), "image.not_in_release");
+    // The registry is still checked against the trusted prefixes.
+    s.registries.clear();
+    assert_deny(
+        &create(&s, &view(&s), &name, &body),
+        "image.untrusted_registry",
+    );
+}
