@@ -567,9 +567,18 @@ impl Proxy {
                 )
             })
             .collect();
+        // The choice and the previous choice, only set and serial.
+        let brief = |r: &crate::store::ReleaseDoc| {
+            (!r.set.is_empty()).then(|| json!({"set": r.set, "serial": r.serial}))
+        };
         Answer::json(
             200,
-            json!({"highestTime": inner.trust.highest_time, "lists": lists}),
+            json!({
+                "highestTime": inner.trust.highest_time,
+                "lists": lists,
+                "release": brief(&inner.latch.release),
+                "previousRelease": inner.latch.previous_release.as_ref().and_then(brief),
+            }),
         )
     }
 
@@ -682,6 +691,13 @@ impl Proxy {
             Ok(b) => b,
             Err(a) => return a,
         };
+        if b.keep_previous && b.drop_previous {
+            return Answer::deny(
+                400,
+                "body.invalid",
+                "keepPrevious and dropPrevious exclude each other",
+            );
+        }
         let mut inner = self.lock();
         let Some(r) = inner
             .latch
@@ -690,7 +706,6 @@ impl Proxy {
             .find(|r| r.set == b.set)
             .cloned()
         else {
-            // ASSUMPTION: codes for an unknown and a withdrawn release are not named.
             return Answer::deny(
                 403,
                 "release.unknown",
@@ -701,10 +716,43 @@ impl Proxy {
             return Answer::deny(403, "release.withdrawn", "the release is withdrawn");
         }
         let current = inner.latch.release.clone();
-        let same_set = !current.set.is_empty() && current.set == r.set;
-        // After "ready" another set only with a one-time approval; the admin call that gives
-        // it is not built yet, so none exists.
-        if inner.latch.ready && !same_set {
+        let answer = |d: &crate::store::ReleaseDoc| {
+            Answer::json(
+                200,
+                json!({"set": d.set, "serial": d.serial, "features": d.features}),
+            )
+        };
+        // The existing choice itself (same set, same serial): only dropPrevious acts, and an
+        // empty images (from an earlier build) is filled once; keepPrevious has no effect.
+        if !current.set.is_empty() && current.set == r.set && current.serial == r.serial {
+            let mut latch = inner.latch.clone();
+            let mut changed = false;
+            if b.drop_previous && latch.previous_release.is_some() {
+                latch.previous_release = None;
+                changed = true;
+            }
+            if latch.release.images.is_empty() && !r.images.is_empty() {
+                latch.release.images = r.images.clone();
+                changed = true;
+            }
+            if changed {
+                if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                    return a;
+                }
+            }
+            return answer(&current);
+        }
+        if b.drop_previous && current.set != r.set {
+            return Answer::deny(
+                403,
+                "release.drop_other",
+                "the previous choice is dropped only together with the set chosen now",
+            );
+        }
+        // After "ready" every other choice (another set, or the same with a higher serial)
+        // needs an approval of the person; the admin call that gives it is not built yet,
+        // so none exists. With no choice yet, the first one is taken once.
+        if inner.latch.ready && !current.set.is_empty() {
             return Answer::deny(
                 403,
                 "release.not_approved",
@@ -712,21 +760,12 @@ impl Proxy {
             );
         }
         if r.serial < current.serial
-            || (r.serial == current.serial && !current.set.is_empty() && !same_set)
+            || (r.serial == current.serial && !current.set.is_empty() && current.set != r.set)
         {
             return Answer::deny(
                 403,
                 "release.stale",
                 "the serial of the release is lower than the current one, or taken by another set",
-            );
-        }
-        // ASSUMPTION: dropping the previous choice together with another set is refused with
-        // the code `release.drop_other` (not named).
-        if b.drop_previous && !same_set {
-            return Answer::deny(
-                403,
-                "release.drop_other",
-                "the previous choice is dropped only together with the set chosen now",
             );
         }
         let had_out = crate::features_of(&inner.latch.release.features).cli_out;
@@ -739,11 +778,15 @@ impl Proxy {
         };
         if b.drop_previous {
             latch.previous_release = None;
-        } else if r.serial > current.serial && !current.set.is_empty() && !b.keep_previous {
-            // A higher serial pushes the choice so far to the previous one.
-            latch.previous_release = Some(current);
+        } else if r.serial > current.serial && !current.set.is_empty() {
+            // A higher serial pushes the choice so far to the previous one; with keepPrevious
+            // an existing previous one stays and the displaced choice goes (without a
+            // previous one the switch has no effect).
+            if !(b.keep_previous && latch.previous_release.is_some()) {
+                latch.previous_release = Some(current);
+            }
         }
-        latch.release = chosen;
+        latch.release = chosen.clone();
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;
         }
@@ -752,10 +795,7 @@ impl Proxy {
         if !had_out && crate::features_of(&r.features).cli_out {
             self.renew_out_volume_at_start();
         }
-        Answer::json(
-            200,
-            json!({"set": r.set, "serial": r.serial, "features": r.features}),
-        )
+        answer(&chosen)
     }
 
     fn announce_deployment(&self, body: &[u8]) -> Answer {

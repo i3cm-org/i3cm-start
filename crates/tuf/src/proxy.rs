@@ -25,6 +25,20 @@ pub struct ProxyTrust {
     pub highest_time: i64,
     /// Lists by short name.
     pub lists: BTreeMap<String, ProxyList>,
+    /// The release chosen at the proxy, if any.
+    pub release: Option<ChosenRelease>,
+    /// The previous choice, if any.
+    pub previous_release: Option<ChosenRelease>,
+}
+
+/// A release the proxy holds as chosen: set and serial.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenRelease {
+    /// Name of the set.
+    pub set: String,
+    /// Serial of the release.
+    pub serial: u64,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +54,10 @@ struct ListDoc {
 struct TrustDoc {
     highest_time: String,
     lists: BTreeMap<String, ListDoc>,
+    #[serde(default)]
+    release: Option<ChosenRelease>,
+    #[serde(default)]
+    previous_release: Option<ChosenRelease>,
 }
 
 fn bad(detail: String) -> crate::Error {
@@ -68,6 +86,8 @@ impl ProxyTrust {
         Ok(ProxyTrust {
             highest_time: time(&d.highest_time)?,
             lists,
+            release: d.release,
+            previous_release: d.previous_release,
         })
     }
 

@@ -731,3 +731,75 @@ fn closing_a_backup_and_starting_a_writer_exclude_each_other() {
     assert!(proxy.latch().backup_open.is_none());
     assert_eq!(proxy.latch().backup_closed_up_to, second);
 }
+
+#[test]
+fn x26_a_newer_release_after_ready_is_told_and_a_foreign_kernel_image_is_refused() {
+    let mut f = Fakes::with_real_proxy("release-newer");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let proxy = || f.proxyd.as_ref().unwrap().proxy.latch();
+    let serial = proxy().release.serial;
+    // The list names the same set with a higher serial: not taken, a notice, no error.
+    // Its kernel is another version, released in the list.
+    let mut rel: serde_json::Value =
+        serde_json::from_slice(&release_file("2026.12", serial + 1, &[], false)).unwrap();
+    rel["images"]["kernel"]["version"] = serde_json::json!("0.11.4");
+    f.repo.files.insert(
+        format!("images/{BASE}/0.11.4.json"),
+        trustcheck::testing::image_file(
+            BASE,
+            "0.11.4",
+            &digest(0x99),
+            &["kernel", "kernel-cli", "pkg"],
+            "own",
+        ),
+    );
+    f.repo.files.insert(
+        "releases/2026.12.json".into(),
+        serde_json::to_vec(&rel).unwrap(),
+    );
+    f.repo.publish(2);
+    c.forget_list_fetch();
+    c.reconcile()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert_eq!(proxy().release.serial, serial, "nothing written");
+    let newer = |f: &Fakes| {
+        f.lines()
+            .iter()
+            .filter(|l| l.starts_with("i3cm-start: notice release.newer"))
+            .count()
+    };
+    assert_eq!(newer(&f), 1);
+    c.forget_list_fetch();
+    c.reconcile().unwrap();
+    assert_eq!(newer(&f), 1, "told once");
+    let s = shared_of(&f, c);
+    let st = s.handle(command("status"));
+    assert_eq!(st.code, 0, "{st:?}");
+    assert_eq!(
+        st.data["releaseChosen"],
+        serde_json::json!({"set": "2026.12", "serial": serial})
+    );
+    assert!(st.data["releaseNewer"]
+        .as_str()
+        .unwrap()
+        .contains("2026.12"));
+    // A kernel-cli with a kernel image that neither choice names.
+    let c = s.ctl.lock().unwrap();
+    let free = c
+        .with_base(|b| b.kernel_cli(vec!["status".into()]))
+        .unwrap();
+    let mut spec = c.render(&free).unwrap();
+    let image = spec.image.clone().unwrap();
+    let (name, _) = image.split_once("@sha256:").unwrap();
+    spec.image = Some(format!("{name}@sha256:{}", digest(0x99)));
+    let e = c
+        .proxy
+        .create("i3cm-basis-kernel-cli-0000000f", &spec)
+        .unwrap_err();
+    assert_eq!(
+        refused_code(&e).as_deref(),
+        Some("image.not_in_release"),
+        "{e}"
+    );
+}

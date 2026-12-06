@@ -457,3 +457,97 @@ fn the_versions_of_one_list_are_forgotten_by_the_admin_call() {
     );
     assert_eq!(s, 200, "{b}");
 }
+
+#[test]
+fn the_choice_of_a_release_before_and_after_ready() {
+    let e = env("release-rules");
+    let r = e.start();
+    let choose = |body: &str| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            body.as_bytes(),
+        )
+    };
+    let update = |n: u64, rels: &[(&str, u64)], f: &dyn Fn(&mut Value)| {
+        let mut files = org_files_for_releases();
+        let runner = "ghcr.io/i3cm-org/i3cm-runner";
+        files.insert(
+            format!("images/{runner}/1.0.1.json"),
+            trustcheck::testing::image_file(runner, "1.0.1", &"3".repeat(64), &["runner"], "own"),
+        );
+        for (set, serial) in rels {
+            let mut v: Value =
+                serde_json::from_slice(&release_file(set, *serial, &[], false)).unwrap();
+            f(&mut v);
+            files.insert(
+                format!("releases/{set}.json"),
+                serde_json::to_vec(&v).unwrap(),
+            );
+        }
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(n, &files),
+        );
+        assert_eq!(s, 200, "{b}");
+    };
+    let same = |_: &mut Value| {};
+    update(1, &[("2026.10", 4), ("2026.11", 9)], &same);
+    // No choice yet: the trust state names none; the first choice passes without approval.
+    let (_, t) = get(&r.controller_socket, "/i3cm/trust");
+    assert!(
+        t["release"].is_null() && t["previousRelease"].is_null(),
+        "{t}"
+    );
+    assert_eq!(choose(r#"{"set":"2026.10"}"#).0, 200);
+    // Both switches together: refused.
+    let (s, b) = choose(r#"{"set":"2026.10","keepPrevious":true,"dropPrevious":true}"#);
+    assert_eq!((s, b["code"].as_str()), (400, Some("body.invalid")), "{b}");
+    // Before ready a higher serial is taken; keepPrevious without a previous release has no
+    // effect: the choice so far becomes the previous one.
+    update(2, &[("2026.10", 6), ("2026.11", 9)], &same);
+    assert_eq!(choose(r#"{"set":"2026.10","keepPrevious":true}"#).0, 200);
+    let (_, t) = get(&r.controller_socket, "/i3cm/trust");
+    assert_eq!(t["release"], json!({"set": "2026.10", "serial": 6}));
+    assert_eq!(t["previousRelease"], json!({"set": "2026.10", "serial": 4}));
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/ready", b"").0,
+        200
+    );
+    // The same serial with other images in the table: accepted, nothing written.
+    let before = r.proxy.latch();
+    update(3, &[("2026.10", 6), ("2026.11", 9)], &|v| {
+        v["images"]["runner"]["version"] = json!("1.0.1");
+    });
+    assert_eq!(choose(r#"{"set":"2026.10"}"#).0, 200);
+    let l = r.proxy.latch();
+    assert_eq!(
+        (&l.release, &l.previous_release),
+        (&before.release, &before.previous_release)
+    );
+    // dropPrevious with another set: refused; with the existing choice: no approval needed.
+    let (s, b) = choose(r#"{"set":"2026.11","dropPrevious":true}"#);
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("release.drop_other")),
+        "{b}"
+    );
+    assert_eq!(choose(r#"{"set":"2026.10","dropPrevious":true}"#).0, 200);
+    assert!(r.proxy.latch().previous_release.is_none());
+    // After ready: the same set with a higher serial, and another set, need an approval.
+    update(4, &[("2026.10", 7), ("2026.11", 9)], &same);
+    for body in [r#"{"set":"2026.10"}"#, r#"{"set":"2026.11"}"#] {
+        let (s, b) = choose(body);
+        assert_eq!(
+            (s, b["code"].as_str()),
+            (403, Some("release.not_approved")),
+            "{body}: {b}"
+        );
+    }
+    let l = r.proxy.latch();
+    assert_eq!((l.release.set.as_str(), l.release.serial), ("2026.10", 6));
+    assert!(l.previous_release.is_none());
+}

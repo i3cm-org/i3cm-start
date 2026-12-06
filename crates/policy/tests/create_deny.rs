@@ -1579,11 +1579,32 @@ fn roles_of_a_release_take_only_the_image_it_names() {
         }]);
         assert_allow(&create(&s, &v, &name, &body));
     }
-    // A helper is not bound to the release.
-    let mut s = solo_dev();
-    s.release_images = Some(vec![]);
-    let (name, body) = valid(&s, Role::DbCli);
-    assert_allow(&create(&s, &view(&s), &name, &body));
+    // The helpers are bound to the image of the role they run with.
+    for (helper, of) in [
+        (Role::DbCli, Role::Db),
+        (Role::KernelCli, Role::Kernel),
+        (Role::Pkg, Role::Kernel),
+    ] {
+        let mut s = solo_dev();
+        let (name, body) = valid(&s, helper);
+        let reference = body["Image"].as_str().unwrap().to_string();
+        let (image, digest) = reference.split_once("@sha256:").unwrap();
+        s.release_images = Some(vec![]);
+        assert_deny(&create(&s, &view(&s), &name, &body), "image.not_in_release");
+        // Named for the helper role itself: not enough.
+        s.release_images = Some(vec![ReleaseImage {
+            role: helper,
+            name: image.into(),
+            digest: digest.into(),
+        }]);
+        assert_deny(&create(&s, &view(&s), &name, &body), "image.not_in_release");
+        s.release_images = Some(vec![ReleaseImage {
+            role: of,
+            name: image.into(),
+            digest: digest.into(),
+        }]);
+        assert_allow(&create(&s, &view(&s), &name, &body));
+    }
 }
 
 #[test]

@@ -570,14 +570,29 @@ impl Shared {
         // beside ctl/.
         let (discarded, unused) = crate::reset::set_aside_names(&paths.ctl());
         let running = yaml.as_ref().and_then(|y| y.release.clone());
-        // The chosen release is the one the controller handed to the proxy; until `upgrade`
-        // exists it is the running one.
-        let chosen = self
+        // The choice and the previous choice as the proxy holds them.
+        let trust = proxy
+            .trust()
+            .ok()
+            .and_then(|b| tuf::proxy::ProxyTrust::parse(&b).ok());
+        let brief = |r: &Option<tuf::proxy::ChosenRelease>| {
+            r.as_ref()
+                .map(|r| json!({"set": r.set, "serial": r.serial}))
+                .unwrap_or(Value::Null)
+        };
+        let chosen = trust
+            .as_ref()
+            .map(|t| brief(&t.release))
+            .unwrap_or(Value::Null);
+        let chosen_previous = trust
+            .as_ref()
+            .map(|t| brief(&t.previous_release))
+            .unwrap_or(Value::Null);
+        let newer = self
             .ctl
             .try_lock()
             .ok()
-            .and_then(|c| c.release.as_ref().map(|r| r.set.clone()))
-            .or_else(|| running.clone());
+            .and_then(|c| c.release_newer.clone());
         let mut data = json!({
             "instance": yaml.as_ref().map(|y| y.instance.clone()),
             "mode": yaml.as_ref().map(|y| y.mode.clone()),
@@ -589,6 +604,8 @@ impl Shared {
             "release": running,
             "releaseChosen": chosen,
             "previousRelease": yaml.as_ref().and_then(|y| y.previous_release.as_ref().map(|p| p.set.clone())),
+            "previousReleaseChosen": chosen_previous,
+            "releaseNewer": newer,
             "discarded": discarded,
             "unused": unused,
             "runtime": probe.as_ref().map(|p| json!({
@@ -637,6 +654,7 @@ impl Shared {
             "stopped",
             "release",
             "releaseChosen",
+            "releaseNewer",
             "kernel",
         ] {
             line(&mut text, k, &data[k]);

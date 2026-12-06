@@ -79,6 +79,8 @@ pub struct Ctl {
     counted: bool,
     /// The code and release last reported about the chosen release (once per change).
     release_reported: Option<(String, String)>,
+    /// A release the list names that the proxy refused without approval ("set serial").
+    pub release_newer: Option<String>,
     /// When this process last fetched the list (S1 is repeated only after the period of
     /// the list fetch).
     list_fetched: Option<Instant>,
@@ -226,6 +228,7 @@ impl Ctl {
             skip_reported: None,
             counted: false,
             release_reported: None,
+            release_newer: None,
             list_fetched: None,
         }
     }
@@ -973,7 +976,33 @@ impl Ctl {
                 r.code().as_deref(),
                 Some("release.withdrawn") | Some("release.unknown")
             );
-        if !r.ok() && !kept {
+        // After "ready" any other choice (also the same set with a higher serial) needs the
+        // approval of a person: no error, the controller keeps the proxy's choice and tells.
+        let newer = r.code().as_deref() == Some("release.not_approved");
+        let mut release = release;
+        if newer {
+            let key = format!("{} {}", release.set, release.serial);
+            if self.release_newer.as_deref() != Some(key.as_str()) {
+                self.cfg.out.notice(
+                    "release.newer",
+                    &format!(
+                        "the list names the release {} serial {}; it is taken only with the approval of a person",
+                        release.set, release.serial
+                    ),
+                );
+                self.release_newer = Some(key);
+            }
+            // ASSUMPTION: the content of the proxy's choice is known to the controller only
+            // from a copy it verified earlier in this process; without one it goes on with
+            // the release of the list, and the proxy refuses images that its choice does not
+            // name (reported by the reconcile).
+            if let Some(old) = self.release.clone().filter(|o| o.set == release.set) {
+                release = old;
+            }
+        } else if r.ok() {
+            self.release_newer = None;
+        }
+        if !r.ok() && !kept && !newer {
             return Err(Proxy::refused("release", &r));
         }
         if yaml.release.is_none() {
