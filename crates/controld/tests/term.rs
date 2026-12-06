@@ -55,3 +55,48 @@ fn the_end_revokes_start_tokens_and_issues_none() {
         .tokens
         .is_empty());
 }
+
+/// The child side of `the_signal_path_revokes_and_ends_with_0`: does nothing in a normal run.
+#[test]
+fn signal_child() {
+    let Ok(dir) = std::env::var("I3CM_TERM_CHILD") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let done = dir.join("revoked");
+    controld::term::install(move |until| {
+        assert!(until > Instant::now());
+        std::fs::write(&done, b"x").unwrap();
+    });
+    std::fs::write(dir.join("ready"), b"x").unwrap();
+    std::thread::sleep(Duration::from_secs(20));
+    std::process::exit(3);
+}
+
+#[test]
+fn the_signal_path_revokes_and_ends_with_0() {
+    let dir = temp_dir("term-signal");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "signal_child",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("I3CM_TERM_CHILD", &dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !dir.join("ready").exists() {
+        assert!(Instant::now() < until, "the child did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: kill on the pid of our own child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert!(dir.join("revoked").exists());
+}
