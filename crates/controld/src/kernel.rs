@@ -11,6 +11,10 @@ use std::time::Duration;
 
 /// The port of the kernel.
 pub const PORT: u16 = 8480;
+/// Largest answer of the kernel read (its answers are a few KiB).
+pub const MAX_ANSWER: usize = 1024 * 1024;
+/// Largest answer of `GET /health`.
+pub const MAX_HEALTH: usize = 4096;
 
 /// A client for one kernel.
 #[derive(Debug, Clone)]
@@ -127,9 +131,15 @@ impl Kernel {
         headers: &[(&str, String)],
         body: &[u8],
     ) -> Result<Response, Stop> {
+        let limit = if target == "/health" {
+            MAX_HEALTH
+        } else {
+            MAX_ANSWER
+        };
         let mut req = Request::new(method, target)
             .body(body)
-            .timeout(self.timeout);
+            .timeout(self.timeout)
+            .limit(limit);
         if let Some(t) = token {
             req = req.header("Authorization", format!("Bearer {t}"));
         }

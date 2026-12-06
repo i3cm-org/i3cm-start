@@ -197,6 +197,10 @@ pub fn demux_stdout(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Deadline of one pull of an image.
+// ASSUMPTION: 30 minutes for one image through the proxy.
+pub const PULL_TIMEOUT: Duration = Duration::from_secs(1800);
+
 impl Proxy {
     /// The adapter on the socket at `socket`.
     pub fn new(socket: &Path) -> Proxy {
@@ -410,7 +414,11 @@ impl Proxy {
 
     /// `POST /images/create?fromImage=<reference>`; the progress stream is information only.
     pub fn pull(&self, reference: &str) -> Result<(), Stop> {
-        let r = self.call(
+        // A pull streams its progress for as long as the download takes: a deadline of its
+        // own, longer than that of other calls.
+        let mut p = self.clone();
+        p.timeout = p.timeout.max(PULL_TIMEOUT);
+        let r = p.call(
             "POST",
             &format!("{API}/images/create?fromImage={}", encode(reference)),
             &[],

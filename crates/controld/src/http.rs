@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Largest answer body read into memory.
 // ASSUMPTION: 64 MiB, the running limit the proxy applies to streamed answers.
@@ -88,7 +88,8 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     /// Content type of the body.
     pub content_type: &'a str,
-    /// Time for connecting, sending and reading the whole answer.
+    /// Time for connecting, sending and reading the whole answer: one deadline for the call,
+    /// not a timeout per read (an answer trickling in byte by byte ends at the deadline).
     pub timeout: Duration,
     /// Largest body accepted.
     pub limit: usize,
@@ -139,42 +140,98 @@ impl<'a> Request<'a> {
     }
 }
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+/// A socket whose timeouts can be set.
+trait Socket: Read + Write {
+    fn timeouts(&self, d: Duration) -> std::io::Result<()>;
+}
 
-fn connect(ep: &Endpoint, timeout: Duration) -> Result<Box<dyn Stream>, HttpError> {
-    match ep {
-        Endpoint::Unix(p) => {
-            let s = UnixStream::connect(p)
-                .map_err(|e| HttpError(format!("connect {}: {e}", p.display())))?;
-            s.set_read_timeout(Some(timeout)).ok();
-            s.set_write_timeout(Some(timeout)).ok();
-            Ok(Box::new(s))
+impl Socket for UnixStream {
+    fn timeouts(&self, d: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(d))?;
+        self.set_write_timeout(Some(d))
+    }
+}
+
+impl Socket for TcpStream {
+    fn timeouts(&self, d: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(d))?;
+        self.set_write_timeout(Some(d))
+    }
+}
+
+/// A socket with one deadline: before every read and write the time left becomes its
+/// timeout; when none is left, the call ends.
+struct Deadline {
+    s: Box<dyn Socket>,
+    until: Instant,
+}
+
+impl Deadline {
+    fn arm(&self) -> std::io::Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the deadline of the call passed",
+            ));
         }
+        self.s.timeouts(left)
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.s.read(buf)
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.s.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
+    }
+}
+
+fn connect(ep: &Endpoint, until: Instant) -> Result<Deadline, HttpError> {
+    let left = || until.saturating_duration_since(Instant::now());
+    let s: Box<dyn Socket> = match ep {
+        Endpoint::Unix(p) => Box::new(
+            UnixStream::connect(p)
+                .map_err(|e| HttpError(format!("connect {}: {e}", p.display())))?,
+        ),
         Endpoint::Tcp(addr) => {
             let addrs: Vec<_> = addr
                 .to_socket_addrs()
                 .map_err(|e| HttpError(format!("resolve {addr}: {e}")))?
                 .collect();
             let mut last = HttpError(format!("{addr} has no address"));
+            let mut found = None;
             for a in addrs {
-                match TcpStream::connect_timeout(&a, timeout.min(Duration::from_secs(10))) {
+                let t = left().min(Duration::from_secs(10));
+                if t.is_zero() {
+                    break;
+                }
+                match TcpStream::connect_timeout(&a, t) {
                     Ok(s) => {
-                        s.set_read_timeout(Some(timeout)).ok();
-                        s.set_write_timeout(Some(timeout)).ok();
-                        return Ok(Box::new(s));
+                        found = Some(s);
+                        break;
                     }
                     Err(e) => last = HttpError(format!("connect {addr}: {e}")),
                 }
             }
-            Err(last)
+            Box::new(found.ok_or(last)?)
         }
-    }
+    };
+    Ok(Deadline { s, until })
 }
 
 /// Sends one request and reads the whole answer.
 pub fn send(ep: &Endpoint, req: &Request<'_>) -> Result<Response, HttpError> {
-    let mut s = connect(ep, req.timeout)?;
+    let mut s = connect(ep, Instant::now() + req.timeout)?;
     let host = match ep {
         Endpoint::Unix(_) => "localhost".to_string(),
         Endpoint::Tcp(a) => a.clone(),
@@ -275,13 +332,10 @@ pub fn read_response(
                     while !read_line(r, &mut b)?.is_empty() {}
                     break;
                 }
-                if body.len() + size > limit {
+                if body.len().checked_add(size).is_none_or(|n| n > limit) {
                     return Err(HttpError("answer exceeds the limit".into()));
                 }
-                let start = body.len();
-                body.resize(start + size, 0);
-                r.read_exact(&mut body[start..])
-                    .map_err(|e| HttpError(format!("read: {e}")))?;
+                read_exactly(r, size, &mut body)?;
                 let mut b = 2;
                 let _ = read_line(r, &mut b);
             }
@@ -292,9 +346,7 @@ pub fn read_response(
             if n > limit {
                 return Err(HttpError("answer exceeds the limit".into()));
             }
-            body.resize(n, 0);
-            r.read_exact(&mut body)
-                .map_err(|e| HttpError(format!("read: {e}")))?;
+            read_exactly(r, n, &mut body)?;
         } else {
             r.take(limit as u64 + 1)
                 .read_to_end(&mut body)
@@ -309,6 +361,20 @@ pub fn read_response(
         headers,
         body,
     })
+}
+
+/// Appends exactly `n` bytes, growing the buffer only with what arrives (a declared length
+/// is not allocated in advance).
+fn read_exactly(r: &mut impl BufRead, n: usize, body: &mut Vec<u8>) -> Result<(), HttpError> {
+    let got = r
+        .by_ref()
+        .take(n as u64)
+        .read_to_end(body)
+        .map_err(|e| HttpError(format!("read: {e}")))?;
+    if got != n {
+        return Err(HttpError("connection closed in the answer body".into()));
+    }
+    Ok(())
 }
 
 /// Whether `path` is a socket.
@@ -336,11 +402,47 @@ mod tests {
         let r = parse(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 403 Forbidden\r\n\r\nrest").unwrap();
         assert_eq!((r.status, r.body.as_slice()), (403, &b"rest"[..]));
         assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n").is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab").is_err());
+        // A chunk size near the end of the numbers does not overflow.
+        assert!(parse(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n"
+        )
+        .is_err());
         assert!(parse(b"garbage\r\n\r\n").is_err());
         assert!(parse(b"").is_err());
         let r = parse(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 30\r\n\r\n{\"code\":\"x.y\",\"message\":\"m\"}  ")
             .unwrap();
         assert_eq!(r.code().as_deref(), Some("x.y"));
+    }
+
+    #[test]
+    fn an_answer_that_trickles_ends_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("controld-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            // One byte every 50 ms: each read is quick, the whole answer is not.
+            for _ in 0..100 {
+                if c.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t = Instant::now();
+        let e = send(
+            &Endpoint::Unix(sock.clone()),
+            &Request::new("GET", "/x").timeout(Duration::from_millis(300)),
+        )
+        .unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(2), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
