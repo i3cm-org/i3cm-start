@@ -104,6 +104,7 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
         "invite" => invite(host, req),
         "reset-state" => reset_state(host, req),
         "trust-reset" => trust_reset(host, req),
+        "list-certs" => list_certs(host, req),
         other => Answer::fail(
             1,
             "command.not_implemented",
@@ -125,6 +126,75 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
         return admin_failed("reset-state", r);
     }
     host.controller(&req.at_step("commit", &[]))
+}
+
+/// `list-certs`: what the proxy trusts is the source; the controller's lists are laid
+/// beside it. Each list is in one of four states.
+fn list_certs(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let state = match host.admin("GET", "/admin/state", b"") {
+        Ok((200, v)) => v,
+        other => return admin_failed("state", other),
+    };
+    let a = host.controller(req);
+    if a.code != 0 {
+        return a;
+    }
+    let ctl_lists: Vec<Value> = a.data["lists"].as_array().cloned().unwrap_or_default();
+    let proxy_lists: Vec<Value> = state["ownLists"].as_array().cloned().unwrap_or_default();
+    let by_name = |v: &[Value], n: &str| v.iter().find(|l| l["name"] == n).cloned();
+    let mut names: Vec<String> = vec!["org".into()];
+    for l in proxy_lists.iter().chain(ctl_lists.iter()) {
+        if let Some(n) = l["name"].as_str() {
+            if !names.iter().any(|x| x == n) {
+                names.push(n.to_string());
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for n in &names {
+        let ctl = by_name(&ctl_lists, n);
+        let proxy = by_name(&proxy_lists, n);
+        let st = match (n.as_str(), &proxy, &ctl) {
+            ("org", _, _) => "trusted",
+            (_, Some(p), _) if p["confirmed"] != true => "pending",
+            (_, Some(_), Some(_)) => "trusted",
+            (_, Some(_), None) => "trusted by the proxy, unknown to the controller",
+            (_, None, _) => "known to the controller only",
+        };
+        let mut row = ctl.clone().unwrap_or_else(|| json!({ "name": n }));
+        let o = row.as_object_mut().expect("object");
+        if let Some(cache) = o.remove("state") {
+            o.insert("cache".into(), cache);
+        }
+        if let Some(p) = &proxy {
+            for k in [
+                "url",
+                "registries",
+                "modulePrefix",
+                "moduleKeys",
+                "rootSha256",
+            ] {
+                o.insert(k.into(), p[k].clone());
+            }
+        }
+        o.insert("pending".into(), json!(st == "pending"));
+        o.insert("state".into(), json!(st));
+        o.insert("targetsVersion".into(), state["targetsVersion"][n].clone());
+        rows.push(row);
+    }
+    let text: String = rows
+        .iter()
+        .map(|l| {
+            format!(
+                "{:<10} {:<50} targets {} until {}\n",
+                l["name"].as_str().unwrap_or(""),
+                l["state"].as_str().unwrap_or(""),
+                l["version"],
+                l["expires"].as_str().unwrap_or("-")
+            )
+        })
+        .collect();
+    Answer::ok(text, json!({ "lists": rows }))
 }
 
 /// `trust-reset --list <k> --confirm`: the proxy forgets the version of this one list. The

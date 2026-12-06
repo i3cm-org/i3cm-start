@@ -508,6 +508,8 @@ impl Ctl {
     fn resume(&mut self) -> Result<String, Stop> {
         self.stage(4, "Database", |c| {
             c.ensure_objects()?;
+            // At every process start the proxy writes `trusted-keys` afresh.
+            c.write_trusted_keys()?;
             c.ensure_reported(Member::Db).map(|_| ())
         })?;
         self.stage(5, "Kernel", |c| {
@@ -1121,13 +1123,9 @@ impl Ctl {
                     ("pgpass", 0o600, POSTGRES_UID, pgpass.as_bytes()),
                 ],
             )?;
-            let helper = self.with_base(|b| b.pkg_helper())?;
-            self.with_helper(
-                helper,
-                ArchiveTarget::Pkg,
-                &[(policy::archive::TRUSTED_KEYS, 0o444, 0, b"")],
-            )?;
         }
+        // At every process start the proxy writes `trusted-keys` afresh from what it trusts.
+        self.write_trusted_keys()?;
         self.ensure_reported(Member::Db)?;
         let deadline = Instant::now() + self.cfg.times.healthy;
         loop {

@@ -61,7 +61,8 @@ fn the_start_runs_through_the_real_proxy() {
             assert_eq!(v["Labels"]["i3cm.instance"], "i3cm", "{t}");
         }
     }
-    // A rerun changes nothing at the runtime but starting what stands (nothing here).
+    // A rerun changes nothing at the runtime but starting what stands (nothing here) and
+    // writing trusted-keys afresh through a pkg helper (at every process start).
     let before = runtime_changes(&f).len();
     Ctl::new(f.config())
         .run()
@@ -70,7 +71,10 @@ fn the_start_runs_through_the_real_proxy() {
     assert!(
         after[before..]
             .iter()
-            .all(|(m, t)| m == "POST" && t.ends_with("/connect")),
+            .all(|(m, t)| (m == "POST" && t.ends_with("/connect"))
+                || t.contains("basis-pkg-")
+                || t.contains("archive?path=%2Fi3cm%2Fpkg")
+                || (m == "DELETE" && t.starts_with("/v1.44/containers/"))),
         "{:?}",
         &after[before..]
     );

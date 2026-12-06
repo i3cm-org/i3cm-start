@@ -252,6 +252,26 @@ fn a_list_of_ones_own_is_added_confirmed_and_removed() {
         "{a:?}"
     );
 
+    // list-certs through the exec side: the proxy is the source, four states.
+    let state_of = |h: &TestHost<'_>| -> String {
+        let a = controld::hostcmd::run(h, &req("list-certs", &[]));
+        assert_eq!(a.code, 0, "{a:?}");
+        let lists = a.data["lists"].as_array().unwrap().clone();
+        assert_eq!(lists[0]["state"], "trusted");
+        lists
+            .iter()
+            .find(|l| l["name"] == "acme")
+            .map(|l| l["state"].as_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(state_of(&h), "trusted");
+    let aside = f.dir.join("acme-aside");
+    std::fs::rename(f.ctl("trust/lists/acme"), &aside).unwrap();
+    assert_eq!(
+        state_of(&h),
+        "trusted by the proxy, unknown to the controller"
+    );
+    std::fs::rename(&aside, f.ctl("trust/lists/acme")).unwrap();
     // The hourly refresh fetches the confirmed list again without a notice of failure.
     shared.ctl.lock().unwrap().refresh_own_lists().unwrap();
 
@@ -263,6 +283,14 @@ fn a_list_of_ones_own_is_added_confirmed_and_removed() {
         "{a:?}"
     );
     assert!(proxy.trust().lists.contains_key("acme"));
+    let aside_copy = f.dir.join("acme-copy");
+    std::fs::create_dir_all(&aside_copy).unwrap();
+    for e in std::fs::read_dir(f.ctl("trust/lists/acme")).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), aside_copy.join(e.file_name())).unwrap();
+        }
+    }
     let a = controld::hostcmd::run(
         &h,
         &req("remove-cert", &[("--name", "acme"), ("--confirm", "")]),
@@ -271,6 +299,19 @@ fn a_list_of_ones_own_is_added_confirmed_and_removed() {
     assert!(!proxy.trust().lists.contains_key("acme"));
     assert!(proxy.latch().own_lists.is_empty());
     assert!(!f.ctl("trust/lists/acme").exists());
+    // A list only the controller still knows (the rest of a half remove-cert).
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    };
+    copy(&aside_copy, &f.ctl("trust/lists/acme"));
+    assert_eq!(state_of(&h), "known to the controller only");
+    std::fs::remove_dir_all(f.ctl("trust/lists/acme")).unwrap();
 
     // Every changing step is in the audit log of the host.
     let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();

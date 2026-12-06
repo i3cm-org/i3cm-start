@@ -81,14 +81,20 @@ fn first_start_reaches_ready_and_a_rerun_changes_nothing() {
         "{yaml}"
     );
 
-    // A second run: nothing is created, written into a volume or installed.
+    // A second run: nothing is created, written into a volume or installed, except
+    // trusted-keys, which the proxy writes afresh at every process start (pkg helper).
     let before = f.w().changes().len();
     let stage_before = StageLog::read(&f.ctl("stage.json")).unwrap();
     f.out.clear();
     let addr = run(&f).unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     assert_eq!(addr, "http://localhost:8090");
     let w = f.w();
-    let new: Vec<_> = w.changes()[before..].to_vec();
+    let new: Vec<_> = w.changes()[before..]
+        .iter()
+        .filter(|(_, t)| !t.contains("basis-pkg-") && !t.contains("path=%2Fi3cm%2Fpkg"))
+        .filter(|(m, t)| !(m == "DELETE" && t.starts_with("/v1.44/containers/")))
+        .cloned()
+        .collect();
     assert!(new.is_empty(), "{new:#?}");
     assert_eq!(w.invites, 1);
     assert_eq!(w.installed.len(), 1);

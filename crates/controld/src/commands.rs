@@ -56,7 +56,7 @@ pub const CHANGING: [&str; 9] = [
 /// The commands that talk to the admin socket of the proxy (the `exec` side as user 0); the
 /// controller does its part when the `exec` side calls it. `invite` needs it only for an
 /// account the proxy does not know.
-pub const ADMIN: [&str; 7] = [
+pub const ADMIN: [&str; 8] = [
     "add-cert",
     "confirm-cert",
     "remove-cert",
@@ -64,6 +64,7 @@ pub const ADMIN: [&str; 7] = [
     "invite",
     "reset-state",
     "trust-reset",
+    "list-certs",
 ];
 
 /// Set when the controller must begin again (after `reset-state`); `main` then ends the
