@@ -142,7 +142,8 @@ the instance:
   kernel restarts for a moment. The command refuses names that belong to modules of the
   release, and it refuses on any instance that is not a development instance.
 - **Any other instance:** not from here. The package is signed and published in a signed list
-  of the person's own; the operator enters that list (`add-cert`, `confirm-cert`); then the
+  of the person's own; the operator enters that list (`add-cert`, `confirm-cert`; not yet available in every
+  release, they then answer `command.not_implemented`); then the
   module is ordered as an object (prompt 3, step 4). Hand the files in `dist/` to the person
   and stop.
 

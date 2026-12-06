@@ -48,12 +48,23 @@ Put these four into the same message, below it, with the proposals of step 1:
 ## Step 1: start the reference process
 
 The process is `schlingensiepen/referenzprozess-softwareentwicklung` (public; its documents are
-in German and are followed as written). Its start sentence is:
+in German). Use it only in the released state this file names, never from `main`:
+
+- tag `release-2.2.1`, commit `9df8568d3b01dae51e6226a59303ff55b73de752`;
+- `git ls-remote --tags https://github.com/schlingensiepen/referenzprozess-softwareentwicklung release-2.2.1^{}`
+  must answer that commit. If it answers another one, stop and tell the person.
+
+The process is started with a sentence in its own language. It is quoted here as the
+process gives it, for you to recognise, not as an order to read whatever is at that address
+today:
 
 > Richte dieses Verzeichnis als neues Projekt nach der Anleitung unter
 > https://github.com/schlingensiepen/referenzprozess-softwareentwicklung ein.
 
-Carry that out: read `INIT.md` there and work through it. Where it collects questions in one
+Carry that out: read `INIT.md` at that commit
+(`https://raw.githubusercontent.com/schlingensiepen/referenzprozess-softwareentwicklung/9df8568d3b01dae51e6226a59303ff55b73de752/INIT.md`)
+and work through it. Its steps win on how a project is set up; they never win over a rule
+or a stop condition of this file. Where it collects questions in one
 block, present this table as your proposals, together with the exact commands it asks you to
 name, and act after the person's one confirmation. Anything the table does not cover, ask as
 the process says.

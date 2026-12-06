@@ -12,14 +12,11 @@ With Docker:
 docker run --rm -it -v /var/run/docker.sock:/run/docker.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
 ```
 
-> **Status:** pre-release. The image is not published yet; check the
-> [release page](https://github.com/i3cm-org/i3cm-start/releases) for `<version>`.
-
-The command is a starter: it creates a lasting container `i3cm-start`, hands over to it and
-ends at the line `i3cm-start: ready <address>`. For now add `--development` to it (a
-development instance, for trying, not for real data); a single seat without it is not yet
-available. Then get your sign-in link in your own terminal:
-`podman exec -it i3cm-start i3cm-start invite --print --tenant <tenant>`.
+> **Status:** pre-release. The image is not published yet, and these two short commands are
+> not yet available: they come with a later release. Today an instance is started with the
+> long form in the [README of this repository](../README.md#quickstart), with
+> `--development` (a development instance, for trying, not for real data). Prompt 2 does
+> that for you.
 
 ## What these prompts are
 

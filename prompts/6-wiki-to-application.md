@@ -130,8 +130,8 @@ choice; you carry out none of them.
 
 | Way | What it means | Who acts |
 |---|---|---|
-| Development instance | a single seat started with `--development` (prompt 2). It accepts packages without a trusted signature; a package you built goes in with `dev-install`. The mode is chosen at the first start and cannot be changed afterwards; a backend never has it. For trying, not for real data | the person |
-| Own signed list | the package is signed with the person's key and published in a signed list of their own; the operator enters the list in `i3cm-start` (`add-cert`, then `confirm-cert` at a terminal). After that the module is ordered like any other. The secret key never leaves its owner | the operator |
+| Development instance | a single seat started with `--development` (prompt 2). It accepts packages without a trusted signature; a package you built goes in with `dev-install` (not yet available in every release). The mode is chosen at the first start and cannot be changed afterwards; a backend never has it. For trying, not for real data | the person |
+| Own signed list | the package is signed with the person's key and published in a signed list of their own; the operator enters the list in `i3cm-start` (`add-cert`, then `confirm-cert` at a terminal; not yet available in every release: they then answer `command.not_implemented`, and this way is closed until a release has them). After that the module is ordered like any other. The secret key never leaves its owner | the operator |
 | Contribute | the module goes to a publisher whose list instances already trust; their review, their release | the publisher |
 
 To get from a production instance to a development instance there is no switch: the person
