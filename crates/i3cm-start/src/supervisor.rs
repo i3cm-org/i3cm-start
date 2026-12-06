@@ -22,6 +22,7 @@ struct Slot {
     failures: u32,
     quick: u32,
     stopped: bool,
+    reminded: Option<Instant>,
     next_start: Instant,
 }
 
@@ -40,13 +41,18 @@ pub const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 
 /// A run shorter than this counts as a failure at start.
 pub const QUICK: Duration = Duration::from_secs(1);
-/// Failures at start in a row after which a child is no longer restarted.
-// ASSUMPTION: three; the case is logged as `child.crash_loop` (new code).
+/// Failures at start in a row after which a child is reported as `child.crash_loop` and
+/// tried again only every [`SLOW_RETRY`].
+// ASSUMPTION: three; the code `child.crash_loop` is new. Only exit 4 stops a child for good.
 pub const MAX_QUICK: u32 = 3;
+/// Pause between tries of a child in `child.crash_loop`.
+pub const SLOW_RETRY: Duration = Duration::from_secs(60);
+/// How often a child stopped for good is reported again.
+pub const REMIND: Duration = Duration::from_secs(600);
 /// Exit code with which a child reports a case a person has to decide (not restarted).
 pub const EXIT_STOPPED: i32 = crate::exit::STOPPED;
 /// How long PID 1 waits for a child after `SIGKILL`.
-pub const KILL_WAIT: Duration = Duration::from_secs(5);
+pub const KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// The children of PID 1.
 pub struct Supervisor {
@@ -68,6 +74,7 @@ impl Supervisor {
                     failures: 0,
                     quick: 0,
                     stopped: false,
+                    reminded: None,
                     next_start: now,
                 })
                 .collect(),
@@ -102,8 +109,24 @@ impl Supervisor {
                 }
                 Err(e) => {
                     s.failures += 1;
-                    s.next_start = now + backoff(s.failures);
-                    (self.log)(format!("{} could not be started: {e}", s.spec.name));
+                    s.quick += 1;
+                    let pause = if s.quick >= MAX_QUICK {
+                        SLOW_RETRY
+                    } else {
+                        backoff(s.failures)
+                    };
+                    s.next_start = now + pause;
+                    let what = if s.quick >= MAX_QUICK {
+                        "stopped: child.crash_loop: "
+                    } else {
+                        ""
+                    };
+                    (self.log)(format!(
+                        "{what}{} could not be started: {e}; next try in {} s; next: check the \
+                         start command of the container",
+                        s.spec.name,
+                        pause.as_secs()
+                    ));
                 }
             }
         }
@@ -127,11 +150,13 @@ impl Supervisor {
         }
         s.quick = if ran < QUICK { s.quick + 1 } else { 0 };
         if s.quick >= MAX_QUICK {
-            s.stopped = true;
+            s.next_start = now + SLOW_RETRY;
             (self.log)(format!(
-                "stopped: child.crash_loop: {} ended {MAX_QUICK} times right after its start \
-                 ({exit:?}); next: read its last lines, fix the cause, restart the container",
-                s.spec.name
+                "stopped: child.crash_loop: {} ended {} times right after its start ({exit:?}); \
+                 next try in {} s; next: read its last lines and fix the cause",
+                s.spec.name,
+                s.quick,
+                SLOW_RETRY.as_secs()
             ));
             return true;
         }
@@ -146,6 +171,22 @@ impl Supervisor {
             backoff(s.failures).as_secs()
         ));
         true
+    }
+
+    /// Reports children stopped for good again, every [`REMIND`].
+    pub fn remind(&mut self, now: Instant) {
+        for s in &mut self.slots {
+            if s.stopped && s.reminded.is_none_or(|t| now.duration_since(t) >= REMIND) {
+                if s.reminded.is_some() {
+                    (self.log)(format!(
+                        "stopped: {} is still stopped after reporting a case (exit 4); \
+                         see its last line; restart the container when it is resolved",
+                        s.spec.name
+                    ));
+                }
+                s.reminded = Some(now);
+            }
+        }
     }
 
     /// Collects every ended process: the children are noted, other orphans just reaped.

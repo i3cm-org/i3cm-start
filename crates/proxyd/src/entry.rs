@@ -9,12 +9,34 @@ use crate::{start, Config, CONTROLLER_UID, MAX_ADMIN_CONNECTIONS, MAX_CTL_CONNEC
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Exit code of a case a person has to decide: PID 1 does not restart the proxy then.
+pub const EXIT_STOPPED: i32 = 4;
+
+/// Codes after which a restart cannot help: the state on the volume needs a person.
+// ASSUMPTION: besides the named cases `state.unknown_format` and `state.bad_permissions`,
+// an unreadable state file (`state.invalid`) also waits for a person; nothing is overwritten.
+pub const STOPPING_CODES: &[&str] = &[
+    "state.unknown_format",
+    "state.bad_permissions",
+    "state.invalid",
+];
+
+/// The exit code for a failure message of the form `<code>: <detail>`.
+pub fn exit_code_for(msg: &str) -> i32 {
+    let code = msg.split(':').next().unwrap_or("");
+    if STOPPING_CODES.contains(&code) {
+        EXIT_STOPPED
+    } else {
+        1
+    }
+}
+
 fn fail(msg: &str) -> ! {
     eprintln!(
         "proxy: {}",
         serde_json::json!({"event": "stopped", "detail": msg})
     );
-    std::process::exit(1)
+    std::process::exit(exit_code_for(msg))
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -65,4 +87,22 @@ pub fn run(path: &str) -> ! {
     let running = start(cfg).unwrap_or_else(|e| fail(&e));
     let ended = running.wait();
     fail(&format!("thread {ended} ended"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_code_for;
+
+    #[test]
+    fn named_cases_end_with_4() {
+        assert_eq!(
+            exit_code_for("state.unknown_format: latch.json: unknown format"),
+            4
+        );
+        assert_eq!(exit_code_for("state.bad_permissions: proxy: mode"), 4);
+        assert_eq!(exit_code_for("state.invalid: latch.json: broken"), 4);
+        assert_eq!(exit_code_for("proxy.sock: address in use"), 1);
+        assert_eq!(exit_code_for("/etc/hostname: missing"), 1);
+        assert_eq!(exit_code_for("state.write: disk full"), 1);
+    }
 }

@@ -131,7 +131,8 @@ fn pid1_behaviour() {
         .any(|l| l.contains("controld did not end")));
 
     // A child reporting a case (exit 4) is not restarted; one that ends right after its
-    // start three times in a row is not restarted either.
+    // start three times in a row is reported as `child.crash_loop` and tried again only
+    // every minute.
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let l2 = log.clone();
     let mut sup = Supervisor::new(
@@ -148,7 +149,7 @@ fn pid1_behaviour() {
         Box::new(move |line| l2.lock().unwrap().push(line)),
     );
     let mut t = Instant::now();
-    for _ in 0..4 {
+    let round = |sup: &mut Supervisor, t: Instant| {
         sup.start_due(t);
         let until = Instant::now() + Duration::from_secs(5);
         while (sup.pid_of("case").is_some() || sup.pid_of("loop").is_some())
@@ -157,9 +158,21 @@ fn pid1_behaviour() {
             std::thread::sleep(Duration::from_millis(10));
             sup.reap(t + Duration::from_millis(100));
         }
-        t += Duration::from_secs(120);
+    };
+    for _ in 0..3 {
+        round(&mut sup, t);
+        t += Duration::from_secs(10);
     }
-    assert!(sup.is_stopped("case") && sup.is_stopped("loop"));
+    assert!(sup.is_stopped("case") && !sup.is_stopped("loop"));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("child.crash_loop")));
+    // Within the minute nothing starts; after it, the next try.
+    sup.start_due(t);
+    assert!(sup.pid_of("loop").is_none());
+    round(&mut sup, t + Duration::from_secs(61));
     let log = log.lock().unwrap();
     assert_eq!(
         log.iter().filter(|l| l.starts_with("case started")).count(),
@@ -167,7 +180,6 @@ fn pid1_behaviour() {
     );
     assert_eq!(
         log.iter().filter(|l| l.starts_with("loop started")).count(),
-        3
+        4
     );
-    assert!(log.iter().any(|l| l.contains("child.crash_loop")));
 }
