@@ -1199,17 +1199,42 @@ fn after_a_writer_gave_up_the_gate_runs_empty_and_reset_calls_still_wait() {
     assert!(t.elapsed() < Duration::from_millis(250));
     assert!(r.proxy.latch().reset.is_some());
     // In the window a stop passes the window without t or with t of at most 10, not with 30.
-    for (target, in_window) in [
-        ("/v1.44/containers/abc/stop", false),
-        ("/v1.44/containers/abc/stop?t=10", false),
-        ("/v1.44/containers/abc/stop?t=30", true),
-        ("/v1.44/containers/abc/stop?t=x", true),
+    // The window reads the query decoded, as the policy and the runtime do.
+    for (query, in_window) in [
+        ("", false),
+        ("?t=10", false),
+        ("?t=%31%30", false),
+        ("?%74=5", false),
+        ("?t=30", true),
+        ("?t=x", true),
+        ("?%74=600", true),
+        ("?t=%36%30%30", true),
+        ("?t=+600", true),
+        ("?t=%2B5", true),
+        ("?t=", true),
+        ("?T=5", true),
+        ("?%54=600", true),
+        ("?t=5&x=1", true),
     ] {
-        let (s, v) = send(&sock, "POST", target, b"");
+        let target = format!("/v1.44/containers/abc/stop{query}");
+        let (s, v) = send(&sock, "POST", &target, b"");
         assert_eq!(
             v["code"].as_str() == Some("reset.in_progress"),
             in_window,
             "{target}: {s} {v}"
+        );
+    }
+    // A key given twice, also once encoded, never reaches the runtime.
+    for query in ["?t=5&t=5", "?t=5&%74=600", "?t=%zz"] {
+        let target = format!("/v1.44/containers/abc/stop{query}");
+        let (s, v) = send(&sock, "POST", &target, b"");
+        assert!((400..500).contains(&s), "{target}: {s} {v}");
+        assert!(
+            !e.runtime
+                .all()
+                .iter()
+                .any(|r| r.path().ends_with("/stop") && r.target.contains("600")),
+            "{target}"
         );
     }
     assert_eq!(send(&admin, "POST", "/admin/reset-abort", id).0, 200);

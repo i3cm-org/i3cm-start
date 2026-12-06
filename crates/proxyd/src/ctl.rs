@@ -335,10 +335,10 @@ impl Proxy {
     }
 }
 
-/// The answer to every changing call while a reset-state is begun.
 /// Longest `t` of a stop in the window of a reset, seconds.
 pub const WINDOW_MAX_STOP: u64 = 10;
 
+/// The answer to every changing call while a reset-state is begun.
 fn window_answer() -> Answer {
     Answer::deny(
         409,
@@ -360,15 +360,17 @@ impl Proxy {
                 // In the window a stop is taken only with `t` of at most 10 s, or without `t`
                 // (the runtime's own 10 s then, the templates set no StopTimeout): every
                 // holder of the gate is done within the wait of reset-abort and reset-done.
-                let short = head
-                    .target
-                    .split_once('?')
-                    .map(|(_, q)| {
-                        q.split('&')
-                            .filter_map(|kv| kv.strip_prefix("t="))
-                            .all(|t| t.parse::<u64>().is_ok_and(|t| t <= WINDOW_MAX_STOP))
-                    })
-                    .unwrap_or(true);
+                // Judged on the decoded query, as the policy and the runtime read it: no key,
+                // or exactly `t` with a plain number; a query the policy refuses never passes.
+                let short =
+                    parse_query(head.target.split_once('?').map(|(_, q)| q)).is_ok_and(|q| {
+                        q.iter().all(|(k, v)| {
+                            k == "t"
+                                && !v.is_empty()
+                                && v.bytes().all(|c| c.is_ascii_digit())
+                                && v.parse::<u64>().is_ok_and(|t| t <= WINDOW_MAX_STOP)
+                        })
+                    });
                 if path.starts_with("/v1.44/")
                     && segs.len() == 3
                     && segs[0] == "containers"
