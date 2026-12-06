@@ -769,7 +769,17 @@ impl Ctl {
             self.yaml = Some(y);
         }
         // The own image.
-        let me = self.proxy.own_image()?;
+        // The proxy may not identify the own container (no image id that is a digest, the
+        // runtime socket mounted elsewhere): then the image cannot be checked, which is the
+        // same case as "unverifiable", not a failure of the stage.
+        let me = match self.proxy.own_image() {
+            Ok(v) => v,
+            Err(e) if e.code() != "runtime.unreachable" => {
+                eprintln!("controller: GET /i3cm/self: {}", e.detail());
+                serde_json::json!({ "listed": "unverifiable" })
+            }
+            Err(e) => return Err(e),
+        };
         let listed = me["listed"].as_str().unwrap_or("unverifiable");
         let (code, text) = match listed {
             "yes" => ("", ""),

@@ -23,4 +23,5 @@ trustcheck = { path = "../trustcheck" }
 tuf = { path = "../tuf" }
 
 [dev-dependencies]
+proxyd = { path = "../proxyd" }
 trustcheck = { path = "../trustcheck", features = ["testing"] }

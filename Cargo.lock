@@ -85,6 +85,7 @@ dependencies = [
  "cosign",
  "libc",
  "policy",
+ "proxyd",
  "serde",
  "serde_json",
  "sha2 0.10.9",

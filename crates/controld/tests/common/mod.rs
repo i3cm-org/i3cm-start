@@ -298,6 +298,8 @@ pub struct World {
     pub syncing: u32,
     /// Creating a container of this name fails once (500).
     pub fail_create: BTreeSet<String>,
+    /// Every request that reached the runtime behind the real proxy: method, target, body.
+    pub runtime_requests: Vec<(String, String, Vec<u8>)>,
     /// One-shot exit codes by first argument (default 0).
     pub exit_by_cmd: BTreeMap<String, i64>,
     /// Names that are taken by objects of another instance.
@@ -825,6 +827,105 @@ pub struct Fakes {
     pub sources: Arc<TestSources>,
     pub kernel_addr: String,
     pub out: Out,
+    /// The real proxy, when the test runs against it.
+    pub proxyd: Option<proxyd::Running>,
+}
+
+/// The id of the container of i3cm-start in the fake runtime.
+pub const OWN_ID: &str = "c0ffee000000000000000000000000000000000000000000000000000000beef";
+
+/// The fake runtime as the real proxy sees it on its runtime socket: what the policy would
+/// pass is answered by the same fake world; the proxy's own reads (its own container,
+/// network and volume inspection) are added here. Every request is recorded.
+fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    w.runtime_requests
+        .push((method.to_string(), target.to_string(), body.to_vec()));
+    let path = target.split('?').next().unwrap_or("");
+    let p = path.trim_start_matches("/v1.44");
+    match (method, p) {
+        ("GET", "/info") => return ok(json!({"SecurityOptions": ["name=rootless"]})),
+        ("GET", "/images/json") => return ok(json!([])),
+        ("GET", "/containers/json") => {
+            let v: Vec<Value> = w
+                .view
+                .containers
+                .iter()
+                .map(|c| {
+                    json!({"Id": c.id, "Names": [format!("/{}", c.name)], "Created": now(),
+                       "State": w.boxes[&c.id].status, "Labels": c.labels,
+                       "Mounts": [], "NetworkSettings": {"Networks": {}}})
+                })
+                .collect();
+            return ok(json!(v));
+        }
+        ("GET", "/networks") => {
+            let v: Vec<Value> = w
+                .view
+                .networks
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    json!({"Id": n.id, "Name": n.name, "Labels": n.labels,
+                    "Internal": n.internal,
+                    "IPAM": {"Config": [{"Subnet": format!("10.89.{i}.0/24"),
+                                         "Gateway": format!("10.89.{i}.1")}]}})
+                })
+                .collect();
+            return ok(json!(v));
+        }
+        _ => {}
+    }
+    if method == "GET" && p == format!("/containers/{OWN_ID}/json") {
+        return ok(json!({
+            "Id": OWN_ID, "Name": "/i3cm-start", "Image": format!("sha256:{}", "a".repeat(64)),
+            "Mounts": [{"Type": "bind", "Destination": "/run/i3cm/runtime.sock"}],
+            "NetworkSettings": {"Networks": {}}
+        }));
+    }
+    if method == "GET" && p == format!("/images/sha256:{}/json", "a".repeat(64)) {
+        return ok(json!({"Id": format!("sha256:{}", "a".repeat(64)), "RepoDigests": []}));
+    }
+    if method == "POST" && p.starts_with("/networks/") && p.ends_with("/connect") {
+        return (200, vec![]);
+    }
+    if method == "GET" && p.starts_with("/volumes/") {
+        let name = p.trim_start_matches("/volumes/");
+        return match w.view.volumes.iter().find(|v| v.name == name) {
+            Some(v) => ok(json!({"Name": v.name, "Labels": v.labels})),
+            None => (404, br#"{"message":"no such volume"}"#.to_vec()),
+        };
+    }
+    runtime(w, method, target, body)
+}
+
+fn serve_runtime(world: Shared, sock: &Path) {
+    let l = UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let world = world.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Some(req) = read_req(&mut r) else { return };
+                let (status, body) = {
+                    let mut w = world.lock().unwrap();
+                    raw_runtime(&mut w, &req.method, &req.target, &req.body)
+                };
+                let mut s: UnixStream = s;
+                write_resp(&mut s, status, &body);
+            });
+        }
+    });
+}
+
+struct NoLog;
+impl std::io::Write for NoLog {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 static N: AtomicU32 = AtomicU32::new(0);
@@ -967,6 +1068,15 @@ impl Fakes {
     }
 
     pub fn with_files(tag: &str, files: BTreeMap<String, Vec<u8>>) -> Fakes {
+        Fakes::build(tag, files, false)
+    }
+
+    /// The fakes with the real proxy between the controller and the fake runtime.
+    pub fn with_real_proxy(tag: &str) -> Fakes {
+        Fakes::build(tag, org_files(), true)
+    }
+
+    fn build(tag: &str, files: BTreeMap<String, Vec<u8>>, real: bool) -> Fakes {
         let dir = temp_dir(tag);
         for d in ["run", "state", "trust"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -1024,6 +1134,7 @@ impl Fakes {
             tokens: vec![],
             syncing: 0,
             fail_create: BTreeSet::new(),
+            runtime_requests: vec![],
             installed: vec![],
             invites: 0,
             kernel_cli: vec![],
@@ -1037,7 +1148,61 @@ impl Fakes {
             foreign_names: BTreeSet::new(),
             next: 0,
         }));
-        serve_proxy(world.clone(), &dir.join("run/proxy.sock"));
+        let proxyd = if real {
+            // The real proxy starts on its first start, as PID 1 would hand it over (the
+            // world's own copy of the proxy state only filters what the runtime lists).
+            let state_dir = dir.join("state/proxy");
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(&state_dir)
+                    .unwrap();
+            }
+            serve_runtime(world.clone(), &dir.join("runtime.sock"));
+            let me = std::fs::metadata("/proc/self").map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.uid()
+            });
+            let me = me.unwrap();
+            let cfg = proxyd::Config {
+                state_dir,
+                run_dir: dir.join("run"),
+                runtime_socket: dir.join("runtime.sock"),
+                controller_gid: None,
+                controller_uid: me,
+                admin_uid: me,
+                owner_uid: me,
+                builtin_org_root: repo.root.clone(),
+                builtin_registries: vec!["ghcr.io/i3cm-org/".into(), "docker.io/library/".into()],
+                builtin_module_keys: vec!["5a".repeat(32)],
+                first_start: proxyd::FirstStart {
+                    instance: "i3cm".into(),
+                    mode: vec!["solo".into()],
+                    development: true,
+                    port: 8090,
+                    http_port: 80,
+                    https_port: 443,
+                    public_name: None,
+                    behind_proxy: false,
+                },
+                own_container: OWN_ID.into(),
+                socket_mount: "/run/i3cm/runtime.sock".into(),
+                avoid_subnets: vec![],
+                block_limit: Some(16),
+                clock: Arc::new(now),
+                highest_time_interval: Duration::from_secs(3600),
+                request_deadline: Duration::from_secs(10),
+                max_ctl_connections: 64,
+                max_admin_connections: 8,
+                log: Arc::new(Mutex::new(Box::new(NoLog))),
+            };
+            Some(proxyd::start(cfg).unwrap())
+        } else {
+            serve_proxy(world.clone(), &dir.join("run/proxy.sock"));
+            None
+        };
         let kernel_addr = serve_kernel(world.clone());
         let mut downloads = BTreeMap::new();
         downloads.insert(
@@ -1060,6 +1225,7 @@ impl Fakes {
             sources,
             kernel_addr,
             out: Out::memory(),
+            proxyd,
         };
         f.write_args(start_args(Some("solo")));
         f
