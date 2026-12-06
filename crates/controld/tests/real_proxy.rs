@@ -818,3 +818,258 @@ fn the_reconcile_starts_nothing_before_s1() {
     assert!(pass.created.is_empty() && pass.started.is_empty());
     assert_eq!(runtime_changes(&f).len(), before);
 }
+
+/// A call at the controller socket with a body; status and JSON answer.
+fn proxy_send(
+    f: &Fakes,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    ctype: &str,
+) -> (u16, serde_json::Value) {
+    use controld::http::{self, Endpoint, Request};
+    let r = http::send(
+        &Endpoint::Unix(f.dir.join("run").join(proxyd::PROXY_SOCKET)),
+        &Request::new(method, target)
+            .header("Content-Type", ctype)
+            .body(body)
+            .timeout(std::time::Duration::from_secs(20)),
+    )
+    .unwrap();
+    (r.status, r.json().unwrap_or(serde_json::Value::Null))
+}
+
+#[test]
+fn w1_closing_starting_and_deleting_at_once_exclude_each_other() {
+    use policy::commands::DbCommand;
+    use policy::template::VolumeChoice;
+    let f = Fakes::with_real_proxy("w1-parallel");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    f.w().db_cli_keeps_running = true;
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let labels = controld::runtime::basis_labels("i3cm", "");
+    let helper = |c: &Ctl, volume: &str| {
+        let mut free = c.with_base(|b| b.db_cli(DbCommand::Dump)).unwrap();
+        free.volumes = vec![VolumeChoice {
+            source: volume.into(),
+            target: policy::commands::BACKUP_DIR.into(),
+        }];
+        c.render(&free).unwrap()
+    };
+    let manifest = policy::archive::build_archive(
+        policy::archive::BACKUP_MANIFEST,
+        0o444,
+        policy::template::POSTGRES_UID,
+        policy::template::POSTGRES_UID,
+        br#"{"format":1,"complete":true}"#,
+    );
+    let put = |n: &str| {
+        proxy_send(
+            &f,
+            "PUT",
+            &format!("/v1.44/containers/{n}/archive?path=/backup"),
+            &manifest,
+            "application/x-tar",
+        )
+    };
+    let mut seen = std::collections::BTreeMap::<String, u32>::new();
+    for i in 0..150i64 {
+        let vol = format!(
+            "i3cm-backup-{}",
+            controld::backup::stamp(now() - 4000 + i * 2)
+        );
+        c.proxy.volume_create(&vol, &labels).unwrap();
+        let names: Vec<String> = (0..3)
+            .map(|k| format!("i3cm-basis-db-cli-{:08x}", 0x1000 + i * 4 + k))
+            .collect();
+        for n in &names {
+            c.proxy.create(n, &helper(&c, &vol)).unwrap();
+        }
+        // Every fourth round the open volume is deleted at the same time.
+        let delete = i % 4 == 3;
+        let gate = std::sync::Barrier::new(if delete { 4 } else { 3 });
+        let (start, p1, p2, del) = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                gate.wait();
+                proxy_send(
+                    &f,
+                    "POST",
+                    &format!("/v1.44/containers/{}/start", names[0]),
+                    b"",
+                    "application/json",
+                )
+            });
+            let b = s.spawn(|| {
+                gate.wait();
+                put(&names[1])
+            });
+            let d = s.spawn(|| {
+                gate.wait();
+                put(&names[2])
+            });
+            let e = delete.then(|| {
+                s.spawn(|| {
+                    gate.wait();
+                    proxy_send(&f, "DELETE", &format!("/v1.44/volumes/{vol}"), b"", "")
+                })
+            });
+            (
+                a.join().unwrap(),
+                b.join().unwrap(),
+                d.join().unwrap(),
+                e.map(|e| e.join().unwrap()),
+            )
+        });
+        let started = start.0 == 204;
+        let closed = [&p1, &p2].iter().filter(|r| r.0 == 200).count();
+        let deleted = del.as_ref().is_some_and(|d| d.0 == 204);
+        let wins = started as usize + closed + deleted as usize;
+        let what = format!(
+            "start {} {} | put {} {} | put {} {} | delete {:?}",
+            start.0,
+            start.1["code"],
+            p1.0,
+            p1.1["code"],
+            p2.0,
+            p2.1["code"],
+            del.as_ref().map(|d| (d.0, d.1["code"].clone()))
+        );
+        assert!(closed <= 1, "two closes: {what}");
+        // A delete may come after a start won (the volume is still open): only a close
+        // excludes both others.
+        assert!(!(closed == 1 && (started || deleted)), "{what}");
+        assert!(wins >= 1, "nothing won: {what}");
+        let l = proxy.latch();
+        if closed == 1 {
+            assert!(
+                l.backup_open.is_none() && l.backup_closed_up_to == vol,
+                "{what}"
+            );
+        }
+        if deleted {
+            assert!(
+                l.backup_open.is_none() && l.backup_closed_up_to != vol,
+                "{what}"
+            );
+        }
+        *seen
+            .entry(format!("start={started} closed={closed} deleted={deleted}"))
+            .or_default() += 1;
+        // Clean up: the writer ends; a backup still open is closed.
+        let wid = f.w().view.container(&names[0]).unwrap().id.clone();
+        f.w().boxes.get_mut(&wid).unwrap().status = "exited".into();
+        if proxy.latch().backup_open.is_some() {
+            let n = format!("i3cm-basis-db-cli-{:08x}", 0x1000 + i * 4 + 3);
+            c.proxy.create(&n, &helper(&c, &vol)).unwrap();
+            c.proxy
+                .put_archive(&n, policy::commands::BACKUP_DIR, &manifest)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let all = f.w().view.containers.clone();
+        for x in all
+            .iter()
+            .filter(|x| x.name.starts_with("i3cm-basis-db-cli-"))
+        {
+            let _ = c.proxy.remove(&x.name);
+        }
+    }
+    eprintln!("{seen:?}");
+}
+
+#[test]
+fn the_begin_of_a_reset_and_changing_calls_at_once_never_overlap() {
+    let f = Fakes::with_real_proxy("window-parallel");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let data = ["i3cm_pgdata", "i3cm_modules", "i3cm_data"];
+    let bodies: Vec<String> = data
+        .iter()
+        .map(|n| {
+            serde_json::json!({"Name": n, "Labels": controld::runtime::basis_labels("i3cm", "")})
+                .to_string()
+        })
+        .collect();
+    let mut seen = std::collections::BTreeMap::<String, u32>::new();
+    for round in 0..40 {
+        f.w()
+            .view
+            .volumes
+            .retain(|v| !data.contains(&v.name.as_str()));
+        let id = format!("{round:032x}");
+        let gate = std::sync::Barrier::new(1 + bodies.len());
+        let (r2, creates) = std::thread::scope(|s| {
+            let r = s.spawn(|| {
+                gate.wait();
+                admin_call(&f, "/admin/reset-state", &serde_json::json!({ "id": id }))
+            });
+            let cs: Vec<_> = bodies
+                .iter()
+                .map(|b| {
+                    let gate = &gate;
+                    let f = &f;
+                    s.spawn(move || {
+                        gate.wait();
+                        proxy_send(
+                            f,
+                            "POST",
+                            "/v1.44/volumes/create",
+                            b.as_bytes(),
+                            "application/json",
+                        )
+                    })
+                })
+                .collect();
+            (
+                r.join().unwrap(),
+                cs.into_iter()
+                    .map(|c| c.join().unwrap())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let created = creates.iter().filter(|c| c.0 == 201).count();
+        let what = format!(
+            "R2 {} {} | creates {:?}",
+            r2.0,
+            r2.1["code"],
+            creates
+                .iter()
+                .map(|c| (c.0, c.1["code"].clone()))
+                .collect::<Vec<_>>()
+        );
+        if r2.0 == 200 {
+            // Recorded: no create got through, before or after.
+            assert_eq!(created, 0, "{what}");
+            assert!(
+                f.w()
+                    .view
+                    .volumes
+                    .iter()
+                    .all(|v| !data.contains(&v.name.as_str())),
+                "{what}"
+            );
+            assert!(
+                creates.iter().all(|c| c.1["code"] == "reset.in_progress"),
+                "{what}"
+            );
+            assert_eq!(
+                admin_call(&f, "/admin/reset-abort", &serde_json::json!({ "id": id })).0,
+                200
+            );
+        } else {
+            assert_eq!(
+                (r2.0, r2.1["code"].as_str()),
+                (403, Some("reset.data_present")),
+                "{what}"
+            );
+            assert!(created >= 1, "{what}");
+            assert!(proxy.latch().reset.is_none(), "{what}");
+        }
+        assert!(proxy.latch().ready, "{what}");
+        *seen
+            .entry(format!("R2 {} created {created}", r2.0))
+            .or_default() += 1;
+    }
+    eprintln!("{seen:?}");
+}

@@ -1526,3 +1526,63 @@ fn x24_commits_straight_at_the_command_socket_change_nothing() {
     assert!(proxy.trust().lists.contains_key("acme"));
     assert!(f.ctl("trust/lists/acme").exists());
 }
+
+#[test]
+fn two_reset_calls_at_once_take_turns_at_the_lock() {
+    let mut seen = std::collections::BTreeMap::<String, u32>::new();
+    for round in 0..12 {
+        let (f, shared, _) = started(&format!("reset-lock-{round}"));
+        halt_without_data(&f, &shared);
+        let second = if round % 2 == 0 {
+            req("reset-state", &[("--confirm", "")])
+        } else {
+            req("reset-state", &[("--abort", "")])
+        };
+        let gate = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let x = s.spawn(|| {
+                let mut h = host(&f, &shared, b"");
+                h.restart_with = Some(restarted_controller);
+                gate.wait();
+                controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]))
+            });
+            let y = s.spawn(|| {
+                let mut h = host(&f, &shared, b"");
+                h.restart_with = Some(restarted_controller);
+                gate.wait();
+                controld::hostcmd::run(&h, &second)
+            });
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        let l = f.proxyd.as_ref().unwrap().proxy.latch();
+        let (discarded, unused) =
+            controld::reset::set_aside_names(&f.dir.join("state").join("ctl"));
+        let what = format!(
+            "{:?} {:?} | {:?} {:?} | ready={} reset={} discarded={} unused={}",
+            a.code,
+            a.id,
+            b.code,
+            b.id,
+            l.ready,
+            l.reset.is_some(),
+            discarded.len(),
+            unused.len()
+        );
+        // Never both inside, never a broken half: no reset left at the proxy, at most one
+        // directory set aside, nothing moved to ctl.unused-….
+        assert!(a.code != 1 && b.code != 1, "{what}");
+        assert!(!(a.code == 5 && b.code == 5), "{what}");
+        assert!(
+            l.reset.is_none() && discarded.len() <= 1 && unused.is_empty(),
+            "{what}"
+        );
+        // A confirm that ran set the state aside; otherwise nothing changed.
+        let confirmed = (a.code == 0) || (round % 2 == 0 && b.code == 0);
+        assert_eq!(confirmed, discarded.len() == 1, "{what}");
+        assert_eq!(confirmed, !l.ready, "{what}");
+        *seen
+            .entry(format!("{} {:?} | {} {:?}", a.code, a.id, b.code, b.id))
+            .or_default() += 1;
+    }
+    eprintln!("{seen:?}");
+}

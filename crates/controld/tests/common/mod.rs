@@ -310,6 +310,8 @@ pub struct World {
     pub db_cli: Vec<Vec<String>>,
     /// The runtime refuses to delete volumes (in use).
     pub volume_in_use: bool,
+    /// A started db-cli helper keeps running (a writer of a backup).
+    pub db_cli_keeps_running: bool,
     /// The runtime fails to start the kernel.
     pub kernel_start_fails: bool,
     pub trust_updates: u32,
@@ -668,6 +670,9 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                 return (304, vec![]);
             }
             match role {
+                Role::DbCli if w.db_cli_keeps_running => {
+                    w.boxes.get_mut(&cid).unwrap().status = "running".into();
+                }
                 Role::KernelCli | Role::DbCli => {
                     let cmd = b.spec.cmd.clone().unwrap_or_default();
                     let env = b.spec.env.clone().unwrap_or_default();
@@ -1281,6 +1286,7 @@ impl Fakes {
             kernel_cli: vec![],
             db_cli: vec![],
             volume_in_use: false,
+            db_cli_keeps_running: false,
             kernel_start_fails: false,
             trust_updates: 0,
             release: None,
