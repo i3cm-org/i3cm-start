@@ -198,14 +198,10 @@ where
 {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(path);
-    // The socket is created with mode 0600 (no window with wider rights), whatever umask
-    // the process has.
-    // SAFETY: umask has no preconditions; the old mask is put back right after the bind.
-    let old = unsafe { libc::umask(0o177) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(old) };
-    let l = bound?;
+    // The socket lies in a directory of mode 0700 of the controller, so the moment between
+    // bind and chmod gives nobody else access. The umask is not changed: it belongs to the
+    // whole process, and other threads create files and directories at the same time.
+    let l = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let handle = std::sync::Arc::new(handle);
     let slots = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
