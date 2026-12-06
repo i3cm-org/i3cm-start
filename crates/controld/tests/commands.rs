@@ -225,7 +225,7 @@ fn changing_commands_wait_for_the_start_and_unknown_ones_are_not_implemented() {
 fn commands_travel_over_the_socket() {
     let f = Fakes::new("cmd-sock");
     let s = shared(&f, true);
-    let sock = f.dir.join("run/ctl.sock");
+    let sock = f.config().paths.ctl_socket();
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
     controld::ctlsock::serve(&sock, vec![me], move |r| s.handle(r)).unwrap();

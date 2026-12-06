@@ -66,13 +66,20 @@ pub fn main(cfg: Config) -> i32 {
     };
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
-    if let Err(e) = ctlsock::serve(&cfg.paths.ctl_socket(), vec![me, 0], move |r| {
-        shared.handle(r)
-    }) {
-        out.notice(
-            "ctl.socket",
-            &format!("the command socket is not available: {e}"),
+    // Only the controller's own user: the `exec` side takes it before it connects.
+    if let Err(e) = ctlsock::serve(&cfg.paths.ctl_socket(), vec![me], move |r| shared.handle(r)) {
+        // Without the command socket no person could reach the controller: the directory
+        // PID 1 prepares for it does not have the documented owner or mode.
+        let stop = Stop::halt(
+            "state.bad_permissions",
+            format!(
+                "cannot bind the command socket {}: {e}",
+                cfg.paths.ctl_socket().display()
+            ),
+            "restore owner 10001 and mode 0700 of the directory of the command socket",
         );
+        report(&out, &stop);
+        return stop::EXIT_STOPPED;
     }
     loop {
         let r = lock(&ctl).run();

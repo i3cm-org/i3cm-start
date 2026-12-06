@@ -26,6 +26,8 @@ pub struct Layout {
     pub proxy: PathBuf,
     /// Sockets and the settings file of the proxy (tmpfs).
     pub run_dir: PathBuf,
+    /// The controller's directory for its command socket (below `run_dir`).
+    pub run_ctl: PathBuf,
     /// The settings file of the proxy.
     pub settings: PathBuf,
     /// Trust anchors built into the image.
@@ -44,6 +46,7 @@ impl Layout {
             ctl: "/var/lib/i3cm-start/ctl".into(),
             proxy: "/var/lib/i3cm-start/proxy".into(),
             run_dir: "/run/i3cm".into(),
+            run_ctl: controld::config::Paths::container().ctl_socket_dir(),
             settings: proxyd::settings::SETTINGS_PATH.into(),
             trust_dir: "/i3cm/trust".into(),
             runtime_sockets: RUNTIME_SOCKETS.iter().map(PathBuf::from).collect(),
@@ -60,6 +63,7 @@ impl Layout {
             proxy: root.join("proxy"),
             state_root: root,
             settings: run.join("proxyd.json"),
+            run_ctl: run.join(controld::config::CTL_SOCKET_DIR),
             run_dir: run.clone(),
             trust_dir: base.join("trust"),
             runtime_sockets: vec![run.join("runtime.sock")],
@@ -110,6 +114,7 @@ pub fn dir_rules(l: &Layout, root_uid: u32, controller: (u32, u32)) -> Vec<DirRu
         r(&l.ctl, controller.0, controller.1, 0o700),
         r(&l.proxy, root_uid, root_uid, 0o700),
         r(&l.run_dir, root_uid, root_uid, 0o755),
+        r(&l.run_ctl, controller.0, controller.1, 0o700),
     ]
 }
 
@@ -215,25 +220,34 @@ pub fn prepare_dirs(
         check_volume(&l.state_root, &read_mountinfo())?;
     }
     let rules = dir_rules(l, root_uid, controller);
-    let root_mode = rules[0].mode;
-    // A crash while a directory was created for another user leaves the root at 1733:
+    // A crash while a directory was created for another user leaves its parent at 1733:
     // our own state, so it is put back.
-    if let Ok(m) = fs::symlink_metadata(&l.state_root) {
+    for parent in rules.iter().filter(|r| r.uid == root_uid) {
+        let Ok(m) = fs::symlink_metadata(&parent.path) else {
+            continue;
+        };
         if m.is_dir() && m.uid() == root_uid && m.mode() & 0o7777 == OPEN_MODE {
-            fs::set_permissions(&l.state_root, fs::Permissions::from_mode(root_mode)).map_err(
-                |e| Halt {
+            let mode = parent.mode;
+            fs::set_permissions(&parent.path, fs::Permissions::from_mode(mode)).map_err(|e| {
+                Halt {
                     code: "state.bad_permissions",
-                    detail: format!("{}: {e}", l.state_root.display()),
+                    detail: format!("{}: {e}", parent.path.display()),
                     next: "restore owner and mode as documented",
-                },
-            )?;
+                }
+            })?;
             notes.push(format!(
-                "{} was left at mode 1733 by an interrupted start; set back to {root_mode:o}",
-                l.state_root.display()
+                "{} was left at mode 1733 by an interrupted start; set back to {mode:o}",
+                parent.path.display()
             ));
         }
     }
     for rule in &rules {
+        // The parent gets its fixed mode back after a directory was created for another
+        // user in it.
+        let parent_mode = rules
+            .iter()
+            .find(|p| Some(p.path.as_path()) == rule.path.parent())
+            .map_or(0o755, |p| p.mode);
         // The image carries `ctl/` for its copy into a fresh named volume. Should a runtime
         // copy it without its owner, an empty directory owned by PID 1 is left there: that
         // one is taken away and created again for its owner.
@@ -246,7 +260,7 @@ pub fn prepare_dirs(
             ));
         }
         if !check_dir(rule)? {
-            if let Err(e) = create_dir(rule, crate::sys::euid(), root_mode) {
+            if let Err(e) = create_dir(rule, crate::sys::euid(), parent_mode) {
                 return halt(
                     "state.bad_permissions",
                     format!("cannot create {}: {e}", rule.path.display()),
@@ -464,6 +478,62 @@ mod tests {
             mode: 0o700,
         };
         assert_eq!(check_dir(&r).unwrap_err().code, "state.bad_permissions");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_controller_can_bind_its_command_socket() {
+        // The rules in the container: the directory the controller binds its socket in is
+        // its own, and every directory above it lets it pass.
+        let l = Layout::container();
+        let paths = controld::config::Paths::container();
+        assert_eq!(paths.run, l.run_dir);
+        let sock = paths.ctl_socket();
+        let rules = dir_rules(&l, 0, (CONTROLLER_UID, CONTROLLER_GID));
+        let dir = rules
+            .iter()
+            .find(|r| Some(r.path.as_path()) == sock.parent())
+            .expect("a rule for the directory of the command socket");
+        assert_eq!((dir.uid, dir.gid), (CONTROLLER_UID, CONTROLLER_GID));
+        assert_eq!(dir.mode & 0o300, 0o300, "the owner can write and pass");
+        assert_eq!(dir.mode & 0o077, 0, "nobody else gets in");
+        let mut up = dir.path.parent();
+        while let Some(p) = up {
+            if let Some(r) = rules.iter().find(|r| r.path == p) {
+                assert!(
+                    r.uid == CONTROLLER_UID || r.mode & 0o001 != 0,
+                    "{} must let the controller pass",
+                    p.display()
+                );
+                // `/run/i3cm` itself stays closed for writing by anyone but PID 1.
+                assert_eq!(r.mode & 0o022, 0, "{}", p.display());
+            }
+            up = p.parent();
+        }
+        assert_eq!(
+            crate::commands::ctl_socket(),
+            sock,
+            "the exec side calls the same path"
+        );
+        // And in a directory tree prepared by the same rules, a bind works.
+        let base = temp_dir("ctlsock");
+        let l = Layout::below(&base);
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.state_root)
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.run_dir)
+            .unwrap();
+        prepare_dirs(&l, me().0, me()).unwrap();
+        let paths = controld::config::Paths {
+            run: l.run_dir.clone(),
+            state: l.state_root.clone(),
+            trust: l.trust_dir.clone(),
+        };
+        assert_eq!(paths.ctl_socket_dir(), l.run_ctl);
+        let _s = UnixListener::bind(paths.ctl_socket()).unwrap();
         fs::remove_dir_all(&base).unwrap();
     }
 

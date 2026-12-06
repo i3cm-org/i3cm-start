@@ -1,4 +1,4 @@
-//! The command socket `/run/i3cm/ctl.sock` (owner 10001, mode 0600): the `exec` side of
+//! The command socket `/run/i3cm/ctl/ctl.sock` (owner 10001, mode 0600): the `exec` side of
 //! `i3cm-start <command>` sends one request per connection, the controller answers.
 //!
 //! Request: `POST /command` with `{"command", "positional", "options"}`. Answer: 200 with

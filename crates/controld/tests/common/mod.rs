@@ -913,6 +913,14 @@ impl Fakes {
         for d in ["run", "state", "trust"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
+        // The directory of the command socket, as PID 1 prepares it.
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.join("run").join(controld::config::CTL_SOCKET_DIR))
+                .unwrap();
+        }
         let repo = TestRepo::new(files.clone());
         std::fs::write(dir.join("trust/root.json"), &repo.root).unwrap();
         std::fs::write(

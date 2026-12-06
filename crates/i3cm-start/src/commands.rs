@@ -1,15 +1,16 @@
 //! The `exec` side of the commands the controller serves: the parsed command goes over the
-//! command socket (`/run/i3cm/ctl.sock`, owner 10001, mode 0600); the answer is printed as
+//! command socket (`/run/i3cm/ctl/ctl.sock`, owner 10001, mode 0600); the answer is printed as
 //! text or as one JSON object.
 
 use crate::cli::Command;
 use crate::{exit, output, sys};
 use controld::ctlsock::{Answer, CommandRequest};
-use std::path::Path;
 use std::time::Duration;
 
-/// The command socket.
-pub const CTL_SOCKET: &str = "/run/i3cm/ctl.sock";
+/// The command socket, at the same place the controller binds it.
+pub fn ctl_socket() -> std::path::PathBuf {
+    controld::config::Paths::container().ctl_socket()
+}
 
 /// Whether the controller serves `name`.
 pub fn served(name: &str) -> bool {
@@ -81,7 +82,7 @@ pub fn print(c: &Command, a: &Answer, terminal: bool) -> i32 {
 /// Runs a served command against the controller.
 pub fn run(c: &Command, terminal: bool) -> i32 {
     become_controller();
-    match controld::ctlsock::call(Path::new(CTL_SOCKET), &request(c), Duration::from_secs(900)) {
+    match controld::ctlsock::call(&ctl_socket(), &request(c), Duration::from_secs(900)) {
         Ok(a) => print(c, &a, terminal),
         // ASSUMPTION: a controller that does not answer is an error without a class of its
         // own (exit 1); its log names the reason (for example a named case).

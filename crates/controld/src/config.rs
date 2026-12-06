@@ -6,10 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Name of the directory of the command socket below `/run/i3cm`.
+// ASSUMPTION: the command socket lives in `/run/i3cm/ctl/` (owner 10001, mode 0700): the
+// controller has no write access to `/run/i3cm` itself, which must stay 0:0 0755.
+pub const CTL_SOCKET_DIR: &str = "ctl";
+/// File name of the command socket.
+pub const CTL_SOCKET_NAME: &str = "ctl.sock";
+
 /// The paths of the controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-    /// `/run/i3cm`: `start-args.json`, `proxy.sock`, `ctl.sock`.
+    /// `/run/i3cm`: `start-args.json`, `proxy.sock`, and the directory of `ctl.sock`.
     pub run: PathBuf,
     /// `/var/lib/i3cm-start`: the state volume; the controller owns `ctl/` below it.
     pub state: PathBuf,
@@ -51,9 +58,15 @@ impl Paths {
     pub fn proxy_socket(&self) -> PathBuf {
         self.run.join("proxy.sock")
     }
+    /// The directory of the command socket: `/run/i3cm` belongs to user 0 with mode 0755,
+    /// so the controller binds its socket in a directory of its own that PID 1 creates for
+    /// it (owner 10001, mode 0700).
+    pub fn ctl_socket_dir(&self) -> PathBuf {
+        self.run.join(CTL_SOCKET_DIR)
+    }
     /// The command socket the controller serves.
     pub fn ctl_socket(&self) -> PathBuf {
-        self.run.join("ctl.sock")
+        self.ctl_socket_dir().join(CTL_SOCKET_NAME)
     }
     /// `ctl/trust/org/`.
     pub fn trust_org(&self) -> PathBuf {
