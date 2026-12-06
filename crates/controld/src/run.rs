@@ -1497,11 +1497,8 @@ impl Ctl {
                 "repair needs it before it deletes anything",
             ));
         }
-        // 3. The proxy would admit the create.
-        self.proxy.check_create(name, spec).map_err(|e| match e {
-            Stop::Halt { .. } => e,
-            e => Stop::failed_with(e.code(), e.detail().to_string(), 3),
-        })
+        // 3. The proxy would admit the create (the exit code comes with the answer).
+        self.proxy.check_create(name, spec)
     }
 
     /// Creates the named members of the base set anew from their template, one after the

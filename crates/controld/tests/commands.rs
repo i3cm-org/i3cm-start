@@ -511,3 +511,34 @@ fn item_state(a: &Answer, id: &str) -> String {
         .unwrap()
         .to_string()
 }
+
+#[test]
+fn a_reset_under_way_ends_repair_with_exit_5_and_nothing_deleted() {
+    let f = Fakes::new("cmd-repair-busy");
+    let s = shared(&f, true);
+    {
+        let mut w = f.w();
+        let k = w
+            .view
+            .containers
+            .iter_mut()
+            .find(|c| c.name == "i3cm-basis-kernel")
+            .unwrap();
+        k.labels.insert("i3cm.spec".into(), "0".repeat(64));
+    }
+    let before = f.w().container("i3cm-basis-kernel").unwrap().id.clone();
+    for (code, exit) in [
+        ("reset.busy", 5),
+        ("reset.in_progress", 5),
+        ("role.exists", 3),
+    ] {
+        f.w().check_create_refuses = Some(code.into());
+        let a = run(&s, "repair", &[], &[("--confirm", "")]);
+        assert_eq!((a.code, a.id.as_deref()), (exit, Some(code)), "{a:?}");
+        assert_eq!(
+            f.w().container("i3cm-basis-kernel").map(|c| c.id.clone()),
+            Some(before.clone())
+        );
+        assert!(!f.ctl("op.json").exists());
+    }
+}

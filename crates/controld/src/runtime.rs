@@ -390,7 +390,9 @@ impl Proxy {
     }
 
     /// `POST /i3cm/check-create`: whether the proxy would admit this create (the container
-    /// of the same name taken as gone), without effect.
+    /// of the same name taken as gone), without effect. A refusal of the create is exit 3;
+    /// a reset under way (`reset.busy`, `reset.in_progress`) is exit 5 and repeatable; a
+    /// proxy or runtime that cannot answer (5xx, transport) is exit 1.
     pub fn check_create(&self, name: &str, spec: &policy::ContainerSpec) -> Result<(), Stop> {
         let r = self.call(
             "POST",
@@ -398,10 +400,19 @@ impl Proxy {
             &spec.to_json(),
         )?;
         if r.ok() {
-            Ok(())
-        } else {
-            Err(Proxy::refused(&format!("check-create {name}"), &r))
+            return Ok(());
         }
+        let refused = Proxy::refused(&format!("check-create {name}"), &r);
+        let exit = match refused.code() {
+            "reset.busy" | "reset.in_progress" => 5,
+            _ if r.status >= 500 => 1,
+            _ => 3,
+        };
+        Err(Stop::failed_with(
+            refused.code(),
+            refused.detail().to_string(),
+            exit,
+        ))
     }
 
     /// `POST /containers/{name}/start`; "already started" counts as done.
