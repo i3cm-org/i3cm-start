@@ -365,6 +365,20 @@ impl Proxy {
         Some(window_answer())
     }
 
+    /// Runs a call that may change something under the read side of the gate, after its
+    /// body is read: the window is checked again there, and `reset-state` (which takes the
+    /// write side) waits for calls already past the check. Reading calls pass as they are.
+    fn gated(&self, head: &Head, f: impl FnOnce() -> Answer) -> Answer {
+        if head.method == "GET" {
+            return f();
+        }
+        let _gate = self.gate.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(a) = self.window(head) {
+            return a;
+        }
+        f()
+    }
+
     pub(crate) fn handle_ctl(&self, head: &Head, reader: &mut impl BufRead) -> Answer {
         let path = head.path();
         if path == "/admin" || path.starts_with("/admin/") {
@@ -406,12 +420,12 @@ impl Proxy {
             },
             READY_PATH | PERSONS_PATH | DEPLOYMENT_PATH | HOST_PATH | RELEASE_PATH => {
                 match body(head, reader, JSON_LIMIT, false) {
-                    Ok(b) => self.controller_state_call(head, &b),
+                    Ok(b) => self.gated(head, || self.controller_state_call(head, &b)),
                     Err(e) => Answer::from_http(&e),
                 }
             }
             TRUST_UPDATE_PATH => match body(head, reader, MAX_TRUST_UPDATE as u64, true) {
-                Ok(b) => self.trust_update(head, &b),
+                Ok(b) => self.gated(head, || self.trust_update(head, &b)),
                 Err(mut e) => {
                     if e.status == 413 {
                         e.code = "trust.too_large";
@@ -420,7 +434,7 @@ impl Proxy {
                 }
             },
             SELF_CONNECT_PATH | TAKE_FILE_PATH => match body(head, reader, JSON_LIMIT, false) {
-                Ok(b) => self.policy_call(head, &b, None),
+                Ok(b) => self.gated(head, || self.policy_call(head, &b, None)),
                 Err(e) => Answer::from_http(&e),
             },
             _ => {
@@ -443,12 +457,12 @@ impl Proxy {
                         Err(a) => return a,
                     };
                     match body(head, reader, limit, true) {
-                        Ok(b) => self.policy_call(head, &b, Some(data)),
+                        Ok(b) => self.gated(head, || self.policy_call(head, &b, Some(data))),
                         Err(e) => Answer::from_http(&e),
                     }
                 } else {
                     match body(head, reader, JSON_LIMIT, false) {
-                        Ok(b) => self.policy_call(head, &b, None),
+                        Ok(b) => self.gated(head, || self.policy_call(head, &b, None)),
                         Err(e) => Answer::from_http(&e),
                     }
                 }

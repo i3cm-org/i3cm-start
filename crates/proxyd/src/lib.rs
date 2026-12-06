@@ -183,6 +183,9 @@ pub struct Proxy {
     /// Held from the checks before a backup volume is recorded as open until its creation
     /// is read back.
     pub(crate) backup_lock: Mutex<()>,
+    /// Read by every changing call of the controller from its check of the window to its
+    /// answer; written by `reset-state` while it records the reset.
+    pub(crate) gate: std::sync::RwLock<()>,
     pub(crate) ctl_connections: AtomicUsize,
     pub(crate) admin_connections: AtomicUsize,
     pub(crate) halted: AtomicBool,
@@ -512,6 +515,7 @@ impl Proxy {
             }),
             take_lock: Mutex::new(()),
             backup_lock: Mutex::new(()),
+            gate: std::sync::RwLock::new(()),
             ctl_connections: AtomicUsize::new(0),
             admin_connections: AtomicUsize::new(0),
             halted: AtomicBool::new(false),

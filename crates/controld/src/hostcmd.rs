@@ -195,7 +195,7 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
             let code = v["code"].as_str().unwrap_or("admin.refused").to_string();
             let exit = match code.as_str() {
                 "reset.data_present" => EXIT_PREREQUISITE,
-                "reset.in_progress" => 5,
+                "reset.in_progress" | "reset.busy" => 5,
                 _ if s >= 500 => 1,
                 _ => EXIT_USAGE,
             };

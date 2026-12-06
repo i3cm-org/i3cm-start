@@ -769,3 +769,96 @@ fn a_pending_list_is_checked_again_against_an_org_update_at_its_confirmation() {
     assert_eq!((s, b["code"].as_str()), (403, Some("admin.invalid")), "{b}");
     assert!(r.proxy.is_pending("acme"));
 }
+
+/// Sends the head of a request and holds its body back.
+fn hold(socket: &std::path::Path, method: &str, target: &str, len: usize) -> UnixStream {
+    let mut s = UnixStream::connect(socket).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        s,
+        "{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n"
+    )
+    .unwrap();
+    s.flush().unwrap();
+    s
+}
+
+/// Sends the held body; status and JSON answer.
+fn finish(mut s: UnixStream, body: &[u8]) -> (u16, Value) {
+    // A call refused before its body has closed the connection already.
+    let _ = s.write_all(body);
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out).to_string();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+#[test]
+fn calls_whose_body_arrives_after_the_begin_of_a_reset_are_refused() {
+    let e = env("window-held");
+    let r = e.start();
+    let sock = r.controller_socket.clone();
+    let calls: Vec<(&str, &str, Vec<u8>)> = vec![
+        (
+            "POST",
+            "/i3cm/persons",
+            br#"{"persons":[{"tenant":"acme","login":"mallory"}]}"#.to_vec(),
+        ),
+        ("POST", "/i3cm/host", br#"{"host":"h1"}"#.to_vec()),
+        ("POST", "/i3cm/release", br#"{"set":"2026.10"}"#.to_vec()),
+        ("POST", "/i3cm/trust-update", org_update(1, &org_files())),
+        (
+            "POST",
+            "/v1.44/containers/create?name=i3cm-basis-kernel",
+            serde_json::to_vec(&json!({"Image": "x"})).unwrap(),
+        ),
+        (
+            "POST",
+            "/v1.44/volumes/create",
+            br#"{"Name":"i3cm_data"}"#.to_vec(),
+        ),
+        (
+            "PUT",
+            "/v1.44/containers/abc/archive?path=/backup",
+            vec![b'x'; 16],
+        ),
+    ];
+    // The heads arrive before the reset begins.
+    let held: Vec<_> = calls
+        .iter()
+        .map(|(m, t, b)| hold(&sock, m, t, b.len()))
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    e.runtime.clear();
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/reset-state",
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
+    for (s, (m, t, b)) in held.into_iter().zip(&calls) {
+        let (status, v) = finish(s, b);
+        // The archive is refused before its body (no such container) or by the window;
+        // never taken.
+        assert!(
+            (status, v["code"].as_str()) == (409, Some("reset.in_progress"))
+                || (*m == "PUT" && status == 403),
+            "{m} {t}: {status} {v}"
+        );
+    }
+    assert!(e.runtime.changes().is_empty(), "{:?}", e.runtime.changes());
+    let l = r.proxy.latch();
+    assert!(l.persons.is_empty() && l.host.is_empty() && l.release.set.is_empty());
+}

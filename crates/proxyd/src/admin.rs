@@ -66,6 +66,9 @@ struct RevokeBody {
 
 /// Lifetime of a one-time approval (seconds).
 pub const APPROVAL_TTL: i64 = 600;
+
+/// How long `reset-state` waits for changing calls of the controller under way.
+pub const RESET_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Most open approvals of one kind.
 pub const MAX_APPROVALS: usize = 8;
 
@@ -316,6 +319,27 @@ impl Proxy {
         if !valid_reset_id(&b.id) {
             return Answer::deny(400, "body.invalid", "the id is 32 lowercase hex digits");
         }
+        // No changing call of the controller is under way while the reset is checked and
+        // recorded; calls that come later see it.
+        // ASSUMPTION: the wait for calls under way is bounded (30 s); a controller that
+        // holds calls longer gets the reset refused with 409 reset.busy, nothing recorded.
+        let deadline = std::time::Instant::now() + RESET_GATE_WAIT;
+        let _gate = loop {
+            match self.gate.try_write() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Answer::deny(
+                            409,
+                            "reset.busy",
+                            "calls of the controller are still under way; try again",
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
         match self.data_volumes() {
             Ok(found) if !found.is_empty() => {
                 return Answer::deny(
