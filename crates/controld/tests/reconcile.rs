@@ -122,3 +122,87 @@ fn the_list_is_fetched_again_hourly_and_the_release_stays() {
     let new = &f.lines()[lines..];
     assert!(new.iter().all(|l| !l.contains("self_")), "{new:?}");
 }
+
+#[test]
+fn images_this_instance_no_longer_needs_are_removed_by_digest() {
+    let f = Fakes::new("rec-images");
+    let mut c = ready(&f);
+    let wanted = c.wanted_images();
+    assert!(!wanted.is_empty());
+    let r = |n: u8| format!("ghcr.io/i3cm-org/old@sha256:{}", digest(n));
+    let days = |d: i64| tuf::format_time(now() - d * 86_400);
+    {
+        let mut w = f.w();
+        for n in [0x51, 0x52, 0x53] {
+            w.images.insert(r(n));
+            w.state.pulled_digests.push(digest(n));
+        }
+        // 0x54 is known to the proxy but no longer at the runtime; 0x7e is unknown to it.
+        w.state.pulled_digests.push(digest(0x54));
+        // 0x53 is used by a container (of whatever instance).
+        let b = w.boxes.values_mut().next().unwrap();
+        b.spec.image = Some(r(0x53));
+    }
+    let entry = |reference: &str, last: &str| serde_json::json!({"ref": reference, "pulled": days(30), "lastWanted": last});
+    let file = serde_json::json!({"format": 1, "images": [
+        entry(&wanted[0], &days(30)),
+        entry(&r(0x51), &days(8)),
+        entry(&r(0x52), &days(2)),
+        entry(&r(0x53), &days(8)),
+        entry(&r(0x54), &days(8)),
+        entry(&r(0x7e), &days(8)),
+    ]});
+    std::fs::write(f.ctl("images.json"), file.to_string()).unwrap();
+    let pass = c.reconcile().unwrap();
+    assert_eq!(pass.images_removed, [r(0x51), r(0x54)]);
+    assert!(!f.w().images.contains(&r(0x51)));
+    assert!(
+        f.w().images.contains(&r(0x52)),
+        "named seven days ago at most"
+    );
+    assert!(f.w().images.contains(&r(0x53)), "in use");
+    let left =
+        tuf::images::ImagesFile::parse(&std::fs::read(f.ctl("images.json")).unwrap()).unwrap();
+    let refs: Vec<&str> = left.images.iter().map(|e| e.reference.as_str()).collect();
+    assert_eq!(refs, [wanted[0].as_str(), &r(0x52), &r(0x53), &r(0x7e)]);
+    // The image the desired state names got a new lastWanted.
+    let w0 = &left.images[0];
+    assert!(trustcheck::time::parse(&w0.last_wanted).unwrap() >= now() - 60);
+    // Every delete went by digest and without force.
+    for (m, t) in f.w().requests.iter() {
+        if m == "DELETE" && t.contains("/images/") {
+            assert!(t.contains("@sha256:") && !t.contains("force"), "{t}");
+        }
+    }
+    // The unknown digest was refused by the proxy and reported; a second pass removes
+    // nothing more.
+    assert!(
+        f.lines().iter().any(|l| l.contains("image.unknown")),
+        "{:#?}",
+        f.lines()
+    );
+    assert!(c.reconcile().unwrap().images_removed.is_empty());
+}
+
+#[test]
+fn no_image_is_removed_while_the_base_set_is_stopped() {
+    let f = Fakes::new("rec-images-stopped");
+    let mut c = ready(&f);
+    let r = format!("ghcr.io/i3cm-org/old@sha256:{}", digest(0x61));
+    {
+        let mut w = f.w();
+        w.images.insert(r.clone());
+        w.state.pulled_digests.push(digest(0x61));
+    }
+    let file = serde_json::json!({"format": 1, "images": [
+        {"ref": r, "pulled": tuf::format_time(now() - 30 * 86_400),
+         "lastWanted": tuf::format_time(now() - 30 * 86_400)}]});
+    std::fs::write(f.ctl("images.json"), file.to_string()).unwrap();
+    let path = f.ctl("start.yaml");
+    let mut y = controld::state::StartYaml::read(&path).unwrap().unwrap();
+    y.stopped = true;
+    y.write(&path).unwrap();
+    let pass = c.reconcile().unwrap();
+    assert_eq!(pass.skipped, Some("stopped"));
+    assert!(f.w().images.contains(&r));
+}

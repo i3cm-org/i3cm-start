@@ -2,7 +2,8 @@
 //! set are rendered with their hash and compared with the containers the proxy shows.
 //! Missing members are created, stopped ones started, drift is reported and left alone
 //! (`repair` replaces it). Nothing is done while `stop-all` is in force or while `op.json`
-//! names an open operation.
+//! names an open operation. Each pass that touched the base set then removes the images
+//! this instance pulled and no longer needs.
 
 use crate::run::{Ctl, Ensured, DATA_VOLUMES};
 use crate::state::{Operation, StartYaml};
@@ -19,7 +20,12 @@ pub struct Pass {
     pub started: Vec<String>,
     /// Members with drift.
     pub drift: Vec<String>,
+    /// Images removed (references).
+    pub images_removed: Vec<String>,
 }
+
+/// How long an image pulled by this instance stays after no desired state named it.
+pub const IMAGE_KEEP: i64 = 7 * 86_400;
 
 impl Ctl {
     /// One pass of the reconcile.
@@ -116,7 +122,79 @@ impl Ctl {
         }
         // A member that is no longer drift may be reported again later.
         self.drift_seen.retain(|n| pass.drift.contains(n));
+        pass.images_removed = self.clean_images()?;
         Ok(pass)
+    }
+
+    /// The images the current desired state names: those of the base set from the chosen
+    /// release (the pulled references of the start).
+    // ASSUMPTION: the previous release is not recorded in this build (there is no upgrade
+    // yet); only the images of the release in force count as its images.
+    pub fn wanted_images(&self) -> Vec<String> {
+        let i = &self.images;
+        [Some(&i.db), Some(&i.kernel), i.ui.as_ref(), Some(&i.drone)]
+            .into_iter()
+            .flatten()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// The cleanup of images: only images in `ctl/images.json` (this instance pulled them),
+    /// that no desired state named for seven days, are removed, by digest and without
+    /// `force`; an image a container uses stays (the runtime refuses it). The images the
+    /// desired state names get a new `lastWanted`.
+    // ASSUMPTION: the free space of the host is not visible through the proxy, so the rules
+    // "below 20 % at once" and "below 10 % pull nothing" are not applied in this build.
+    pub fn clean_images(&mut self) -> Result<Vec<String>, Stop> {
+        let wanted = self.wanted_images();
+        let path = self.cfg.paths.ctl_file("images.json");
+        let Some(bytes) = crate::files::read_optional(&path)? else {
+            return Ok(vec![]);
+        };
+        let mut file = tuf::images::ImagesFile::parse(&bytes)
+            .map_err(|e| crate::files::unknown_format(&path, e))?;
+        // Without the references of the start nothing is known to be unneeded.
+        if wanted.is_empty() {
+            return Ok(vec![]);
+        }
+        let now = self.cfg.now();
+        for r in &wanted {
+            file.mark_wanted(r, now);
+        }
+        let mut removed = Vec::new();
+        let mut keep = Vec::new();
+        for e in std::mem::take(&mut file.images) {
+            let since = trustcheck::time::parse(&e.last_wanted);
+            let old = since.is_some_and(|t| now - t >= IMAGE_KEEP);
+            let digest_only = e.reference.contains("@sha256:");
+            if wanted.contains(&e.reference) || !old || !digest_only {
+                keep.push(e);
+                continue;
+            }
+            match self.proxy.remove_image(&e.reference)? {
+                crate::runtime::ImageRemoval::Removed | crate::runtime::ImageRemoval::Gone => {
+                    removed.push(e.reference.clone());
+                }
+                crate::runtime::ImageRemoval::InUse => keep.push(e),
+                crate::runtime::ImageRemoval::Refused(s) => {
+                    self.cfg.out.notice(s.code(), s.detail());
+                    keep.push(e);
+                }
+            }
+        }
+        file.images = keep;
+        if !removed.is_empty() {
+            self.cfg.out.notice(
+                "image.removed",
+                &format!("no longer needed: {}", removed.join(", ")),
+            );
+        }
+        let out = file.render();
+        if out != bytes {
+            crate::files::write_state(&path, &out, 0o600)?;
+        }
+        Ok(removed)
     }
 }
 

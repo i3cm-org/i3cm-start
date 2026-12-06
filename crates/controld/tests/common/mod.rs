@@ -708,6 +708,24 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                 (404, br#"{"message":"no such image"}"#.to_vec())
             }
         }
+        ("DELETE", ["images", rest @ ..]) => {
+            let r = rest.join("/");
+            assert!(!q.contains_key("force"), "images are deleted without force");
+            if !w.images.contains(&r) {
+                return (404, br#"{"message":"no such image"}"#.to_vec());
+            }
+            if w.boxes
+                .values()
+                .any(|b| b.spec.image.as_deref() == Some(r.as_str()))
+            {
+                return (
+                    409,
+                    br#"{"message":"image is in use by a container"}"#.to_vec(),
+                );
+            }
+            w.images.remove(&r);
+            ok(json!([{"Untagged": r}]))
+        }
         ("GET", ["networks"]) => ok(json!(w
             .view
             .networks

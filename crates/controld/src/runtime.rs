@@ -163,6 +163,19 @@ fn labels_of(v: &Value) -> Labels {
         .unwrap_or_default()
 }
 
+/// What became of an image the controller asked to remove.
+#[derive(Debug)]
+pub enum ImageRemoval {
+    /// Removed.
+    Removed,
+    /// Not there (any more).
+    Gone,
+    /// A container uses it; it stays.
+    InUse,
+    /// The proxy or the runtime refused otherwise.
+    Refused(Stop),
+}
+
 /// Percent-encodes a query value.
 pub fn encode(s: &str) -> String {
     let mut out = String::new();
@@ -410,6 +423,18 @@ impl Proxy {
             _ if r.ok() => Ok(r.json()),
             _ => Err(Proxy::refused("image", &r)),
         }
+    }
+
+    /// `DELETE /images/<name>@sha256:<hex>`, always without `force`: the runtime refuses an
+    /// image any container uses (`InUse`), also a stopped one of another instance.
+    pub fn remove_image(&self, reference: &str) -> Result<ImageRemoval, Stop> {
+        let r = self.call("DELETE", &format!("{API}/images/{reference}"), &[])?;
+        Ok(match r.status {
+            404 => ImageRemoval::Gone,
+            409 => ImageRemoval::InUse,
+            _ if r.ok() => ImageRemoval::Removed,
+            _ => ImageRemoval::Refused(Proxy::refused(&format!("remove {reference}"), &r)),
+        })
     }
 
     /// `POST /images/create?fromImage=<reference>`; the progress stream is information only.
