@@ -374,7 +374,10 @@ impl Proxy {
         if head.method == "GET" {
             return f();
         }
-        let _gate = self.gate.read().unwrap_or_else(|p| p.into_inner());
+        let _gate = match self.read_gate() {
+            Ok(g) => g,
+            Err(a) => return a,
+        };
         if let Some(a) = self.window(head) {
             return a;
         }

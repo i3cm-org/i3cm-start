@@ -1049,8 +1049,11 @@ fn the_begin_of_a_reset_and_changing_calls_at_once_never_overlap() {
                     .all(|v| !data.contains(&v.name.as_str())),
                 "{what}"
             );
+            // Refused in the window, or at once while R2 waited for the gate.
             assert!(
-                creates.iter().all(|c| c.1["code"] == "reset.in_progress"),
+                creates
+                    .iter()
+                    .all(|c| c.1["code"] == "reset.in_progress" || c.1["code"] == "reset.busy"),
                 "{what}"
             );
             assert_eq!(

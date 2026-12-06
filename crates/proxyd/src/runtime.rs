@@ -56,13 +56,24 @@ fn send(
     body: &[u8],
     content_type: &str,
 ) -> Result<BufReader<UnixStream>, RuntimeError> {
+    send_within(socket, method, target, body, content_type, CALL_TIMEOUT)
+}
+
+fn send_within(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    content_type: &str,
+    timeout: Duration,
+) -> Result<BufReader<UnixStream>, RuntimeError> {
     let clean = |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_graphic());
     if !clean(method) || !clean(target) || !clean(content_type) {
         return err("invalid request line for the runtime");
     }
     let mut s = UnixStream::connect(socket).map_err(|e| RuntimeError(format!("connect: {e}")))?;
-    s.set_read_timeout(Some(CALL_TIMEOUT)).ok();
-    s.set_write_timeout(Some(CALL_TIMEOUT)).ok();
+    s.set_read_timeout(Some(timeout)).ok();
+    s.set_write_timeout(Some(timeout)).ok();
     let mut head = format!(
         "{method} {target} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: i3cm-start-proxyd\r\nConnection: close\r\n"
     );
@@ -90,6 +101,16 @@ pub fn call(
 ) -> Result<Response, RuntimeError> {
     let mut r = send(socket, method, target, body, content_type)?;
     read_response(&mut r, method == "HEAD")
+}
+
+/// A reading call with a deadline of its own for every read and write.
+pub fn get_within(
+    socket: &Path,
+    target: &str,
+    timeout: Duration,
+) -> Result<Response, RuntimeError> {
+    let mut r = send_within(socket, "GET", target, b"", "application/json", timeout)?;
+    read_response(&mut r, false)
 }
 
 /// Sends one request and returns the answer with its body as a stream.

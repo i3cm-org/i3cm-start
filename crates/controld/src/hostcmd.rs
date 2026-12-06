@@ -59,6 +59,8 @@ fn admin_failed(call: &str, r: Result<(u16, Value), String>) -> Answer {
             let exit = match code.as_str() {
                 "cert.name_taken" | "admin.too_many" | "admin.not_development" => 3,
                 "cert.root" | "cert.sha256" => 7,
+                // Nothing changed; the call can be repeated.
+                "reset.busy" | "reset.in_progress" => 5,
                 _ if status >= 500 => 1,
                 _ => EXIT_USAGE,
             };
@@ -317,7 +319,7 @@ fn reset_abort(host: &dyn Host, req: &CommandRequest, begun: Option<String>) -> 
         Ok((409, v)) => {
             return Answer::fail(
                 5,
-                "reset.in_progress",
+                v["code"].as_str().unwrap_or("reset.in_progress"),
                 format!(
                     "the proxy refused reset-abort: {}",
                     v["message"].as_str().unwrap_or("")

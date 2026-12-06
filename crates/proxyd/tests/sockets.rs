@@ -862,3 +862,90 @@ fn calls_whose_body_arrives_after_the_begin_of_a_reset_are_refused() {
     let l = r.proxy.latch();
     assert!(l.persons.is_empty() && l.host.is_empty() && l.release.set.is_empty());
 }
+
+#[test]
+fn a_waiting_reset_turns_new_changing_calls_away_and_the_admin_socket_keeps_the_window() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let slow = Arc::new(AtomicBool::new(false));
+    let s2 = slow.clone();
+    let handler: Handler = Arc::new(move |r: &Recorded| {
+        if r.method == "GET" && r.path() == "/v1.44/containers/json" && s2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        None
+    });
+    let e = env_with("gate-wait", Some(handler));
+    let r = e.start();
+    let sock = r.controller_socket.clone();
+    let admin = r.admin_socket.clone();
+    slow.store(true, Ordering::SeqCst);
+    // A changing call holds the gate while the runtime is slow.
+    let s1 = sock.clone();
+    let first = std::thread::spawn(move || {
+        send(
+            &s1,
+            "POST",
+            "/v1.44/containers/create?name=i3cm-basis-kernel",
+            br#"{"Image":"x"}"#,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // R2 waits for the gate ...
+    let a2 = admin.clone();
+    let reset = std::thread::spawn(move || {
+        send(
+            &a2,
+            "POST",
+            "/admin/reset-state",
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // ... and a new changing call is turned away at once, at either socket.
+    let t = Instant::now();
+    let (s, v) = send(&sock, "POST", "/i3cm/host", br#"{"host":"h1"}"#);
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+    let (s, v) = send(
+        &admin,
+        "POST",
+        "/admin/invite",
+        br#"{"tenant":"acme","login":"bob"}"#,
+    );
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+    assert!(t.elapsed() < Duration::from_millis(1000));
+    slow.store(false, Ordering::SeqCst);
+    first.join().unwrap();
+    assert_eq!(reset.join().unwrap().0, 200);
+    // In the window the admin socket takes only the calls of the reset.
+    let (s, v) = send(
+        &admin,
+        "POST",
+        "/admin/invite",
+        br#"{"tenant":"acme","login":"bob"}"#,
+    );
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (409, Some("reset.in_progress")),
+        "{v}"
+    );
+    let (s, v) = send(
+        &admin,
+        "POST",
+        "/admin/forget-list-versions",
+        br#"{"list":"org"}"#,
+    );
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (409, Some("reset.in_progress")),
+        "{v}"
+    );
+    assert_eq!(send(&admin, "GET", "/admin/state", b"").0, 200);
+    let (s, _) = send(
+        &admin,
+        "POST",
+        "/admin/reset-abort",
+        br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
+    );
+    assert_eq!(s, 200);
+    assert!(r.proxy.latch().reset.is_none());
+}

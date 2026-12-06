@@ -68,7 +68,7 @@ struct RevokeBody {
 pub const APPROVAL_TTL: i64 = 600;
 
 /// How long `reset-state` waits for changing calls of the controller under way.
-pub const RESET_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const RESET_GATE_WAIT: std::time::Duration = crate::GATE_WAIT;
 /// Most open approvals of one kind.
 pub const MAX_APPROVALS: usize = 8;
 
@@ -130,6 +130,25 @@ impl Proxy {
             return Answer::deny(403, "endpoint.not_allowed", "not an admin command");
         }
         let call = &path["/admin/".len()..];
+        // Every changing admin call runs under the read side of the gate, after its body is
+        // read; in the window only the calls of the reset itself are taken. Those three take
+        // the write side themselves.
+        let resetting = matches!(call, "reset-state" | "reset-abort" | "reset-done");
+        let _gate = if resetting {
+            None
+        } else {
+            match self.read_gate() {
+                Ok(g) => Some(g),
+                Err(a) => return a,
+            }
+        };
+        if !resetting && self.lock().latch.reset.is_some() {
+            return Answer::deny(
+                409,
+                "reset.in_progress",
+                "a reset-state is begun; only the calls of the reset are taken",
+            );
+        }
         let answer = match call {
             "dev-install" => self.dev_install(&body),
             "invite" => self.invite_once(&body),
@@ -319,26 +338,11 @@ impl Proxy {
         if !valid_reset_id(&b.id) {
             return Answer::deny(400, "body.invalid", "the id is 32 lowercase hex digits");
         }
-        // No changing call of the controller is under way while the reset is checked and
-        // recorded; calls that come later see it.
-        // ASSUMPTION: the wait for calls under way is bounded (30 s); a controller that
-        // holds calls longer gets the reset refused with 409 reset.busy, nothing recorded.
-        let deadline = std::time::Instant::now() + RESET_GATE_WAIT;
-        let _gate = loop {
-            match self.gate.try_write() {
-                Ok(g) => break g,
-                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Answer::deny(
-                            409,
-                            "reset.busy",
-                            "calls of the controller are still under way; try again",
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
+        // No changing call is under way while the reset is checked and recorded; calls
+        // that come later see it. The wait is bounded (30 s), then 409 reset.busy.
+        let _gate = match self.write_gate() {
+            Ok(g) => g,
+            Err(a) => return a,
         };
         match self.data_volumes() {
             Ok(found) if !found.is_empty() => {
@@ -388,6 +392,10 @@ impl Proxy {
             Ok(b) => b,
             Err(a) => return a,
         };
+        let _gate = match self.write_gate() {
+            Ok(g) => g,
+            Err(a) => return a,
+        };
         let mut inner = self.lock();
         let Some(r) = inner.latch.reset.clone() else {
             return Answer::json(200, json!({"reset": null}));
@@ -413,6 +421,10 @@ impl Proxy {
     fn reset_done(&self, body: &[u8]) -> Answer {
         let b: IdBody = match parse_strict(body) {
             Ok(b) => b,
+            Err(a) => return a,
+        };
+        let _gate = match self.write_gate() {
+            Ok(g) => g,
             Err(a) => return a,
         };
         let begun = self
@@ -453,8 +465,24 @@ impl Proxy {
 
     /// The data volumes of this instance the runtime holds (by exact name and label).
     fn data_volumes(&self) -> Result<Vec<String>, Answer> {
-        let data =
-            crate::view::read_view(&self.cfg.runtime_socket).map_err(|e| Answer::runtime(&e))?;
+        // Read under the gate, with a deadline of its own: a runtime that does not answer
+        // gives 502 and nothing changed.
+        let r = crate::runtime::get_within(
+            &self.cfg.runtime_socket,
+            "/v1.44/volumes",
+            crate::GATE_RUNTIME_DEADLINE,
+        )
+        .map_err(|e| Answer::runtime(&e))?;
+        if r.status != 200 {
+            return Err(Answer::deny(
+                502,
+                "runtime.unavailable",
+                &format!("/v1.44/volumes: status {}", r.status),
+            ));
+        }
+        let v: Value = serde_json::from_slice(&r.body)
+            .map_err(|e| Answer::deny(502, "runtime.unavailable", &e.to_string()))?;
+        let volumes = crate::view::parse_volumes(&v);
         let inner = self.lock();
         let instance = inner.latch.instance.clone();
         drop(inner);
@@ -465,9 +493,7 @@ impl Proxy {
             .iter()
             .map(|s| format!("{prefix}{s}"))
             .collect();
-        Ok(data
-            .view
-            .volumes
+        Ok(volumes
             .iter()
             .filter(|v| {
                 names.contains(&v.name)

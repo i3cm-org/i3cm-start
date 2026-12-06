@@ -58,6 +58,13 @@ pub const MAX_CTL_CONNECTIONS: usize = 64;
 /// cannot lock the admin socket out).
 // ASSUMPTION: 8.
 pub const MAX_ADMIN_CONNECTIONS: usize = 8;
+/// Longest wait for a client to take one write of an answer; then the connection is closed
+/// and the gate set free.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest wait of `reset-state`, `reset-abort` and `reset-done` for the gate.
+pub const GATE_WAIT: Duration = Duration::from_secs(30);
+/// Deadline for reading the data volumes under the gate.
+pub const GATE_RUNTIME_DEADLINE: Duration = Duration::from_secs(10);
 /// Longest wait for one read from a client.
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time a client has for the whole request (head and body).
@@ -186,6 +193,9 @@ pub struct Proxy {
     /// Read by every changing call of the controller from its check of the window to its
     /// answer; written by `reset-state` while it records the reset.
     pub(crate) gate: std::sync::RwLock<()>,
+    /// Writers waiting for the gate; changing calls that come meanwhile are refused at once
+    /// (checked before the gate is taken, never while it is held).
+    pub(crate) writers_waiting: AtomicUsize,
     pub(crate) ctl_connections: AtomicUsize,
     pub(crate) admin_connections: AtomicUsize,
     pub(crate) halted: AtomicBool,
@@ -282,6 +292,49 @@ impl Answer {
     }
     pub(crate) fn runtime(e: &runtime::RuntimeError) -> Answer {
         Answer::deny(502, "runtime.unavailable", &e.0)
+    }
+
+    fn busy() -> Answer {
+        Answer::deny(
+            409,
+            "reset.busy",
+            "a reset is waiting for calls under way; try again",
+        )
+    }
+}
+
+impl Proxy {
+    /// The read side of the gate for a changing call; refused at once while a writer waits.
+    pub(crate) fn read_gate(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, Answer> {
+        if self.writers_waiting.load(Ordering::SeqCst) > 0 {
+            return Err(Answer::busy());
+        }
+        Ok(self.gate.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The write side of the gate, waited for at most [`GATE_WAIT`]; otherwise
+    /// `409 reset.busy` and nothing changed.
+    pub(crate) fn write_gate(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>, Answer> {
+        self.writers_waiting.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + GATE_WAIT;
+        let got = loop {
+            match self.gate.try_write() {
+                Ok(g) => break Ok(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => break Ok(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        break Err(Answer::deny(
+                            409,
+                            "reset.busy",
+                            "calls are still under way; try again",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        self.writers_waiting.fetch_sub(1, Ordering::SeqCst);
+        got
     }
 }
 
@@ -516,6 +569,7 @@ impl Proxy {
             take_lock: Mutex::new(()),
             backup_lock: Mutex::new(()),
             gate: std::sync::RwLock::new(()),
+            writers_waiting: AtomicUsize::new(0),
             ctl_connections: AtomicUsize::new(0),
             admin_connections: AtomicUsize::new(0),
             halted: AtomicBool::new(false),
