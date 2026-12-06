@@ -99,6 +99,8 @@ pub struct Shared {
     pub actions: Arc<Mutex<crate::actions::ActionLog>>,
     /// The id a `reset-state` rests under (R1) and since when.
     pub reset_pending: Arc<Mutex<Option<(String, i64)>>>,
+    /// The named case before `state.reset_pending` took its place (back after a rollback).
+    pub reset_before: Arc<Mutex<Option<Stop>>>,
     /// A random id of this process, so that the `exec` side sees a new controller.
     pub run_id: String,
 }
@@ -117,6 +119,7 @@ impl Shared {
             halted: Arc::new(Mutex::new(None)),
             actions: Default::default(),
             reset_pending: Arc::new(Mutex::new(None)),
+            reset_before: Arc::new(Mutex::new(None)),
             run_id: crate::files::random_hex(8).unwrap_or_else(|_| {
                 format!("{}-{}", std::process::id(), crate::config::system_now())
             }),
@@ -1299,7 +1302,38 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     };
+    // Resting is the named case `state.reset_pending` in memory; ending it brings back the
+    // case it replaced.
     let set_pending = |v: Option<(String, i64)>| {
+        let mut halted = shared.halted.lock().unwrap_or_else(|p| p.into_inner());
+        let mut before = shared
+            .reset_before
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match &v {
+            Some((id, _)) => {
+                if halted
+                    .as_ref()
+                    .is_some_and(|h| h.code() != "state.reset_pending")
+                {
+                    *before = halted.clone();
+                }
+                *halted = Some(Stop::halt(
+                    "state.reset_pending",
+                    format!("reset-state {id} is under way"),
+                    "let the command end, or wait ten minutes",
+                ));
+            }
+            None => {
+                if halted
+                    .as_ref()
+                    .is_some_and(|h| h.code() == "state.reset_pending")
+                {
+                    *halted = before.take();
+                }
+            }
+        }
+        drop((halted, before));
         *shared
             .reset_pending
             .lock()
@@ -1310,6 +1344,8 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
     };
     let (ready, proxy_reset) = c.proxy.reset_of_proxy()?;
     // Before the proxy recorded it, the rest ends after ten minutes.
+    // ASSUMPTION: the ten minutes are judged at the next step of a reset-state, not by a
+    // clock of their own; until then `status` shows `state.reset_pending`.
     if let Some((id, since)) = pending() {
         if now - since >= crate::reset::PENDING_SECONDS && proxy_reset.as_deref() != Some(&id) {
             set_pending(None);
@@ -1330,10 +1366,13 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
     }
     match req.step.as_deref() {
         Some("prepare") => {
+            // Two calls at once: the second finds the first resting and takes the same id.
             let case = shared.halt().map(|h| h.code().to_string());
             if !matches!(
                 case.as_deref(),
-                Some("state.state_without_data") | Some("state.reset_incomplete")
+                Some("state.state_without_data")
+                    | Some("state.reset_incomplete")
+                    | Some("state.reset_pending")
             ) {
                 return Ok(Answer::fail(
                     EXIT_PREREQUISITE,
@@ -1431,10 +1470,9 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                 }
                 set_pending(None);
                 drop_id_file();
-                if shared
-                    .halt()
-                    .is_some_and(|h| h.code() == "state.reset_incomplete")
-                {
+                if shared.halt().is_some_and(|h| {
+                    h.code() == "state.reset_incomplete" || h.code() == "state.reset_pending"
+                }) {
                     RESTART_ASKED.store(true, Ordering::SeqCst);
                 }
                 return Ok(Answer::ok(String::new(), json!({"aborted": true})));

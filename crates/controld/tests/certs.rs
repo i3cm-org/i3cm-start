@@ -1018,3 +1018,37 @@ fn trust_reset_forgets_the_version_of_one_list() {
     let a = shared.handle(req("trust-reset", &[("--list", "org"), ("--confirm", "")]));
     assert_eq!(a.code, 2);
 }
+
+#[test]
+fn a_reset_the_proxy_refuses_ends_the_rest_and_brings_back_the_case() {
+    let (f, shared, _) = started("reset-refused");
+    let mut h = host(&f, &shared, b"");
+    h.refuse_admin = true;
+    halt_without_data(&f, &shared);
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_ne!(a.code, 0, "{a:?}");
+    assert!(!f.ctl("reset.id").exists());
+    assert!(f.ctl("start.yaml").exists());
+    assert_eq!(
+        shared.halt().map(|h| h.code().to_string()).as_deref(),
+        Some("state.state_without_data")
+    );
+    // While a reset rests, status names it.
+    let fresh = host(&f, &shared, b"");
+    let a = shared.handle(req("reset-state", &[("--confirm", "")]).at_step("prepare", &[]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        shared.halt().map(|h| h.code().to_string()).as_deref(),
+        Some("state.reset_pending")
+    );
+    let id = a.data["id"].as_str().unwrap().to_string();
+    let a = controld::hostcmd::Host::controller(
+        &fresh,
+        &req("reset-state", &[]).at_step("rollback", &[("id", &id)]),
+    );
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        shared.halt().map(|h| h.code().to_string()).as_deref(),
+        Some("state.state_without_data")
+    );
+}
