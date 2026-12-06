@@ -1722,19 +1722,40 @@ pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let open = Operation::read(&c.cfg.paths.ctl_file("op.json"))?.filter(|o| o.op == "repair");
     let drift = drifting(c)?;
     let prefix = c.prefix();
+    // One row per container, in text and data: name, image, and whether it would be
+    // replaced (an image neither choice names is never replaced).
     let rows: Vec<Value> = drift
         .iter()
-        .map(|(m, have, want)| json!({"name": m.name(&prefix), "have": have, "want": want}))
+        .map(|(m, have, want)| {
+            let name = m.name(&prefix);
+            let image = c.container_image(&name).unwrap_or_default();
+            let mut row = json!({"name": name, "image": image, "have": have, "want": want,
+                                 "replaceable": true});
+            if !image.is_empty() && !c.in_choices(&image) {
+                row["replaceable"] = json!(false);
+                row["code"] = json!("image.not_in_release");
+            }
+            row
+        })
         .collect();
     let mut text: String = rows
         .iter()
         .map(|r| {
-            format!(
-                "{}: spec {} differs from the template {}\n",
+            let mut line = format!(
+                "{}: image {}, spec {} differs from the template {}",
                 r["name"].as_str().unwrap_or(""),
+                r["image"]
+                    .as_str()
+                    .filter(|i| !i.is_empty())
+                    .unwrap_or("(none)"),
                 short(r["have"].as_str().unwrap_or("")),
                 short(r["want"].as_str().unwrap_or(""))
-            )
+            );
+            if r["replaceable"] == false {
+                line.push_str("; replaceable: false (image.not_in_release)");
+            }
+            line.push('\n');
+            line
         })
         .collect();
     let mut names: Vec<String> = open
@@ -1755,16 +1776,13 @@ pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     if names.is_empty() {
         return Ok(Answer::ok("no drift\n", json!({ "drift": [] })));
     }
+    // Showing asks for nothing: exit 0; only --confirm replaces.
     if !req.has("--confirm") {
-        let mut a = Answer::fail(
-            EXIT_CONFIRMATION,
-            "confirm.missing",
-            "repair recreates the drifting containers only with --confirm",
-            "i3cm-start repair --confirm",
-        );
-        a.text = text;
-        a.data = json!({ "drift": rows, "containers": names });
-        return Ok(a);
+        text.push_str("repair --confirm recreates what is replaceable\n");
+        return Ok(Answer::ok(
+            text,
+            json!({ "drift": rows, "containers": names }),
+        ));
     }
     c.repair_members(&names)?;
     Ok(Answer::ok(

@@ -203,8 +203,9 @@ fn repair_shows_drift_and_recreates_only_with_confirm() {
         k.id.clone()
     };
     let a = run(&s, "repair", &[], &[]);
-    assert_eq!((a.code, a.id.as_deref()), (8, Some("confirm.missing")));
-    assert!(a.text.contains("i3cm-basis-kernel"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(a.text.contains("i3cm-basis-kernel: image "), "{}", a.text);
+    assert_eq!(a.data["drift"][0]["replaceable"], true);
     assert_eq!(f.w().container("i3cm-basis-kernel").unwrap().id, old);
     let a = run(&s, "repair", &[], &[("--confirm", "")]);
     assert_eq!(a.code, 0, "{a:?}");
@@ -271,7 +272,7 @@ fn a_failed_repair_is_continued_by_the_same_command_and_by_a_restart() {
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     // No drift is left to see, but the same command continues.
     let a = run(&s, "repair", &[], &[]);
-    assert_eq!(a.code, 8, "{a:?}");
+    assert_eq!(a.code, 0, "{a:?}");
     assert!(a.text.contains("open repair of i3cm-basis-kernel"));
     let a = run(&s, "repair", &[], &[("--confirm", "")]);
     assert_eq!(a.code, 0, "{a:?}");

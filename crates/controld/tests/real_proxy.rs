@@ -1218,6 +1218,34 @@ fn x26_15_images_of_the_choice_hold_without_the_list_and_check_create_has_no_eff
         .unwrap_err();
     assert_eq!(refused_code(&e).as_deref(), Some("role.exists"), "{e}");
     f.w().view.containers.retain(|x| x.id != other);
+    // A container of the same name without the label of the instance comes first.
+    let label = {
+        let mut w = f.w();
+        let k = w
+            .view
+            .containers
+            .iter_mut()
+            .find(|x| x.name == "i3cm-basis-kernel")
+            .unwrap();
+        k.labels.remove("i3cm.instance").unwrap()
+    };
+    let e = c
+        .proxy
+        .check_create("i3cm-basis-kernel", &spec)
+        .unwrap_err();
+    assert_eq!(
+        refused_code(&e).as_deref(),
+        Some("state.foreign_container"),
+        "{e}"
+    );
+    f.w()
+        .view
+        .containers
+        .iter_mut()
+        .find(|x| x.name == "i3cm-basis-kernel")
+        .unwrap()
+        .labels
+        .insert("i3cm.instance".into(), label);
     // A helper of the choice is created with the struck digest.
     let own = f.proxyd.as_ref().unwrap().proxy.latch().persons[0].clone();
     let free = c
@@ -1329,6 +1357,15 @@ fn x26_15_repair_checks_before_it_deletes_and_renders_from_the_choice() {
         w.boxes.get_mut(&id).unwrap().spec.image = Some(foreign.clone());
     }
     let before = kernel_id().unwrap();
+    // Shown without --confirm: one row with replaceable: false and the code, exit 0.
+    let a = s.handle(command("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    let row = &a.data["drift"][0];
+    assert_eq!(row["name"], "i3cm-basis-kernel");
+    assert_eq!(row["image"], foreign.as_str());
+    assert_eq!(row["replaceable"], false);
+    assert_eq!(row["code"], "image.not_in_release");
+    assert!(a.text.contains("replaceable: false"), "{}", a.text);
     let a = s.handle(confirm("repair"));
     assert_eq!(
         (a.code, a.id.as_deref()),

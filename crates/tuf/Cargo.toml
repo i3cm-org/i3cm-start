@@ -1,6 +1,6 @@
 [package]
 name = "tuf"
-version = "0.1.0"
+version.workspace = true
 description = "The controller's TUF client for the signed lists of i3cm-start"
 edition.workspace = true
 license.workspace = true

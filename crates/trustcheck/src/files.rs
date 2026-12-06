@@ -328,6 +328,36 @@ pub fn parse_target_file(path: &str, bytes: &[u8]) -> Result<TargetFile> {
 /// Image roles a release must name; `ui` only when the kernel does not serve the UI itself.
 pub const RELEASE_ROLES: [&str; 5] = ["db", "kernel", "proxy", "drone", "runner"];
 
+/// Whether `v` is a version `major.minor.patch[-pre][+build]` (numbers without leading
+/// zeros; identifiers of letters, digits and `-`). The choice of a release compares by the
+/// same form.
+pub fn is_semver(v: &str) -> bool {
+    let ident =
+        |i: &str| !i.is_empty() && i.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
+    let (v, build) = match v.split_once('+') {
+        Some((x, b)) => (x, Some(b)),
+        None => (v, None),
+    };
+    if build.is_some_and(|b| !b.split('.').all(ident)) {
+        return false;
+    }
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    if pre.is_some_and(|p| !p.split('.').all(ident)) {
+        return false;
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|c| c.is_ascii_digit())
+                && !(p.len() > 1 && p.starts_with('0'))
+                && p.parse::<u64>().is_ok()
+        })
+}
+
 /// Checks the references of a release against the target files of the same state: the keys
 /// of `images` (mandatory `db`, `kernel`, `proxy`, `drone`, `runner`; `ui` exactly when
 /// `kernel.features` does not name `ui-in-kernel`; `egress` optional; nothing else), each
@@ -338,6 +368,13 @@ pub fn check_release(
     r: &ReleaseTarget,
     files: &std::collections::BTreeMap<String, TargetFile>,
 ) -> Result<()> {
+    // The range of i3cm-start must be readable: a range nobody can compare would match no
+    // version and hide the release silently.
+    for (k, v) in [("start.min", &r.start.min), ("start.max", &r.start.max)] {
+        if !is_semver(v) {
+            return bad(path, &format!("{k} is not a version: {v:?}"));
+        }
+    }
     let ui_in_kernel = r.kernel.features.iter().any(|f| f == "ui-in-kernel");
     for role in RELEASE_ROLES {
         if !r.images.contains_key(role) {

@@ -56,7 +56,19 @@ pub fn compare(a: &str, b: &str) -> Option<Ordering> {
 type Core = (u64, u64, u64);
 
 fn parse(v: &str) -> Option<(Core, Option<Vec<&str>>)> {
-    let v = v.split_once('+').map_or(v, |(x, _)| x);
+    // Build metadata does not count, but must have the form of identifiers.
+    let v = match v.split_once('+') {
+        Some((x, b)) => {
+            let ok = b.split('.').all(|i| {
+                !i.is_empty() && i.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            });
+            if !ok {
+                return None;
+            }
+            x
+        }
+        None => v,
+    };
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (v, None),
@@ -113,6 +125,31 @@ fn compare_pre(a: &[&str], b: &[&str]) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the list check takes as a version is what the choice can compare.
+    #[test]
+    fn the_list_check_and_the_choice_read_versions_alike() {
+        for v in [
+            "0.1.0",
+            "1.2.3-rc.1",
+            "1.2.3+b.7",
+            "1.2.3-x-y+z",
+            "0.1",
+            "01.0.0",
+            "1.0.0-",
+            "1.0.0+",
+            "a.b.c",
+            "1.0.0.0",
+            "",
+            "1.0.0-a..b",
+        ] {
+            assert_eq!(
+                trustcheck::files::is_semver(v),
+                compare(v, v).is_some(),
+                "{v:?}"
+            );
+        }
+    }
 
     #[test]
     fn precedence_follows_semver() {

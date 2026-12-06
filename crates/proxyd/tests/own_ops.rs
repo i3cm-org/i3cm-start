@@ -210,6 +210,38 @@ fn release_features_come_from_the_verified_target() {
         &org_update(2, &bad),
     );
     assert_eq!((s, b["code"].as_str()), (403, Some("trust.target_invalid")));
+    // The list withdraws, then strikes the set of the choice: asking for it is decided at
+    // the state, 200 with the choice and nothing changed.
+    let mut withdrawn = files.clone();
+    withdrawn.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 7, &["cli-out", "events"], true),
+    );
+    let mut struck = files.clone();
+    struck.remove("releases/2026.12.json");
+    for (v, f) in [(2, withdrawn), (3, struck)] {
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(v, &f),
+        );
+        assert_eq!(s, 200, "{b}");
+        let before = r.proxy.latch();
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            br#"{"set":"2026.12","keepPrevious":true}"#,
+        );
+        assert_eq!(s, 200, "{v}: {b}");
+        assert_eq!(
+            (b["set"].as_str(), b["serial"].as_u64()),
+            (Some("2026.12"), Some(5))
+        );
+        assert_eq!(r.proxy.latch().release, before.release);
+        assert_eq!(r.proxy.latch().previous_release, before.previous_release);
+    }
 }
 
 #[test]

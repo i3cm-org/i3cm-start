@@ -1,6 +1,6 @@
 [package]
 name = "i3cm-start"
-version = "0.1.0"
+version.workspace = true
 description = "i3cm-start: one static program for PID 1, the socket proxy, the controller and the commands"
 edition.workspace = true
 license.workspace = true

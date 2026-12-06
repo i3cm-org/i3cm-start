@@ -1,6 +1,6 @@
 [package]
 name = "trustcheck"
-version = "0.1.0"
+version.workspace = true
 description = "Offline verification of signed TUF metadata and target files for the i3cm-start socket proxy"
 edition.workspace = true
 license.workspace = true

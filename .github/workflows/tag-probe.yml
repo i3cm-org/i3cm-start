@@ -1,0 +1,39 @@
+# The probe at a tag: the version the proxy names in GET /i3cm/self (one version for the
+# whole workspace, so for proxy and controller alike) equals the tag, and the start range of
+# the release published for the tag admits it. A range nobody can compare, or a version
+# outside it, would otherwise show only as start.no_release on the hosts.
+#
+# The range comes from the repository variables RELEASE_START_MIN and RELEASE_START_MAX,
+# set to the start range of the release that is published for the tag; without them the
+# probe fails.
+name: tag-probe
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tag-probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Version of the workspace and the tag
+        run: |
+          set -eu
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "workspace version $version, tag $GITHUB_REF_NAME"
+          [ "v$version" = "$GITHUB_REF_NAME" ]
+      - name: GET /i3cm/self against the tag and the release range
+        env:
+          I3CM_PROBE_TAG: ${{ github.ref_name }}
+          I3CM_PROBE_START_MIN: ${{ vars.RELEASE_START_MIN }}
+          I3CM_PROBE_START_MAX: ${{ vars.RELEASE_START_MAX }}
+        run: |
+          set -eu
+          [ -n "$I3CM_PROBE_START_MIN" ] && [ -n "$I3CM_PROBE_START_MAX" ]
+          cargo test --locked -p proxyd --test tag_probe

@@ -605,8 +605,8 @@ impl Ctl {
         })?;
         self.stage(5, "Kernel", |c| {
             c.s6_open_restart()?;
-            let repaired = c.continue_repair()?;
-            if !repaired.is_empty() {
+            let (repaired, finished) = c.continue_repair()?;
+            if finished && !repaired.is_empty() {
                 c.cfg.out.notice(
                     "repair.continued",
                     &format!("finished the open repair of {}", repaired.join(", ")),
@@ -1494,17 +1494,19 @@ impl Ctl {
     /// the containers it named are checked and created anew where needed. A failed check
     /// only bars further stops and deletes: what is missing is still created, the rest is
     /// reported as a notice (the drift stays and the reconcile names it).
-    pub fn continue_repair(&mut self) -> Result<Vec<String>, Stop> {
+    /// Returns the names of the open repair, and whether everything it named was replaced
+    /// (a failed check leaves containers unreplaced: no "finished" then).
+    pub fn continue_repair(&mut self) -> Result<(Vec<String>, bool), Stop> {
         let op_path = self.cfg.paths.ctl_file("op.json");
         let Some(op) = Operation::read(&op_path)?.filter(|o| o.op == "repair") else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let names = repair_names(&op);
         match self.repair_members(&names) {
-            Ok(()) => Ok(names),
+            Ok(()) => Ok((names, true)),
             Err(e) if e.exit_code() == 3 => {
                 self.cfg.out.notice(e.code(), e.detail());
-                Ok(names)
+                Ok((names, false))
             }
             Err(e) => Err(e),
         }
@@ -1715,8 +1717,8 @@ impl Ctl {
             self.wait_kernel()?;
         }
         match blocked {
-            // ASSUMPTION: when continuing, op.json is cleared once nothing it names is
-            // missing, even if a failed check left containers unreplaced; they stay as drift.
+            // When continuing, op.json is cleared once nothing it names is missing, even if
+            // a failed check left containers unreplaced; they stay as drift.
             Some(e) => Err(e),
             None => Ok(()),
         }

@@ -1,6 +1,6 @@
 [package]
 name = "controld"
-version = "0.1.0"
+version.workspace = true
 description = "The controller of i3cm-start: start stages, reconcile of the base set, kernel API, commands"
 edition.workspace = true
 license.workspace = true

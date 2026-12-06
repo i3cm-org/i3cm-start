@@ -784,13 +784,21 @@ impl Proxy {
             }
             return answer(&current);
         }
-        let Some(r) = inner
+        let listed = inner
             .latch
             .releases
             .iter()
             .find(|r| r.set == b.set)
-            .cloned()
-        else {
+            .cloned();
+        // The set of the existing choice that the list struck or withdrew: decided at the
+        // state, 200 with the choice and no change (it stays in use).
+        if !current.set.is_empty()
+            && current.set == b.set
+            && listed.as_ref().is_none_or(|r| r.withdrawn)
+        {
+            return answer(&current);
+        }
+        let Some(r) = listed else {
             return Answer::deny(
                 403,
                 "release.unknown",
@@ -1095,14 +1103,9 @@ impl Proxy {
         if head.method != "POST" {
             return Answer::deny(403, "endpoint.not_allowed", "check-create is POST");
         }
-        let Some(query) = head.target.split_once('?').map(|(_, q)| q) else {
-            return Answer::deny(
-                400,
-                "query.missing",
-                "the name of the container is required",
-            );
-        };
-        let name = match parse_query(Some(query)) {
+        // Without a query it is judged as the create itself would be.
+        let query = head.target.split_once('?').map(|(_, q)| q);
+        let name = match parse_query(query) {
             Ok(q) => q.get("name").cloned().unwrap_or_default(),
             Err(d) => return Answer::from_denial(&d),
         };
@@ -1133,8 +1136,16 @@ impl Proxy {
             let inner = self.lock();
             self.state(&inner, probe, Some((&view, &subnets)))
         };
+        // A name taken by an object without the label of this instance comes first, as at
+        // the create; only then is the container of the same name taken out of the view.
+        if !name.is_empty() && foreign_object(&state, &view, "container", &name) {
+            return foreign_answer(&name);
+        }
         view.containers.retain(|c| c.name != name);
-        let target = format!("/v1.44/containers/create?{query}");
+        let target = match query {
+            Some(q) => format!("/v1.44/containers/create?{q}"),
+            None => "/v1.44/containers/create".to_string(),
+        };
         let headers = headers_of(head);
         let req = Request {
             method: "POST",

@@ -163,3 +163,22 @@ fn serials_are_unique_in_a_state() {
     assert_eq!(e.code, "trust.target_invalid");
     assert!(e.detail.contains("releases/a.json"), "{}", e.detail);
 }
+
+#[test]
+fn the_range_of_i3cm_start_must_be_readable() {
+    for (k, v) in [
+        ("min", "0.1"),
+        ("max", "latest"),
+        ("min", "01.0.0"),
+        ("max", "1.0.0-"),
+        ("min", ""),
+    ] {
+        let mut r = release(&[]);
+        r["start"][k] = json!(v);
+        let e = check(&state(), &r).unwrap_err();
+        assert!(e.contains(&format!("start.{k}")), "{v}: {e}");
+    }
+    let mut r = release(&[]);
+    r["start"] = json!({"min": "0.1.0-rc.1", "max": "1.0.0+build.5"});
+    check(&state(), &r).unwrap();
+}
