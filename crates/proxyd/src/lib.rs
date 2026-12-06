@@ -163,6 +163,9 @@ pub struct Proxy {
     pub(crate) cfg: Config,
     pub(crate) inner: Mutex<Inner>,
     pub(crate) take_lock: Mutex<()>,
+    /// Held from the checks before a backup volume is recorded as open until its creation
+    /// is read back.
+    pub(crate) backup_lock: Mutex<()>,
     pub(crate) ctl_connections: AtomicUsize,
     pub(crate) admin_connections: AtomicUsize,
     pub(crate) halted: AtomicBool,
@@ -462,6 +465,7 @@ impl Proxy {
                 probe: None,
             }),
             take_lock: Mutex::new(()),
+            backup_lock: Mutex::new(()),
             ctl_connections: AtomicUsize::new(0),
             admin_connections: AtomicUsize::new(0),
             halted: AtomicBool::new(false),
@@ -900,6 +904,7 @@ fn first_latch(cfg: &Config) -> Latch {
         release: store::ReleaseDoc::default(),
         releases: vec![],
         backup_open: None,
+        backup_closed_up_to: String::new(),
         avoid_subnets: vec![],
         sha256: String::new(),
     }

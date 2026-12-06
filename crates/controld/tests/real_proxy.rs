@@ -237,10 +237,9 @@ fn a_backup_is_written_checked_and_closed() {
     let a = backup();
     assert_eq!(
         (a.code, a.id.as_deref()),
-        (10, Some("backup.aborted")),
+        (1, Some("backup.failed")),
         "{a:?}"
     );
-    assert!(a.detail.contains("backup.failed"), "{a:?}");
     assert!(backups(&f).is_empty());
     assert!(proxy.latch().backup_open.is_none());
     assert!(!f.ctl("op.json").exists());
@@ -250,6 +249,21 @@ fn a_backup_is_written_checked_and_closed() {
     assert_eq!(a.code, 0, "{a:?}\n{:#?}", f.lines());
     let volume = a.data["volume"].as_str().unwrap().to_string();
     assert_eq!(backups(&f), std::slice::from_ref(&volume));
+    // The proxy set the role label itself and recorded the name as closed.
+    let labels = f
+        .w()
+        .view
+        .volumes
+        .iter()
+        .find(|v| v.name == volume)
+        .map(|v| v.labels.clone())
+        .unwrap();
+    assert_eq!(labels.get("i3cm.role").map(String::as_str), Some("backup"));
+    assert_eq!(proxy.latch().backup_closed_up_to, volume);
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.contains("backup.space_unchecked")));
     let (mode, uid, manifest) = f
         .w()
         .files
@@ -386,14 +400,18 @@ fn an_open_backup_never_blocks_the_start() {
     }
     assert!(f.w().view.volumes.iter().any(|v| v.name == "i3cm_pgdata"));
     // (c) The open volume cannot be deleted: op.json still goes, the volume is a leftover.
-    let open = format!("i3cm-backup-{}", controld::backup::stamp(now() - 7200));
+    // Every closed name is lower: a closed backup is never opened again.
+    let open = format!("i3cm-backup-{}", controld::backup::stamp(now() + 3600));
     c.proxy
         .volume_create(&open, &controld::runtime::basis_labels("i3cm", ""))
         .unwrap();
     op_backup(&f, &open);
     f.w().volume_in_use = true;
     drop(c);
-    let mut c = Ctl::new(f.config());
+    // From here on the controller's clock is two hours later.
+    let mut later = f.config();
+    later.now = std::sync::Arc::new(|| now() + 7200);
+    let mut c = Ctl::new(later);
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     assert!(!f.ctl("op.json").exists());
     assert!(f.lines().iter().any(|l| l.contains("backup.leftover")));
@@ -412,11 +430,13 @@ fn an_open_backup_never_blocks_the_start() {
     assert_eq!(s.handle(command("start-all")).code, 0);
     // The next backup tries the leftover first; it still stays.
     let a = s.handle(command("backup"));
-    assert_eq!(a.id.as_deref(), Some("backup.leftover"), "{a:?}");
-    // Once the runtime lets it go, the next backup deletes it and runs (the clock of the
-    // test stands still: the earlier backup of the same second goes first).
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("backup.cleanup_pending")),
+        "{a:?}"
+    );
+    // Once the runtime lets it go, the next backup deletes it and runs.
     f.w().volume_in_use = false;
-    f.w().view.volumes.retain(|v| v.name != done);
     let a = s.handle(command("backup"));
     assert_eq!(a.code, 0, "{a:?}");
     assert!(f.w().view.volumes.iter().all(|v| v.name != open));
@@ -426,6 +446,16 @@ fn an_open_backup_never_blocks_the_start() {
         .unwrap()
         .iter()
         .any(|i| i["id"] == "backup.leftover" && i["state"] == "ok"));
+    // A closed backup removed behind the proxy's back is not opened again under its name.
+    f.w().view.volumes.retain(|v| v.name != done);
+    let err = s
+        .ctl
+        .lock()
+        .unwrap()
+        .proxy
+        .volume_create(&done, &controld::runtime::basis_labels("i3cm", ""))
+        .unwrap_err();
+    assert!(err.to_string().contains("backup.exists"), "{err}");
 }
 
 fn open_kernel_restart(f: &Fakes) {

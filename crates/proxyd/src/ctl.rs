@@ -851,6 +851,16 @@ impl Proxy {
             headers: &headers,
             body,
         };
+        // The open backup volume is deleted, and the runtime does not know it (a crash
+        // between the entry and the create): the entry is cleared, nothing is left to delete.
+        if head.method == "DELETE" {
+            let path = head.target.split('?').next().unwrap_or("");
+            if let Some(name) = path.strip_prefix("/v1.44/volumes/") {
+                if state.backup_open.as_deref() == Some(name) && view.volume(name).is_none() {
+                    return self.clear_backup_open(name);
+                }
+            }
+        }
         let forward = match policy::authorize(&state, &view, &req) {
             Ok(f) => f,
             Err(d) => return Answer::from_denial(&d),
@@ -1063,21 +1073,22 @@ impl Proxy {
                 logs_slot = Some(c.id.clone());
             }
         }
-        // A backup volume is recorded as open before it is created.
-        let mut opened_backup = false;
+        // A backup volume is recorded as open before it is created, under three conditions;
+        // checks, entry and create run under one lock.
+        let mut opened_backup: Option<String> = None;
+        let mut _backup_guard = None;
         if method == "POST" && path == "/v1.44/volumes/create" {
             let name = serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|v| v["Name"].as_str().map(str::to_string));
             if let Some(name) = name {
                 if let Some(VolumeKind::Backup(_)) = classify_volume(&state.prefix(), &name) {
-                    let mut inner = self.lock();
-                    let mut latch = inner.latch.clone();
-                    latch.backup_open = Some(name);
-                    if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                    _backup_guard =
+                        Some(self.backup_lock.lock().unwrap_or_else(|p| p.into_inner()));
+                    if let Err(a) = self.open_backup(&name) {
                         return a;
                     }
-                    opened_backup = true;
+                    opened_backup = Some(name);
                 }
             }
         }
@@ -1114,16 +1125,17 @@ impl Proxy {
             if let Some(id) = &logs_slot {
                 inner.logs_taken.remove(id);
             }
-            if opened_backup {
-                let mut latch = inner.latch.clone();
-                latch.backup_open = None;
-                if self.persist(&mut inner, None, Some(latch), None).is_err() {
-                    drop(inner);
-                    self.log_event(
-                        "state.write",
-                        "could not clear backupOpen after a failed create",
-                    );
-                }
+            drop(inner);
+            // The create failed, or the runtime does not know the open volume it was asked to
+            // delete: the entry is cleared.
+            let gone = matches!(&resp, Ok(r) if r.status() == 404) && method == "DELETE";
+            let name = opened_backup.clone().or_else(|| {
+                path.strip_prefix("/v1.44/volumes/")
+                    .filter(|_| gone)
+                    .map(str::to_string)
+            });
+            if let Some(name) = name {
+                self.forget_backup_open(&name);
             }
         }
         let resp = match resp {
@@ -1142,7 +1154,17 @@ impl Proxy {
                     v["Name"].as_str() == Some(name.as_str())
                         && state.owns(&crate::view::labels(&v["Labels"]))
                 });
-                if !owned {
+                // A backup volume also carries the role label the proxy set itself.
+                let backup_labelled = opened_backup.is_none()
+                    || crate::view::get(
+                        &self.cfg.runtime_socket,
+                        &format!("/v1.44/volumes/{}", percent(name)),
+                    )
+                    .is_ok_and(|v| v["Labels"][LABEL_ROLE].as_str() == Some("backup"));
+                if !owned || !backup_labelled {
+                    if let Some(open) = &opened_backup {
+                        self.forget_backup_open(open);
+                    }
                     return foreign_answer(name);
                 }
             }
@@ -1207,6 +1229,76 @@ impl Proxy {
         }
     }
 
+    /// Records a backup volume as open: the runtime must not know the name, the name must be
+    /// above every closed one, and no other backup may be open.
+    fn open_backup(&self, name: &str) -> Result<(), Answer> {
+        let exists = || {
+            Answer::deny(
+                409,
+                "backup.exists",
+                "a backup volume of this name exists or existed",
+            )
+        };
+        match runtime::call(
+            &self.cfg.runtime_socket,
+            "GET",
+            &format!("/v1.44/volumes/{}", percent(name)),
+            b"",
+            "application/json",
+        ) {
+            Ok(r) if r.status == 404 => {}
+            Ok(r) if (200..300).contains(&r.status) => return Err(exists()),
+            Ok(r) => {
+                return Err(Answer::deny(
+                    502,
+                    "runtime.error",
+                    &format!("the runtime answered {} for the volume", r.status),
+                ))
+            }
+            Err(e) => return Err(Answer::runtime(&e)),
+        }
+        let mut inner = self.lock();
+        if name <= inner.latch.backup_closed_up_to.as_str() {
+            return Err(exists());
+        }
+        if inner.latch.backup_open.is_some() {
+            return Err(Answer::deny(
+                403,
+                "backup.open",
+                "another backup volume is still open",
+            ));
+        }
+        let mut latch = inner.latch.clone();
+        latch.backup_open = Some(name.to_string());
+        self.persist(&mut inner, None, Some(latch), None)
+    }
+
+    /// Clears `backupOpen` if it names this volume; a failure to write is logged.
+    fn forget_backup_open(&self, name: &str) {
+        let mut inner = self.lock();
+        if inner.latch.backup_open.as_deref() != Some(name) {
+            return;
+        }
+        let mut latch = inner.latch.clone();
+        latch.backup_open = None;
+        if self.persist(&mut inner, None, Some(latch), None).is_err() {
+            drop(inner);
+            self.log_event("state.write", "could not clear backupOpen");
+        }
+    }
+
+    /// The answer to deleting the open backup volume the runtime does not know.
+    fn clear_backup_open(&self, name: &str) -> Answer {
+        let mut inner = self.lock();
+        let mut latch = inner.latch.clone();
+        latch.backup_open = None;
+        if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+            return a;
+        }
+        let _ = name;
+        Answer::json(200, json!({ "cleared": true }))
+    }
+
     /// Bookkeeping after a successful runtime call; a failure to persist is answered with 500
     /// and logged (the runtime has acted already).
     fn after_success(
@@ -1223,6 +1315,11 @@ impl Proxy {
         if let Some(name) = closes_backup {
             if latch.backup_open.as_deref() == Some(name.as_str()) {
                 latch.backup_open = None;
+                latch_changed = true;
+            }
+            // Closed for good: this name and every smaller one are never opened again.
+            if name > latch.backup_closed_up_to {
+                latch.backup_closed_up_to = name;
                 latch_changed = true;
             }
         }

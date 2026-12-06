@@ -786,22 +786,93 @@ fn trusted_keys_are_written_by_the_proxy() {
 
 #[test]
 fn backup_volume_opens_and_persists() {
-    let e = env("backup");
-    let r = e.start();
-    let v = serde_json::to_vec(
-        &json!({"Name": "i3cm-backup-20261205T180000Z", "Labels": basis_labels()}),
-    )
-    .unwrap();
-    let (s, b) = send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The runtime knows a volume only after its create; with `foreign` it lacks the role.
+    let created = Arc::new(AtomicBool::new(false));
+    let foreign = Arc::new(AtomicBool::new(false));
+    let (c2, f2) = (created.clone(), foreign.clone());
+    let handler: Handler = Arc::new(move |r: &Recorded| {
+        let j = |v: Value| serde_json::to_vec(&v).unwrap();
+        match (r.method.as_str(), r.path()) {
+            ("POST", "/v1.44/volumes/create") => {
+                c2.store(true, Ordering::SeqCst);
+                Some((201, j(json!({}))))
+            }
+            ("GET", p) if p.starts_with("/v1.44/volumes/i3cm-backup-") => {
+                if !c2.load(Ordering::SeqCst) {
+                    return Some((404, j(json!({"message": "no such volume"}))));
+                }
+                let mut labels = json!({"i3cm.instance": "i3cm", "i3cm.host": "",
+                    "i3cm.deployment": "basis", "i3cm.role": "backup"});
+                if f2.load(Ordering::SeqCst) {
+                    labels.as_object_mut().unwrap().remove("i3cm.role");
+                }
+                Some((
+                    200,
+                    j(json!({"Name": p.trim_start_matches("/v1.44/volumes/"), "Labels": labels})),
+                ))
+            }
+            _ => None,
+        }
+    });
+    let e = env_with("backup", Some(handler));
+    let r = proxyd::start(e.config(true)).unwrap();
+    let create = |name: &str| {
+        let v = serde_json::to_vec(&json!({"Name": name, "Labels": basis_labels()})).unwrap();
+        send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v)
+    };
+    let name = "i3cm-backup-20261205T180000Z";
+    let (s, b) = create(name);
     assert_eq!(s, 201, "{b}");
-    assert_eq!(
-        r.proxy.latch().backup_open.as_deref(),
-        Some("i3cm-backup-20261205T180000Z")
-    );
+    assert_eq!(r.proxy.latch().backup_open.as_deref(), Some(name));
+    // The create carried the role label the proxy set itself.
+    let sent = e
+        .runtime
+        .changes()
+        .into_iter()
+        .find(|c| c.path() == "/v1.44/volumes/create")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(body["Labels"]["i3cm.role"], "backup");
     let p = proxyd::Proxy::open(e.config(true)).unwrap();
+    assert_eq!(p.latch().backup_open.as_deref(), Some(name));
+    drop(p);
+    // A second one while this is open: refused.
+    created.store(false, Ordering::SeqCst);
+    let (s, b) = create("i3cm-backup-20261205T190000Z");
+    assert_eq!((s, b["code"].as_str()), (403, Some("backup.open")), "{b}");
+    // Deleting the open volume the runtime does not know: 200 and the entry is cleared.
+    let (s, b) = send(
+        &r.controller_socket,
+        "DELETE",
+        &format!("/v1.44/volumes/{name}"),
+        b"",
+    );
+    assert_eq!(s, 200, "{b}");
+    assert!(r.proxy.latch().backup_open.is_none());
+    // A name the runtime knows: 409 backup.exists, no entry.
+    created.store(true, Ordering::SeqCst);
+    let (s, b) = create("i3cm-backup-20261205T200000Z");
+    assert_eq!((s, b["code"].as_str()), (409, Some("backup.exists")), "{b}");
+    assert!(r.proxy.latch().backup_open.is_none());
+    // A created volume without the role label: the entry is taken back.
+    created.store(false, Ordering::SeqCst);
+    foreign.store(true, Ordering::SeqCst);
+    let (s, b) = create("i3cm-backup-20261205T210000Z");
     assert_eq!(
-        p.latch().backup_open.as_deref(),
-        Some("i3cm-backup-20261205T180000Z")
+        (s, b["code"].as_str()),
+        (409, Some("state.foreign_container")),
+        "{b}"
+    );
+    assert!(r.proxy.latch().backup_open.is_none());
+    // A label of another role is refused before the runtime.
+    let mut labels = basis_labels();
+    labels["i3cm.role"] = json!("db");
+    let v = serde_json::to_vec(&json!({"Name": "i3cm-backup-20261205T220000Z", "Labels": labels}))
+        .unwrap();
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v).0,
+        403
     );
 }
 

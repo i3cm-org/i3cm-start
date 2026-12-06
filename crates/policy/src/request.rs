@@ -7,7 +7,7 @@ use crate::image::parse_pinned;
 use crate::json;
 use crate::names::{
     check_label_keys, classify_network, classify_volume, parse_block, Deployment, NetworkKind,
-    VolumeKind, LABEL_BLOCK, LABEL_DEPLOYMENT, LABEL_HOST, LABEL_INSTANCE,
+    VolumeKind, LABEL_BLOCK, LABEL_DEPLOYMENT, LABEL_HOST, LABEL_INSTANCE, LABEL_ROLE,
 };
 use crate::role::Role;
 use crate::spec::{ContainerSpec, MAX_JSON_BODY};
@@ -851,7 +851,23 @@ fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
     };
     let owner = kind.owner();
     let block_required = matches!(owner, Deployment::Id(_));
-    check_object_labels(state, &v.labels, &owner, block_required)?;
+    let mut labels = v.labels.clone();
+    // A backup volume carries the role label `backup`; the proxy sets it itself.
+    let backup = matches!(kind, VolumeKind::Backup(_));
+    if backup {
+        if let Some(l) = labels.as_mut() {
+            if l.get(LABEL_ROLE).is_some_and(|r| r != "backup") {
+                return deny("label.role", "a backup volume carries only the role backup");
+            }
+            l.remove(LABEL_ROLE);
+        }
+    }
+    check_object_labels(state, &labels, &owner, block_required)?;
+    if backup {
+        if let Some(l) = labels.as_mut() {
+            l.insert(LABEL_ROLE.into(), "backup".into());
+        }
+    }
     match &kind {
         VolumeKind::BasisOut => deny(
             "volume.proxy_only",
@@ -871,7 +887,7 @@ fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
         }
         _ => Ok(()),
     }?;
-    let out = serde_json::json!({ "Name": v.name, "Driver": "local", "Labels": v.labels });
+    let out = serde_json::json!({ "Name": v.name, "Driver": "local", "Labels": labels });
     Ok(out.to_string().into_bytes())
 }
 

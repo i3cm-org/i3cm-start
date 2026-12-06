@@ -43,9 +43,6 @@ pub enum Cleanup {
 // in the list of state files) so that `op.json` never stays and `check` can show it.
 pub const LEFTOVER_FILE: &str = "backup-leftover.json";
 
-/// Exit code of an aborted backup.
-const EXIT_ABORTED: i32 = 10;
-
 /// Exit code of a missing prerequisite.
 const EXIT_PREREQUISITE: i32 = 3;
 
@@ -99,6 +96,10 @@ impl Ctl {
             .get("volume")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // The one-shot container of the backup goes first: it may still carry the volume.
+        let helper =
+            crate::basis::one_shot_name(&self.instance_prefix()?, policy::role::Role::DbCli);
+        let _ = self.proxy.remove(&helper);
         let outcome = match volume {
             Some(v) => self.remove_backup_volume(&v)?,
             None => Cleanup::NotOwn(String::new()),
@@ -204,14 +205,19 @@ impl Ctl {
             let c = self.remove_backup_volume(&v)?;
             self.report_cleanup(&c);
             if let Cleanup::Left(v, d) = c {
-                return Err(Stop::failed(
-                    "backup.leftover",
-                    format!("the volume {v} of an earlier backup could not be deleted: {d}"),
+                return Err(Stop::failed_with(
+                    "backup.cleanup_pending",
+                    format!("the volume {v} of an earlier backup could not be deleted yet: {d}"),
+                    EXIT_PREREQUISITE,
                 ));
             }
         }
-        // ASSUMPTION: the free space of the host is not visible through the proxy; the rule
-        // "below 20 % free space: exit 3" is not applied in this build.
+        // The free space of the host is not visible through the proxy; the rule "below 20 %
+        // free space: exit 3" is open in this build and said so.
+        self.cfg.out.notice(
+            "backup.space_unchecked",
+            "the free space of the host is not checked in this build",
+        );
         let now = self.cfg.now();
         let prefix = self.prefix();
         let volume =
@@ -243,7 +249,14 @@ impl Ctl {
         let inputs = self.inputs();
         let labels = crate::runtime::basis_labels(&inputs.instance, &inputs.host);
         let result: Result<Value, Stop> = (|| {
-            self.proxy.volume_create(&volume, &labels)?;
+            self.proxy.volume_create(&volume, &labels).map_err(|e| {
+                // The proxy never opens a name again that exists or was closed.
+                if e.detail().contains("backup.exists") {
+                    Stop::failed_with("backup.exists", e.detail().to_string(), 5)
+                } else {
+                    e
+                }
+            })?;
             let backup_mount = vec![VolumeChoice {
                 source: volume.clone(),
                 target: policy::commands::BACKUP_DIR.into(),
@@ -325,13 +338,17 @@ impl Ctl {
                     Ok(_) => {}
                     Err(e2) => eprintln!("controller: backup cleanup: {}", e2.detail()),
                 }
-                // An aborted backup ends this call with 10, whatever stopped it.
-                // ASSUMPTION: the volume of an aborted backup is deleted at once (not by the
-                // next call): nothing without `complete` is left for a reader.
+                // A backup that fails on an error ends with 1; its volume is deleted at once.
+                // A name the proxy refuses as existing changes nothing (exit 5).
+                if e.code() == "backup.exists" {
+                    return Err(e);
+                }
+                // ASSUMPTION: an abort by a signal or the end of the exec (exit 10) is not
+                // seen by the controller in this build; such a run goes on to its end.
                 Err(Stop::failed_with(
-                    "backup.aborted",
+                    "backup.failed",
                     format!("{} ({})", e.detail(), e.code()),
-                    EXIT_ABORTED,
+                    1,
                 ))
             }
         }

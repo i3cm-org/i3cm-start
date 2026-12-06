@@ -526,6 +526,8 @@ impl Shared {
             "host.isolation",
             "host.limits",
             "start.port",
+            // The free space of the host is not visible through the proxy.
+            "host.free_space",
         ] {
             items.push(json!({"id": id, "state": "open", "next": "not checked by this build"}));
         }

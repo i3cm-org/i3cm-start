@@ -207,6 +207,9 @@ pub struct Latch {
     pub releases: Vec<ReleaseTableDoc>,
     /// Open backup volume.
     pub backup_open: Option<String>,
+    /// The highest backup volume name ever closed (never falls); empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backup_closed_up_to: String,
     /// Host networks no network of the instance may overlap (read at every start).
     pub avoid_subnets: Vec<String>,
     /// SHA-256 over all fields before.
