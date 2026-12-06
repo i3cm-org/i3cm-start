@@ -679,6 +679,7 @@ pub fn leak_code(code: &str) -> &'static str {
         "trust.expired",
         "release.unknown",
         "release.withdrawn",
+        "release.gone",
         "release.stale",
         "persons.after_ready",
         "list.expired",

@@ -207,6 +207,11 @@ impl Shared {
                     .is_some_and(|h| h.code() == "state.reset_pending")
                 {
                     *halted = before.take();
+                    // The rest replaced no named case (the start waited): the passes ended
+                    // with it, so the controller begins again.
+                    if halted.is_none() {
+                        RESTART_ASKED.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
@@ -1498,20 +1503,28 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
         ));
     }
     let case = shared.halt().map(|h| h.code().to_string());
+    // A third case: before "ready" the start waits because the chosen release is gone from
+    // the list or withdrawn; the person removed containers and data volumes (the proxy checks
+    // the volumes itself).
+    let release_case =
+        !ready && case.is_none() && matches!(c.waiting, Some("release.gone" | "release.withdrawn"));
     match req.step.as_deref() {
         Some("prepare") => {
-            if !matches!(
-                case.as_deref(),
-                Some("state.state_without_data")
-                    | Some("state.reset_incomplete")
-                    | Some("state.reset_pending")
-                    | Some("reset.finishing")
-            ) {
+            if !release_case
+                && !matches!(
+                    case.as_deref(),
+                    Some("state.state_without_data")
+                        | Some("state.reset_incomplete")
+                        | Some("state.reset_pending")
+                        | Some("reset.finishing")
+                )
+            {
                 return Ok(Answer::fail(
                     EXIT_PREREQUISITE,
                     "reset.not_applicable",
                     "reset-state is the way out of state.state_without_data and \
-                     state.reset_incomplete only",
+                     state.reset_incomplete, and before ready of release.gone and \
+                     release.withdrawn only",
                     "i3cm-start status",
                 ));
             }

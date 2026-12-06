@@ -38,7 +38,9 @@ fn first_start_reaches_ready_and_a_rerun_changes_nothing() {
         assert!(log.done(s), "{s}: {log:?}");
     }
     assert!(!log.done("S8"));
-    assert_eq!(log.packages, ["base-mail-1.4.0.tar.gz"]);
+    assert_eq!(log.packages.len(), 1, "{log:?}");
+    assert!(log.packages[0].starts_with("base-mail-1.4.0.tar.gz@sha256:"));
+    assert_eq!(log.packages_for.as_deref(), Some("2026.12 3"));
     {
         let w = f.w();
         assert!(w.state.ready);

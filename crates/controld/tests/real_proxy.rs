@@ -1519,9 +1519,21 @@ fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleane
     let old = format!("{BASE}@sha256:{}", digest(0x22));
     let new = format!("{BASE}@sha256:{}", digest(0x99));
     assert_eq!(kernel_image_of(&f).as_deref(), Some(old.as_str()));
-    // Before ready the proxy takes the higher serial; serial 3 becomes the previous choice.
+    // Something is created, so the controller keeps the choice for this start: the higher
+    // serial makes the package stage wait with release.gone.
     raise_serial(&mut f, 4);
     f.repo.publish(2);
+    let mut c = Ctl::new(f.config());
+    let e = c.run().unwrap_err();
+    assert_eq!(e.code(), "release.gone", "{e}");
+    // A choice changed by another way (as an upgrade will): the proxy takes the higher serial
+    // before ready, and serial 3 becomes the previous choice.
+    let r = c
+        .proxy
+        .call("POST", "/i3cm/release", br#"{"set":"2026.12"}"#)
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    drop(c);
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     assert_eq!(c.choice.as_ref().unwrap().serial, 4);

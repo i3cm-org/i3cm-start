@@ -263,7 +263,19 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
     // R6: the proxy checks the data volumes again and ends the window.
     match host.admin("POST", "/admin/reset-done", &body) {
-        Ok((200, _)) => {}
+        // The proxy names the reset it holds afterwards: none, or the window is not over.
+        Ok((200, v)) if v["reset"].is_null() => {}
+        Ok((200, v)) => {
+            return Answer::fail(
+                5,
+                "reset.in_progress",
+                format!(
+                    "the proxy still holds the reset {}",
+                    v["reset"].as_str().unwrap_or("")
+                ),
+                "i3cm-start status",
+            )
+        }
         Ok((_, v)) if v["code"] == "reset.data_present" => {
             return Answer::fail(
                 EXIT_PREREQUISITE,

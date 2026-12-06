@@ -52,6 +52,8 @@ pub struct Ctl {
     pub cfg: Config,
     /// The proxy.
     pub proxy: Proxy,
+    /// The code the last run waits with (a missing prerequisite), until a run passes again.
+    pub waiting: Option<&'static str>,
     lock: Option<Lock>,
     /// `start.yaml`, once read or written.
     pub yaml: Option<StartYaml>,
@@ -251,6 +253,7 @@ impl Ctl {
             counted: false,
             release_reported: None,
             release_newer: None,
+            waiting: None,
             list_fetched: None,
         }
     }
@@ -501,6 +504,9 @@ impl Ctl {
                 Ok(())
             }
             Err(e) => {
+                if let Stop::Waiting { code, .. } = &e {
+                    self.waiting = Some(code);
+                }
                 let result = match e {
                     Stop::Halt { .. } => "halted",
                     _ => "failed",
@@ -524,8 +530,45 @@ impl Ctl {
 
     // ---------------------------------------------------------------- the run
 
+    /// Whether something of the instance is created, as the runtime shows it: a container of
+    /// a role of the base set or one of the data volumes. Networks, the package volume, the
+    /// volume of the secrets and backups do not count.
+    fn created(&self) -> Result<bool, Stop> {
+        let base = self.proxy.containers()?.into_iter().any(|c| {
+            c.labels
+                .get(policy::names::LABEL_DEPLOYMENT)
+                .map(String::as_str)
+                == Some(policy::names::BASIS)
+                && matches!(
+                    c.labels.get(policy::names::LABEL_ROLE).map(String::as_str),
+                    Some("db" | "kernel" | "ui")
+                )
+        });
+        if base {
+            return Ok(true);
+        }
+        let prefix = self.prefix();
+        let data: Vec<String> = DATA_VOLUMES
+            .iter()
+            .map(|s| format!("{prefix}{s}"))
+            .collect();
+        Ok(self.proxy.volumes()?.iter().any(|v| data.contains(&v.name)))
+    }
+
+    /// The way out of `release.gone` and `release.withdrawn` before "ready", for messages.
+    fn rebuild_remedy(&self) -> String {
+        let prefix = self.prefix();
+        format!(
+            "remove the containers {prefix}-basis-db, {prefix}-basis-kernel and {prefix}-basis-ui and \
+             the data volumes {prefix}_pgdata, {prefix}_modules and {prefix}_data with the runtime, \
+             then run `reset-state --confirm`; the volumes hold only the initial state, or after \
+             `up --restore` the restored data, which is lost with them (the backup stays; restore again)"
+        )
+    }
+
     /// One run: the stages up to "ready". Returns the address.
     pub fn run(&mut self) -> Result<String, Stop> {
+        self.waiting = None;
         let stage_path = self.cfg.paths.ctl_file("stage.json");
         self.log = StageLog::read(&stage_path)?;
         self.log.format = 1;
@@ -956,27 +999,62 @@ impl Ctl {
         // of the list for this version. Whatever the proxy answers, the controller renders
         // only from the choice the proxy holds afterwards; the list gives the notices.
         let yaml = self.yaml().clone();
-        let wanted = match &yaml.release {
-            Some(set) => match release_by_set(&view, set) {
-                Some(r) if r.withdrawn => {
-                    self.report_release_once(
+        // Before "ready" the choice is fixed for a start once something is created (a
+        // container of the base set or a data volume): S1 then asks only for the existing
+        // choice, never for a new one without a person.
+        let held = pt.release.clone().filter(|c| !c.set.is_empty());
+        let fixed = match &held {
+            Some(_) if !self.log.ready => self.created()?,
+            _ => false,
+        };
+        if !self.log.ready {
+            // The choice of this start: the existing one once something is created, else
+            // the set start.yaml names (after a reset-state there is none: free choice).
+            let chosen = if fixed {
+                held.as_ref().map(|c| c.set.clone())
+            } else {
+                yaml.release.clone()
+            };
+            if let Some(set) = chosen {
+                if release_by_set(&view, &set).is_some_and(|r| r.withdrawn) {
+                    return Err(Stop::waiting(
                         "release.withdrawn",
-                        set,
-                        &format!("the release {set} is withdrawn; it stays in use"),
-                    );
-                    None
+                        format!(
+                            "the chosen release {set} is withdrawn before the instance was ready"
+                        ),
+                        self.rebuild_remedy(),
+                    ));
                 }
-                Some(r) => Some(r),
-                None => {
-                    self.report_release_once(
-                        "release.unknown",
-                        set,
-                        &format!("the list no longer names the release {set}; it stays in use"),
-                    );
-                    None
-                }
-            },
-            None => choose_release(&view, &self.cfg.version),
+            }
+        }
+        let wanted = if fixed {
+            let c = held.clone().expect("held");
+            // Only the existing choice itself (same set and serial) is asked for; a higher
+            // serial is reported below, a set the list no longer names makes S6 wait.
+            release_by_set(&view, &c.set).filter(|r| r.serial == c.serial)
+        } else {
+            match &yaml.release {
+                Some(set) => match release_by_set(&view, set) {
+                    Some(r) if r.withdrawn => {
+                        self.report_release_once(
+                            "release.withdrawn",
+                            set,
+                            &format!("the release {set} is withdrawn; it stays in use"),
+                        );
+                        None
+                    }
+                    Some(r) => Some(r),
+                    None => {
+                        self.report_release_once(
+                            "release.unknown",
+                            set,
+                            &format!("the list no longer names the release {set}; it stays in use"),
+                        );
+                        None
+                    }
+                },
+                None => choose_release(&view, &self.cfg.version),
+            }
         };
         if let Some(r) = &wanted {
             let answer = self.proxy.release(&r.set)?;
@@ -1016,7 +1094,17 @@ impl Ctl {
             }
         }
         let pt = self.proxy.trust()?;
-        let Some(choice) = pt.release.clone() else {
+        // A free choice (no set in start.yaml, nothing created; after a reset-state the
+        // proxy keeps its old choice) holds only if the proxy took the release the list gives
+        // for this version; otherwise the start waits for the list.
+        let free_missed = !fixed
+            && yaml.release.is_none()
+            && !pt.release.as_ref().is_some_and(|c| {
+                wanted
+                    .as_ref()
+                    .is_some_and(|w| w.set == c.set && w.serial == c.serial)
+            });
+        let Some(choice) = pt.release.clone().filter(|_| !free_missed) else {
             // Nothing was changed, and the remedy can come from outside (a new release in
             // the list): a missing prerequisite, checked again with the next fetch.
             return Err(Stop::waiting(
@@ -1668,13 +1756,36 @@ impl Ctl {
     }
 
     fn s6(&mut self) -> Result<(), Stop> {
-        // The packages of the chosen release, from the list's copy of exactly that release.
-        // ASSUMPTION: when the list names another serial of the set (or no longer names it),
-        // nothing new is installed; the packages already in the volume stay.
+        // The packages of the chosen release, from the list's copy of exactly that release
+        // (same set and serial). Without it the stage never ends silently: an open restart of
+        // the kernel is completed, then it waits.
         let Some(release) = self.release.clone() else {
-            return Ok(());
+            self.s6_open_restart()?;
+            let (set, serial) = self
+                .choice
+                .as_ref()
+                .map(|c| (c.set.clone(), c.serial))
+                .unwrap_or_default();
+            let view = self.view.clone().expect("S1");
+            let listed = match release_by_set(&view, &set) {
+                Some(r) if r.withdrawn => format!("withdrawn at serial {}", r.serial),
+                Some(r) => format!("names it with serial {}", r.serial),
+                None => "no longer names it".to_string(),
+            };
+            return Err(Stop::waiting(
+                "release.gone",
+                format!(
+                    "the packages of the chosen release {set} serial {serial} are not in the list any more (the list {listed})"
+                ),
+                self.rebuild_remedy(),
+            ));
         };
         let view = self.view.clone().expect("S1");
+        let under = format!("{} {}", release.set, release.serial);
+        if self.log.packages_for.as_deref() != Some(under.as_str()) {
+            self.log.packages.clear();
+            self.log.packages_for = Some(under);
+        }
         let mut installed = false;
         let kinds = [("module", &release.modules), ("worker", &release.workers)];
         for (kind, map) in kinds {
@@ -1699,7 +1810,8 @@ impl Ctl {
                     ));
                 }
                 let file = format!("{name}-{version}.tar.gz");
-                if self.log.packages.contains(&file) {
+                let entry = format!("{file}@sha256:{}", t.package.sha256);
+                if self.log.packages.contains(&entry) {
                     continue;
                 }
                 self.cfg
@@ -1728,7 +1840,10 @@ impl Ctl {
                         format!("{kind} install {file} ended with {code}: {text}"),
                     ));
                 }
-                self.log.packages.push(file);
+                self.log
+                    .packages
+                    .retain(|p| p.split_once('@').map(|(f, _)| f) != Some(file.as_str()));
+                self.log.packages.push(entry);
                 self.write_log()?;
                 installed = true;
             }

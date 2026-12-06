@@ -1611,3 +1611,143 @@ fn admin_commands_turned_away_by_the_gate_end_with_exit_5() {
     assert_eq!((a.code, a.id.as_deref()), (5, Some("reset.busy")), "{a:?}");
     assert!(!f.ctl("trust/lists/acme").exists());
 }
+
+// ------------------------------------------------- a fixed choice before ready
+
+/// Removes the containers of the base set and the data volumes, as the person would.
+fn remove_base_and_data(f: &Fakes) {
+    let mut w = f.w();
+    w.view
+        .containers
+        .retain(|c| !c.name.starts_with("i3cm-basis-"));
+    w.view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+}
+
+/// The directory of the state as PID 1 lays it out after a reset.
+fn fresh_ctl(f: &Fakes) {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = f.dir.join("state").join("ctl");
+    if !dir.exists() {
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    }
+}
+
+#[test]
+fn x26_18_a_first_start_that_broke_off_never_becomes_ready_with_a_mixed_state() {
+    for (abort, change) in [
+        ("S5", "raised"),
+        ("S5", "struck"),
+        ("S5", "withdrawn"),
+        ("S4", "raised"),
+        ("S4", "withdrawn"),
+    ] {
+        let tag = format!("x26-18-{abort}-{change}");
+        let mut f = Fakes::with_real_proxy(&tag);
+        if abort == "S5" {
+            f.w().kernel_start_fails = true;
+        } else {
+            f.w().fail_create.insert("i3cm-basis-db".into());
+        }
+        let mut c = Ctl::new(f.config());
+        assert!(c.run().is_err(), "{tag}");
+        drop(c);
+        f.w().kernel_start_fails = false;
+        match change {
+            "raised" => {
+                f.repo.files.insert(
+                    "releases/2026.12.json".into(),
+                    common::release_file("2026.12", 4, &[], false),
+                );
+            }
+            "struck" => {
+                f.repo.files.remove("releases/2026.12.json");
+            }
+            _ => {
+                f.repo.files.insert(
+                    "releases/2026.12.json".into(),
+                    common::release_file("2026.12", 4, &[], true),
+                );
+            }
+        }
+        f.repo.publish(2);
+        let mut c = Ctl::new(f.config());
+        let e = c.run().unwrap_err();
+        let want = if change == "withdrawn" {
+            "release.withdrawn"
+        } else {
+            "release.gone"
+        };
+        assert_eq!(e.code(), want, "{tag}: {e}\n{:#?}", f.lines());
+        let controld::stop::Stop::Waiting { next, .. } = &e else {
+            panic!("{tag}: not waiting: {e}");
+        };
+        assert!(
+            next.contains("reset-state --confirm")
+                && next.contains("i3cm_pgdata")
+                && next.contains("up --restore"),
+            "{tag}: {next}"
+        );
+        let log = controld::state::StageLog::read(&f.ctl("stage.json")).unwrap();
+        assert!(!log.ready && !log.done("S6"), "{tag}: {log:?}");
+        let proxy = &f.proxyd.as_ref().unwrap().proxy;
+        assert_eq!(proxy.latch().release.serial, 3, "{tag}: the choice holds");
+        assert!(!proxy.latch().ready);
+        // The way out with the person: while data volumes exist, the proxy refuses.
+        let shared = Shared::new(
+            f.config(),
+            Arc::new(Mutex::new(c)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut h = host(&f, &shared, b"");
+        h.restart_with = Some(restarted_controller);
+        let reset = req("reset-state", &[("--confirm", "")]);
+        let a = controld::hostcmd::run(&h, &reset);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (3, Some("reset.data_present")),
+            "{tag}: {a:?}"
+        );
+        remove_base_and_data(&f);
+        let a = controld::hostcmd::run(&h, &reset);
+        assert_eq!(a.code, 0, "{tag}: {a:?}");
+        assert!(!f.ctl("start.yaml").exists());
+        // The new start chooses freely.
+        fresh_ctl(&f);
+        let mut c = Ctl::new(f.config());
+        match change {
+            "raised" => {
+                c.run()
+                    .unwrap_or_else(|e| panic!("{tag}: {e}\n{:#?}", f.lines()));
+                assert_eq!(proxy.latch().release.serial, 4, "{tag}");
+            }
+            _ => {
+                let e = c.run().unwrap_err();
+                assert_eq!(e.code(), "start.no_release", "{tag}: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn x26_18_a_package_of_the_same_version_with_another_checksum_is_put_anew() {
+    let f = Fakes::with_real_proxy("x26-18-sha");
+    f.w().kernel_start_fails = true;
+    let mut c = Ctl::new(f.config());
+    assert!(c.run().is_err());
+    drop(c);
+    f.w().kernel_start_fails = false;
+    // The log names the package of the same version with another checksum, under this choice.
+    let path = f.ctl("stage.json");
+    let mut log = controld::state::StageLog::read(&path).unwrap();
+    log.packages = vec![format!("base-mail-1.4.0.tar.gz@sha256:{}", "0".repeat(64))];
+    log.packages_for = Some("2026.12 3".into());
+    log.write(&path).unwrap();
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert_eq!(f.w().installed, ["base-mail-1.4.0.tar.gz"]);
+    let log = controld::state::StageLog::read(&path).unwrap();
+    assert_eq!(log.packages.len(), 1);
+    assert!(!log.packages[0].ends_with(&"0".repeat(64)), "{log:?}");
+}

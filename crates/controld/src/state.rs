@@ -360,12 +360,21 @@ pub struct StageLog {
     pub ready: bool,
     /// The latest entry per stage.
     pub stages: Vec<StageEntry>,
-    /// Package files installed by the package stage.
-    // ASSUMPTION: the kernel 0.11.3 has no `module list` and a repeated `module install` is
-    // not promised; until that is settled the controller keeps the installed package files
-    // here and does not install them again.
+    /// Package files installed by the package stage, each as `<file>@sha256:<hex>` (an
+    /// entry without the checksum, from an earlier build, never matches).
+    // ASSUMPTION: the kernel 0.11.3 has no `module list`, and the proxy does not read files
+    // out of a volume; the controller keeps the installed files with their SHA-256 here and
+    // compares name, version and SHA-256 against the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
+    /// The choice (`<set> <serial>`) the packages were installed under; they count only for
+    /// that choice.
+    #[serde(
+        default,
+        rename = "packagesFor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub packages_for: Option<String>,
 }
 
 impl StageLog {
