@@ -733,3 +733,39 @@ fn the_window_of_a_reset_lets_only_reading_and_stop_pass() {
         200
     );
 }
+
+#[test]
+fn a_pending_list_is_checked_again_against_an_org_update_at_its_confirmation() {
+    let e = env("cert-recheck");
+    let r = e.start();
+    let add = serde_json::to_vec(&json!({
+        "name": "acme", "url": "https://lists.acme.example/i3cm",
+        "registries": ["docker.io/library/acme/"], "modulePrefix": "acme-",
+        "moduleKeys": [], "root": String::from_utf8(root_bytes(3, 1)).unwrap()
+    }))
+    .unwrap();
+    let (s, b) = send(&r.admin_socket, "POST", "/admin/cert-add", &add);
+    assert_eq!(s, 200, "{b}");
+    // The list of i3cm-org now names an image under the prefix of the pending list.
+    let mut files = org_files();
+    let name = "docker.io/library/acme/tool";
+    files.insert(
+        format!("images/{name}/1.0.0.json"),
+        trustcheck::testing::image_file(name, "1.0.0", DIGEST, &["tool"], "foreign"),
+    );
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &files),
+    );
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-confirm",
+        br#"{"name":"acme"}"#,
+    );
+    assert_eq!((s, b["code"].as_str()), (403, Some("admin.invalid")), "{b}");
+    assert!(r.proxy.is_pending("acme"));
+}
