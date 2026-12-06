@@ -1261,77 +1261,151 @@ impl Ctl {
         let mut issued = Issued::read(&issued_path)?;
         let file = bootstrap_file(&tenant);
         let token_path = self.cfg.paths.secret(&file);
-        let token = match read_optional(&token_path)? {
-            Some(b) => String::from_utf8(b).unwrap_or_default(),
-            None => {
-                let y = self.yaml().clone();
-                let mut args = vec![
-                    "init-tenant".into(),
-                    tenant.clone(),
-                    "--admin".into(),
-                    login.clone(),
-                ];
-                if y.development {
-                    args.push("--development".into());
-                }
-                if y.time_zone != "UTC" {
-                    args.push("--time-zone".into());
-                    args.push(y.time_zone.clone());
-                }
-                let cli = self.with_base(|b| b.kernel_cli(args))?;
-                let (code, out) = self.one_shot(cli)?;
-                let token = if code == 0 {
-                    token_from_init(&out)
-                } else {
-                    // ASSUMPTION: an `init-tenant` that fails because the tenant exists (an
-                    // earlier run ended before the token was stored) is followed by
-                    // `create-token`; if that fails too, the stage fails.
-                    let args = vec![
-                        "create-token".into(),
-                        tenant.clone(),
-                        login.clone(),
-                        "--ttl".into(),
-                        "1".into(),
-                    ];
-                    let cli = self.with_base(|b| b.kernel_cli(args))?;
-                    let (code2, out2) = self.one_shot(cli)?;
-                    if code2 != 0 {
-                        return Err(Stop::failed(
-                            "tenant.init_failed",
-                            format!("init-tenant ended with {code}, create-token with {code2}"),
-                        ));
-                    }
-                    first_line(&out2)
-                };
-                let token = token.filter(|t| valid_token(t)).ok_or_else(|| {
-                    Stop::failed("tenant.no_token", "the kernel printed no start token")
-                })?;
-                write_state(&token_path, token.as_bytes(), 0o600)?;
+        let k = self.kernel();
+        // A token left by an earlier run counts only if it has the form of a token and the
+        // kernel takes it; a refused one (expired after a long pause) is dropped with its
+        // mark, and a new one is issued for the tenant that exists by then.
+        let mut tenant_exists = false;
+        let mut token = None;
+        if let Some(b) = read_optional(&token_path)? {
+            let t = String::from_utf8(b).unwrap_or_default();
+            if valid_token(&t) && k.me(&t)?.is_valid() {
+                token = Some(t);
+            } else {
+                self.cfg.out.notice(
+                    "tenant.token_replaced",
+                    &format!("the start token of {tenant} is no longer valid; a new one is issued"),
+                );
+                std::fs::remove_file(&token_path)
+                    .map_err(|e| files::write_failed(&token_path, e))?;
                 issued.tokens.retain(|t| t.tenant != tenant);
-                issued.tokens.push(IssuedToken {
-                    tenant: tenant.clone(),
-                    login: login.clone(),
-                    token_id: String::new(),
-                    file: file.clone(),
-                    issued: now_text(&self.cfg),
-                });
                 issued.format = 1;
                 issued.write(&issued_path)?;
+                tenant_exists = true;
+            }
+        }
+        let token = match token {
+            Some(t) => {
+                // A file without its mark (written by an older build): the mark is added.
+                if !issued.tokens.iter().any(|t| t.tenant == tenant) {
+                    issued.tokens.push(self.mark(&tenant, &login, &file));
+                    issued.format = 1;
+                    issued.write(&issued_path)?;
+                }
+                t
+            }
+            None => {
+                // The mark comes first: whatever happens after it, the next run finds a record
+                // that leads to the revocation of a token in the file.
+                issued.tokens.retain(|t| t.tenant != tenant);
+                issued.tokens.push(self.mark(&tenant, &login, &file));
+                issued.format = 1;
+                issued.write(&issued_path)?;
+                let token = self.issue_start_token(&tenant, &login, tenant_exists)?;
+                write_state(&token_path, token.as_bytes(), 0o600)?;
                 token
             }
         };
-        let k = self.kernel();
-        if !k.me(&token)?.is_valid() {
-            return Err(Stop::failed(
-                "tenant.token_refused",
-                "the kernel refuses the start token",
-            ));
-        }
+        self.wait_synced(&token)?;
         let id = k.own_token_id(&token, self.cfg.now())?;
         for t in issued.tokens.iter_mut().filter(|t| t.tenant == tenant) {
             t.token_id = id.clone();
         }
         issued.write(&issued_path)
+    }
+
+    fn mark(&self, tenant: &str, login: &str, file: &str) -> IssuedToken {
+        IssuedToken {
+            tenant: tenant.to_string(),
+            login: login.to_string(),
+            token_id: String::new(),
+            file: file.to_string(),
+            issued: now_text(&self.cfg),
+        }
+    }
+
+    /// `kernel-cli init-tenant`, or `create-token` for a tenant that exists already.
+    fn issue_start_token(&self, tenant: &str, login: &str, exists: bool) -> Result<String, Stop> {
+        let mut init_code = None;
+        let mut token = None;
+        if !exists {
+            let y = self.yaml().clone();
+            let mut args = vec![
+                "init-tenant".into(),
+                tenant.to_string(),
+                "--admin".into(),
+                login.to_string(),
+            ];
+            if y.development {
+                args.push("--development".into());
+            }
+            if y.time_zone != "UTC" {
+                args.push("--time-zone".into());
+                args.push(y.time_zone.clone());
+            }
+            let cli = self.with_base(|b| b.kernel_cli(args))?;
+            let (code, out) = self.one_shot(cli)?;
+            if code == 0 {
+                token = token_from_init(&out);
+            } else {
+                init_code = Some(code);
+            }
+        }
+        if token.is_none() && (exists || init_code.is_some()) {
+            // ASSUMPTION: an `init-tenant` that fails is taken as "the tenant exists" (an
+            // earlier run ended before the token was stored; the kernel has no exit code of
+            // its own for it) and followed by `create-token`; if that fails too, the stage
+            // fails.
+            let args = vec![
+                "create-token".into(),
+                tenant.to_string(),
+                login.to_string(),
+                "--ttl".into(),
+                "1".into(),
+            ];
+            let cli = self.with_base(|b| b.kernel_cli(args))?;
+            let (code, out) = self.one_shot(cli)?;
+            if code != 0 {
+                return Err(Stop::failed(
+                    "tenant.init_failed",
+                    match init_code {
+                        Some(i) => format!("init-tenant ended with {i}, create-token with {code}"),
+                        None => format!("create-token ended with {code}"),
+                    },
+                ));
+            }
+            token = first_line(&out);
+        }
+        token
+            .filter(|t| valid_token(t))
+            .ok_or_else(|| Stop::failed("tenant.no_token", "the kernel printed no start token"))
+    }
+
+    /// Waits while the kernel brings the tenant to its module versions (`GET /v1/me` says
+    /// `syncing`; other calls answer `503 tenant.syncing`).
+    fn wait_synced(&self, token: &str) -> Result<(), Stop> {
+        let k = self.kernel();
+        let deadline = Instant::now() + self.cfg.times.healthy;
+        loop {
+            match k.me(token)? {
+                TokenState::Refused => {
+                    return Err(Stop::failed(
+                        "tenant.token_refused",
+                        "the kernel refuses the start token",
+                    ))
+                }
+                TokenState::Valid(me) if !me.syncing => return Ok(()),
+                TokenState::Valid(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(Stop::failed_with(
+                    "tenant.syncing",
+                    "the tenant is still being brought to its module versions",
+                    6,
+                ));
+            }
+            self.sleep(self.cfg.times.poll);
+        }
     }
 
     // ---------------------------------------------------------------- S9
