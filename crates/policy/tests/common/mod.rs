@@ -238,6 +238,7 @@ pub fn view(state: &ProxyState) -> RuntimeView {
             labels: labels(state, dep, None),
             internal: kind.internal(),
             gateway: Some("10.89.1.1".into()),
+            subnet: Some("10.89.1.0/24".into()),
         });
     };
     add_net(NetworkKind::Db, "basis");

@@ -70,7 +70,7 @@ fn kernel_with_trusted_proxy_and_time_zone() {
     f.env = vec![
         database_url(&s),
         "I3CM_PUBLIC_URL=https://i3cm.example.org".into(),
-        "I3CM_TRUSTED_PROXIES=10.89.2.5".into(),
+        "I3CM_TRUSTED_PROXIES=10.89.1.0/24".into(),
         "I3CM_TIMEZONE=Europe/Berlin".into(),
     ];
     assert_allow(&create(&s, &v, &name, &render_value(&s, &f)));

@@ -85,8 +85,12 @@ pub fn parse_networks(v: &Value) -> (Vec<NetworkInfo>, Vec<Ipv4Net>) {
     let mut subnets = Vec::new();
     for n in v.as_array().into_iter().flatten() {
         let mut gateway = None;
+        let mut subnet = None;
         for c in n["IPAM"]["Config"].as_array().into_iter().flatten() {
             if let Some(net) = c["Subnet"].as_str().and_then(Ipv4Net::parse) {
+                if subnet.is_none() {
+                    subnet = Some(format!("{}/{}", net.addr, net.len));
+                }
                 subnets.push(net);
             }
             if gateway.is_none() {
@@ -99,6 +103,7 @@ pub fn parse_networks(v: &Value) -> (Vec<NetworkInfo>, Vec<Ipv4Net>) {
             labels: labels(&n["Labels"]),
             internal: n["Internal"].as_bool().unwrap_or(false),
             gateway,
+            subnet,
         });
     }
     (nets, subnets)
@@ -146,4 +151,21 @@ pub fn read_view(socket: &Path) -> Result<ViewData, RuntimeError> {
 /// Reads one JSON answer of the runtime (status 200 only).
 pub fn get(socket: &Path, target: &str) -> Result<Value, RuntimeError> {
     get_json(socket, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks_carry_their_first_ipv4_subnet() {
+        let v = serde_json::json!([{"Id": "n1", "Name": "i3cm-basis", "Labels": {},
+            "IPAM": {"Config": [{"Subnet": "fd00::/64"},
+                                {"Subnet": "10.89.1.0/24", "Gateway": "10.89.1.1"}]}},
+            {"Id": "n2", "Name": "x", "IPAM": {"Config": []}}]);
+        let (nets, subnets) = parse_networks(&v);
+        assert_eq!(nets[0].subnet.as_deref(), Some("10.89.1.0/24"));
+        assert_eq!(nets[1].subnet, None);
+        assert_eq!(subnets.len(), 1);
+    }
 }

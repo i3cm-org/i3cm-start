@@ -171,9 +171,9 @@ pub fn database_url(prefix: &str, password: &str) -> String {
 }
 
 /// The free environment of `kernel` and `kernel-cli`, in the order the proxy checks it.
-// ASSUMPTION: in this build stage `I3CM_TRUSTED_PROXIES` is not set (its address is known
-// only after `ui` runs, and `ui` needs the kernel's name first); `I3CM_SOLO_PEERS` is not
-// in the template of `policy` yet. Both come with the entrance in the next build stage.
+// In this build stage neither `I3CM_TRUSTED_PROXIES` nor `I3CM_SOLO_PEERS` is set: both are
+// the subnet of the base network and come with the entrance in the next build stage (the
+// proxy already accepts exactly that subnet and nothing else).
 pub fn kernel_env(inputs: &Inputs, password: &str, time_zone: &str) -> Vec<String> {
     vec![
         format!(

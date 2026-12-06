@@ -737,10 +737,11 @@ fn check_ports(
 }
 
 /// Free environment keys of `kernel` and `kernel-cli`.
-const KERNEL_FREE_ENV: [&str; 4] = [
+const KERNEL_FREE_ENV: [&str; 5] = [
     "I3CM_DATABASE_URL",
     "I3CM_PUBLIC_URL",
     "I3CM_TRUSTED_PROXIES",
+    "I3CM_SOLO_PEERS",
     "I3CM_TIMEZONE",
 ];
 
@@ -787,7 +788,16 @@ fn check_env(
                 match key {
                     "I3CM_DATABASE_URL" => check_database_url(state, value)?,
                     "I3CM_PUBLIC_URL" => check_public_url(state, value)?,
-                    "I3CM_TRUSTED_PROXIES" => check_trusted_proxies(state, view, value)?,
+                    "I3CM_TRUSTED_PROXIES" => check_basis_subnet(state, view, key, value)?,
+                    "I3CM_SOLO_PEERS" => {
+                        if !state.modes.contains(&crate::state::Mode::Solo) {
+                            return deny(
+                                "env.solo_peers",
+                                "I3CM_SOLO_PEERS belongs to the profile single only",
+                            );
+                        }
+                        check_basis_subnet(state, view, key, value)?
+                    }
                     "I3CM_TIMEZONE" => {
                         if !is_time_zone(value) {
                             return deny("env.timezone", "invalid time zone");
@@ -850,34 +860,27 @@ fn check_public_url(state: &ProxyState, value: &str) -> Check {
     )
 }
 
-// A single address exactly as the runtime reports it for the
-// `proxy` or `ui` container in `P-basis`, or the gateway of `P-basis` behind a host proxy
-// when the kernel serves the UI; in `solo` with the kernel serving the UI it is not set.
-fn check_trusted_proxies(state: &ProxyState, view: &RuntimeView, value: &str) -> Check {
-    let p = state.prefix();
-    let basis = format!("{p}-basis");
-    let mut allowed: Vec<String> = Vec::new();
-    for c in view.containers.iter().filter(|c| state.owns(&c.labels)) {
-        if matches!(c.role(), Some(Role::Proxy) | Some(Role::Ui)) {
-            if let Some(a) = c.addresses.get(&basis) {
-                allowed.push(a.clone());
-            }
-        }
-    }
-    if state.behind_proxy && state.features.kernel_serves_ui {
-        if let Some(n) = view.network(&basis).filter(|n| state.owns(&n.labels)) {
-            if let Some(g) = &n.gateway {
-                allowed.push(g.clone());
-            }
-        }
-    }
-    if allowed.iter().any(|a| a == value) {
-        Ok(())
-    } else {
-        deny(
-            "env.trusted_proxies",
-            "I3CM_TRUSTED_PROXIES is not the address of the proxy in front",
-        )
+/// `I3CM_TRUSTED_PROXIES` and `I3CM_SOLO_PEERS`: exactly the subnet of the instance's own
+/// `P-basis`, as the runtime reports it. Only `kernel`, `proxy` and `ui` are ever attached to
+/// that network (see `check_networks`), so the subnet names the entrance and the gateway of
+/// the host, never a deployment or a one-shot container. Not an address: the address of the
+/// entrance is known only after it runs, while the kernel needs the value when it is created.
+fn check_basis_subnet(state: &ProxyState, view: &RuntimeView, key: &str, value: &str) -> Check {
+    let basis = format!("{}-basis", state.prefix());
+    let subnet = view
+        .network(&basis)
+        .filter(|n| state.owns(&n.labels) && n.name == basis)
+        .and_then(|n| n.subnet.clone());
+    match subnet {
+        Some(sn) if sn == value => Ok(()),
+        _ => deny(
+            if key == "I3CM_SOLO_PEERS" {
+                "env.solo_peers"
+            } else {
+                "env.trusted_proxies"
+            },
+            format!("{key} is not the subnet of the network {basis}"),
+        ),
     }
 }
 

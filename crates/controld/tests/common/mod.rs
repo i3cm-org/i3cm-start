@@ -699,6 +699,7 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                 labels,
                 internal: v["Internal"].as_bool().unwrap_or(false),
                 gateway: None,
+                subnet: None,
             });
             (201, json!({"Id": id}).to_string().into_bytes())
         }

@@ -445,6 +445,8 @@ pub struct NetworkInfo {
     pub internal: bool,
     /// Gateway address, if known.
     pub gateway: Option<String>,
+    /// The first IPv4 subnet (`a.b.c.d/n`), if known.
+    pub subnet: Option<String>,
 }
 
 /// What the proxy read from the runtime before deciding. Contains objects of all instances;

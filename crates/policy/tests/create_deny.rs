@@ -872,6 +872,61 @@ fn trusted_proxies_foreign() {
 }
 
 #[test]
+fn trusted_proxies_is_the_subnet_not_an_address() {
+    let s = solo_dev();
+    for value in ["10.89.1.1", "10.89.1.5", "10.89.0.0/16", "10.89.1.0/25"] {
+        let (name, mut f) = free(&s, Role::Kernel);
+        f.env.push(format!("I3CM_TRUSTED_PROXIES={value}"));
+        assert_deny(
+            &create(&s, &view(&s), &name, &render_value(&s, &f)),
+            "env.trusted_proxies",
+        );
+    }
+}
+
+#[test]
+fn solo_peers_is_the_subnet_and_only_single() {
+    let s = solo_dev();
+    let (name, mut f) = free(&s, Role::Kernel);
+    f.env.push("I3CM_SOLO_PEERS=10.89.1.0/24".into());
+    assert_allow(&create(&s, &view(&s), &name, &render_value(&s, &f)));
+    let (name, mut f) = free(&s, Role::Kernel);
+    f.env.push("I3CM_SOLO_PEERS=0.0.0.0/0".into());
+    assert_deny(
+        &create(&s, &view(&s), &name, &render_value(&s, &f)),
+        "env.solo_peers",
+    );
+    let b = backend();
+    let (name, mut f) = free(&b, Role::Kernel);
+    f.env[1] = "I3CM_PUBLIC_URL=https://i3cm.example.org".into();
+    f.env.push("I3CM_SOLO_PEERS=10.89.1.0/24".into());
+    assert_deny(
+        &create(&b, &view(&b), &name, &render_value(&b, &f)),
+        "env.solo_peers",
+    );
+}
+
+#[test]
+fn only_kernel_proxy_and_ui_join_the_base_network() {
+    for role in [
+        Role::Db,
+        Role::KernelCli,
+        Role::DbCli,
+        Role::Pkg,
+        Role::Secret,
+        Role::Runner,
+        Role::Drone,
+        Role::Tool,
+        Role::Egress,
+        Role::Relay,
+    ] {
+        deny_after(role, "network.not_allowed", |b| {
+            set(b, "/NetworkingConfig/EndpointsConfig/i3cm-basis", json!({}))
+        });
+    }
+}
+
+#[test]
 fn bad_time_zone() {
     let s = solo_dev();
     let (name, mut f) = free(&s, Role::Kernel);
