@@ -109,10 +109,12 @@ The image is `ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`: always by digest, ne
 3. **Check the signature:**
    `cosign verify --key cosign.pub --insecure-ignore-tlog=true ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`
    (signed with a fixed key, without a transparency log entry). A failed check is a stop.
-4. **Pull exactly that image and note its id.**
+4. **Pull exactly that image and compare it before anything starts.**
    `<rt> pull ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`, then
-   `<rt> image inspect --format '{{.Id}}' ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`. Keep
-   the id for step 3.
+   `<rt> image inspect --format '{{.Id}} {{.RepoDigests}}' ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`.
+   The digests it lists must contain the `<digest>` whose signature you checked; if not,
+   stop. Keep the id for step 3. From here on the image is started only with
+   `--pull=never`, so the runtime uses this local image and fetches nothing again.
 5. **Without `cosign`** do not install it. With Docker, or for a backend: stop and name the
    two ways (the person installs `cosign`, or runs the check elsewhere and tells you the
    result). With rootless Podman on a single seat: explain that the image would then start
@@ -165,9 +167,13 @@ exactly two mounts, the socket and the state volume.
 The README also names a short command (`… run --rm -it … up single`). It is not yet
 available; do not use it, and do not use `--replace`.
 
-**Right after the start, compare the image.**
-`<rt> inspect i3cm-start --format '{{.Image}}'` must answer the id you noted in step 2. If it
-differs, stop the container (`<rt> stop i3cm-start`), stop, and report both ids.
+**Right after the start, cross-check the image.** The comparison was made before the start
+(step 2); this confirms it. `<rt> container inspect i3cm-start --format '{{.Image}}'` must
+answer the id you noted in step 2. If it differs, stop the container
+(`<rt> stop i3cm-start`), stop, and report both ids. The stopped container and the volume
+`i3cm-start-state` then remain and would block the next run of this prompt: name them to the
+person, and remove them (`<rt> rm i3cm-start`, `<rt> volume rm i3cm-start-state`) only after
+their explicit yes.
 
 **Watch the start.** `i3cm-start` works in stages: `<rt> logs i3cm-start`. Every line that
 counts has the form `i3cm-start: <event> <id> <rest>`. Below, `S` is
@@ -197,11 +203,11 @@ the instance is ready, with the address from `status`, not from the line.
 
 Then:
 
-- `S check`. Report every point that is missing with the command it names. For
-  `host.no_autostart` tell the person: "After a restart of this machine the instance does not
+- `S check`. Report every point that is missing with the command it names. The point for
+  the autostart is `host.autostart`; when it is missing (the instance then reports
+  `host.no_autostart`), tell the person: "After a restart of this machine the instance does not
   come back by itself. Once, run: `<command from check>`." Run it only after a yes, and only
-  if it needs no root. If `check` does not name the autostart at all (not yet available in
-  every release), tell the person the line of the README's table "After a restart of the
+  if it needs no root. If `check` lists `host.autostart` as open ("not checked by this build"), tell the person the line of the README's table "After a restart of the
   machine" that fits the runtime.
 - The port: `<rt> port <container that publishes the UI port>` (`S status` names it) must show
   `127.0.0.1`. If it shows `0.0.0.0`, stop and tell the person.

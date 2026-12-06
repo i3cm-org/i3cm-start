@@ -207,9 +207,10 @@ release).
 | Docker with a root daemon | nothing |
 | macOS, Windows (not tested yet) | start the machine: `podman machine start`, or Docker Desktop |
 
-`podman exec i3cm-start i3cm-start check` tells you what is missing on the host. That it also
-names a missing autostart (`host.no_autostart`) is not yet available: until then, go by
-the table above.
+`podman exec i3cm-start i3cm-start check` tells you what is missing on the host. Its point
+`host.autostart` is listed as open in this release ("not checked by this build"); that
+`check` finds a missing autostart itself and reports `host.no_autostart` is not yet
+available. Until then, go by the table above.
 
 ## Commands for later
 
