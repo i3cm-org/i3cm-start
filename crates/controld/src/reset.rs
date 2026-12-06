@@ -21,17 +21,14 @@ pub const ID_FILE: &str = "reset.id";
 /// How long a reset rests before the proxy recorded it (R2), in seconds.
 pub const PENDING_SECONDS: i64 = 600;
 
-/// The form of an id: 8 to 64 characters of `[a-z0-9]` (the proxy checks the same).
+/// The form of an id: exactly 32 lowercase hex digits (the proxy checks the same).
 pub fn valid_id(id: &str) -> bool {
-    (8..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    policy::names::is_lower_hex(id, 32)
 }
 
 /// A new id: 32 hex digits.
 pub fn new_id() -> Result<String, Stop> {
-    crate::files::random_hex(16).map_err(|e| Stop::failed("reset.id", format!("no random id: {e}")))
+    crate::files::random_hex(32).map_err(|e| Stop::failed("reset.id", format!("no random id: {e}")))
 }
 
 /// The id `ctl/reset.id` carries, if any.
@@ -102,23 +99,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ctl = dir.join("ctl");
         std::fs::create_dir_all(&ctl).unwrap();
-        assert!(set_aside(&ctl, "abcdef12", 0).is_err());
-        std::fs::write(ctl.join(ID_FILE), "other123").unwrap();
-        assert!(set_aside(&ctl, "abcdef12", 0).is_err());
-        std::fs::write(ctl.join(ID_FILE), "abcdef12\n").unwrap();
-        let to = set_aside(&ctl, "abcdef12", 0).unwrap();
+        assert!(set_aside(&ctl, "abcdef12abcdef12abcdef12abcdef12", 0).is_err());
+        std::fs::write(ctl.join(ID_FILE), "0123012301230123012301230123ffff").unwrap();
+        assert!(set_aside(&ctl, "abcdef12abcdef12abcdef12abcdef12", 0).is_err());
+        std::fs::write(ctl.join(ID_FILE), "abcdef12abcdef12abcdef12abcdef12\n").unwrap();
+        let to = set_aside(&ctl, "abcdef12abcdef12abcdef12abcdef12", 0).unwrap();
         assert!(to.ends_with("ctl.discarded-19700101T000000Z"));
         assert!(!ctl.exists());
         assert_eq!(
-            aside_of(&ctl, "abcdef12").as_deref(),
+            aside_of(&ctl, "abcdef12abcdef12abcdef12abcdef12").as_deref(),
             Some("ctl.discarded-19700101T000000Z")
         );
         // Another call of the same reset: the directory set aside counts.
-        assert_eq!(set_aside(&ctl, "abcdef12", 5).unwrap(), to);
+        assert_eq!(
+            set_aside(&ctl, "abcdef12abcdef12abcdef12abcdef12", 5).unwrap(),
+            to
+        );
         // The same second again: a counter.
         std::fs::create_dir_all(&ctl).unwrap();
-        std::fs::write(ctl.join(ID_FILE), "abcdef12").unwrap();
-        let to = set_aside(&ctl, "abcdef12", 0).unwrap();
+        std::fs::write(ctl.join(ID_FILE), "abcdef12abcdef12abcdef12abcdef12").unwrap();
+        let to = set_aside(&ctl, "abcdef12abcdef12abcdef12abcdef12", 0).unwrap();
         assert!(to.ends_with("ctl.discarded-19700101T000000Z-2"), "{to:?}");
         assert!(valid_id(&new_id().unwrap()));
         assert!(!valid_id("UPPER123") && !valid_id("short"));

@@ -87,22 +87,34 @@ fn host_is_set_once() {
             &r.admin_socket,
             "POST",
             "/admin/reset-state",
-            br#"{"id":"abcdef12"}"#
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
         )
         .0,
         200
     );
     assert_eq!(r.proxy.latch().host, "");
-    assert_eq!(
+    let host = || {
         send(
             &r.controller_socket,
             "POST",
             "/i3cm/host",
-            br#"{"host":"other"}"#
+            br#"{"host":"other"}"#,
+        )
+        .0
+    };
+    // In the window of the reset nothing is set; after its end, once.
+    assert_eq!(host(), 409);
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/reset-done",
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
         )
         .0,
         200
     );
+    assert_eq!(host(), 200);
 }
 
 #[test]

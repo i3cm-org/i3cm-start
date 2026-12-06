@@ -460,7 +460,7 @@ fn ready_is_one_way_and_persons_only_before() {
             &r.admin_socket,
             "POST",
             "/admin/reset-state",
-            br#"{"id":"abcdef12"}"#
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
         )
         .0,
         200
@@ -472,14 +472,29 @@ fn ready_is_one_way_and_persons_only_before() {
             &r.controller_socket,
             "POST",
             "/admin/reset-state",
-            br#"{"id":"abcdef12"}"#
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
         )
         .0,
         403
     );
     assert!(e.runtime.changes().is_empty());
-    // reset-state also empties the persons; before "ready" the controller sets them again.
+    // reset-state also empties the persons; in its window nothing is set, after its end
+    // (before "ready") the controller sets them again.
     assert!(r.proxy.latch().persons.is_empty());
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/persons", persons).0,
+        409
+    );
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/reset-done",
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
     assert_eq!(
         send(&r.controller_socket, "POST", "/i3cm/persons", persons).0,
         200
@@ -680,7 +695,7 @@ fn admin_socket_commands() {
             &r.admin_socket,
             "POST",
             "/admin/reset-state",
-            br#"{"id":"abcdef12"}"#
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
         )
         .0,
         200
@@ -722,39 +737,110 @@ fn a_reset_has_an_id_a_snapshot_and_an_abort() {
     // Without an id, or with a malformed one: refused.
     assert_eq!(admin("/admin/reset-state", "").0, 400);
     assert_eq!(admin("/admin/reset-state", r#"{"id":"X"}"#).0, 400);
-    assert_eq!(admin("/admin/reset-state", r#"{"id":"abcdef12"}"#).0, 200);
+    assert_eq!(
+        admin(
+            "/admin/reset-state",
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
     let l = r.proxy.latch();
     assert!(!l.ready && l.persons.is_empty() && l.host.is_empty());
     assert_eq!(l.targets_version, version, "the versions of the lists stay");
-    assert_eq!(l.reset.as_ref().unwrap().id, "abcdef12");
+    assert_eq!(
+        l.reset.as_ref().unwrap().id,
+        "abcdef12abcdef12abcdef12abcdef12"
+    );
     // The same id again changes nothing; another one is refused.
-    assert_eq!(admin("/admin/reset-state", r#"{"id":"abcdef12"}"#).0, 200);
-    assert_eq!(admin("/admin/reset-state", r#"{"id":"12345678"}"#).0, 409);
-    assert_eq!(admin("/admin/reset-abort", r#"{"id":"12345678"}"#).0, 409);
+    assert_eq!(
+        admin(
+            "/admin/reset-state",
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        admin(
+            "/admin/reset-state",
+            r#"{"id":"12345678123456781234567812345678"}"#
+        )
+        .0,
+        409
+    );
+    assert_eq!(
+        admin(
+            "/admin/reset-abort",
+            r#"{"id":"12345678123456781234567812345678"}"#
+        )
+        .0,
+        409
+    );
     // GET /i3cm/self names the id (the own container is not identified here).
     let (_, me) = send(&r.controller_socket, "GET", "/i3cm/self", b"");
     assert_eq!(
         (me["reset"].as_str(), me["ready"].as_bool()),
-        (Some("abcdef12"), Some(false))
+        (Some("abcdef12abcdef12abcdef12abcdef12"), Some(false))
     );
     // The abort restores the snapshot from before.
-    assert_eq!(admin("/admin/reset-abort", r#"{"id":"abcdef12"}"#).0, 200);
+    assert_eq!(
+        admin(
+            "/admin/reset-abort",
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
     let l = r.proxy.latch();
     assert!(l.ready && l.reset.is_none() && l.host == "h1");
     assert_eq!(l.persons.len(), 1);
-    assert_eq!(admin("/admin/reset-abort", r#"{"id":"abcdef12"}"#).0, 200);
-    // reset-done ends it only with its id; "ready" ends it as well.
-    assert_eq!(admin("/admin/reset-state", r#"{"id":"abcdef12"}"#).0, 200);
-    assert_eq!(admin("/admin/reset-done", r#"{"id":"12345678"}"#).0, 200);
-    assert!(r.proxy.latch().reset.is_some());
-    assert_eq!(admin("/admin/reset-done", r#"{"id":"abcdef12"}"#).0, 200);
-    assert!(r.proxy.latch().reset.is_none());
-    assert_eq!(admin("/admin/reset-state", r#"{"id":"abcdef34"}"#).0, 200);
     assert_eq!(
-        send(&r.controller_socket, "POST", "/i3cm/ready", b"").0,
+        admin(
+            "/admin/reset-abort",
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
+    // reset-done ends it only with its id; "ready" never ends it (refused in the window).
+    assert_eq!(
+        admin(
+            "/admin/reset-state",
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        admin(
+            "/admin/reset-done",
+            r#"{"id":"12345678123456781234567812345678"}"#
+        )
+        .0,
+        200
+    );
+    assert!(r.proxy.latch().reset.is_some());
+    assert_eq!(
+        admin(
+            "/admin/reset-done",
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
         200
     );
     assert!(r.proxy.latch().reset.is_none());
+    assert_eq!(
+        admin(
+            "/admin/reset-state",
+            r#"{"id":"abcdef34abcdef34abcdef34abcdef34"}"#
+        )
+        .0,
+        200
+    );
+    let (s, b) = send(&r.controller_socket, "POST", "/i3cm/ready", b"");
+    assert_eq!((s, b["code"].as_str()), (409, Some("reset.in_progress")));
+    assert!(r.proxy.latch().reset.is_some());
 }
 
 #[test]
@@ -774,12 +860,50 @@ fn a_reset_is_refused_while_data_volumes_exist() {
         &r.admin_socket,
         "POST",
         "/admin/reset-state",
-        br#"{"id":"abcdef12"}"#,
+        br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
     );
     assert_eq!(
         (s, b["code"].as_str()),
         (403, Some("reset.data_present")),
         "{b}"
+    );
+    assert!(r.proxy.latch().reset.is_none());
+}
+
+#[test]
+fn reset_done_checks_the_data_volumes_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let data = Arc::new(AtomicBool::new(false));
+    let d2 = data.clone();
+    let handler: Handler = Arc::new(move |r: &Recorded| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1.44/volumes") if d2.load(Ordering::SeqCst) => Some((
+            200,
+            serde_json::to_vec(&json!({"Volumes": [{"Name": "i3cm_pgdata", "Labels": {
+                "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"}}]}))
+            .unwrap(),
+        )),
+        _ => None,
+    });
+    let e = env_with("reset-done-data", Some(handler));
+    let r = proxyd::start(e.config(true)).unwrap();
+    let id = br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#;
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/reset-state", id).0,
+        200
+    );
+    // Data volumes were restored in the meantime: the reset stays open.
+    data.store(true, Ordering::SeqCst);
+    let (s, b) = send(&r.admin_socket, "POST", "/admin/reset-done", id);
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("reset.data_present")),
+        "{b}"
+    );
+    assert!(r.proxy.latch().reset.is_some());
+    // --abort leads back.
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/reset-abort", id).0,
+        200
     );
     assert!(r.proxy.latch().reset.is_none());
 }

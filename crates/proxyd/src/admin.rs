@@ -48,10 +48,7 @@ struct IdBody {
 /// The id of a reset: 8 to 64 characters of `[a-z0-9]`.
 // ASSUMPTION: the form of the id is not fixed; the controller makes 32 hex digits.
 pub fn valid_reset_id(id: &str) -> bool {
-    (8..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    trustcheck::hex::is_lower_hex(id, 32)
 }
 
 #[derive(Deserialize)]
@@ -310,7 +307,7 @@ impl Proxy {
             Err(a) => return a,
         };
         if !valid_reset_id(&b.id) {
-            return Answer::deny(400, "body.invalid", "the id is 8 to 64 characters [a-z0-9]");
+            return Answer::deny(400, "body.invalid", "the id is 32 lowercase hex digits");
         }
         match self.data_volumes() {
             Ok(found) if !found.is_empty() => {
@@ -338,6 +335,8 @@ impl Proxy {
             ready: latch.ready,
             persons: latch.persons.clone(),
             host: latch.host.clone(),
+            release: latch.release.clone(),
+            previous_release: latch.previous_release.clone(),
         });
         latch.ready = false;
         latch.persons.clear();
@@ -350,8 +349,9 @@ impl Proxy {
         Answer::json(200, json!({"id": b.id}))
     }
 
-    /// `reset-abort {id}`: the proxy restores `ready`, `persons` and `host` from its own
-    /// snapshot and ends the reset; nothing comes from the controller.
+    /// `reset-abort {id}`: the proxy restores `ready`, `persons`, `host`, `release` and
+    /// `previousRelease` from its own snapshot and ends the reset; nothing comes from the
+    /// controller.
     fn reset_abort(&self, body: &[u8]) -> Answer {
         let b: IdBody = match parse_strict(body) {
             Ok(b) => b,
@@ -368,6 +368,8 @@ impl Proxy {
         latch.ready = r.ready;
         latch.persons = r.persons;
         latch.host = r.host;
+        latch.release = r.release;
+        latch.previous_release = r.previous_release;
         latch.reset = None;
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;
@@ -375,12 +377,35 @@ impl Proxy {
         Answer::json(200, json!({"reset": null, "restored": true}))
     }
 
-    /// `reset-done {id}` (R6): ends the reset if the id matches; otherwise nothing.
+    /// `reset-done {id}` (R6): ends the reset if the id matches and still no data volume
+    /// exists; otherwise nothing.
     fn reset_done(&self, body: &[u8]) -> Answer {
         let b: IdBody = match parse_strict(body) {
             Ok(b) => b,
             Err(a) => return a,
         };
+        let begun = self
+            .lock()
+            .latch
+            .reset
+            .as_ref()
+            .is_some_and(|r| r.id == b.id);
+        if begun {
+            match self.data_volumes() {
+                Ok(found) if !found.is_empty() => {
+                    return Answer::deny(
+                        403,
+                        "reset.data_present",
+                        &format!(
+                            "data volumes exist: {}; end the reset with reset-state --abort",
+                            found.join(", ")
+                        ),
+                    )
+                }
+                Ok(_) => {}
+                Err(a) => return a,
+            }
+        }
         let mut inner = self.lock();
         if inner.latch.reset.as_ref().is_some_and(|r| r.id == b.id) {
             let mut latch = inner.latch.clone();

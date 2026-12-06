@@ -740,12 +740,14 @@ fn a_reset_that_stopped_after_the_proxy_is_continued_or_ended() {
     assert!(proxy.latch().reset.is_none());
     assert!(!f.ctl("start.yaml").exists());
     // Another id while the proxy holds one: 409, exit 5 (the proxy refuses it directly).
-    let body = serde_json::to_vec(&serde_json::json!({"id": "aaaaaaaa"})).unwrap();
+    let body =
+        serde_json::to_vec(&serde_json::json!({"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})).unwrap();
     assert_eq!(
         h4.admin("POST", "/admin/reset-state", &body).unwrap().0,
         200
     );
-    let other = serde_json::to_vec(&serde_json::json!({"id": "bbbbbbbb"})).unwrap();
+    let other =
+        serde_json::to_vec(&serde_json::json!({"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})).unwrap();
     let (s, v) = h4.admin("POST", "/admin/reset-state", &other).unwrap();
     assert_eq!((s, v["code"].as_str()), (409, Some("reset.in_progress")));
 }
@@ -1144,7 +1146,7 @@ fn a_reset_whose_directory_is_no_longer_the_checked_one_fails() {
     h.restart_with = Some(restarted_controller);
     // Just before R3, ctl/ carries another id and nothing is set aside under this one.
     h.before_r3 = Some(|h| {
-        std::fs::write(h.f.ctl("reset.id"), "0123456789abcdef").unwrap();
+        std::fs::write(h.f.ctl("reset.id"), "0123456789abcdef0123456789abcdef").unwrap();
     });
     let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
     assert_eq!(

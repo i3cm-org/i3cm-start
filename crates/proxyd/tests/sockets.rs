@@ -129,7 +129,7 @@ fn only_the_expected_uid_may_call() {
         &r.admin_socket,
         "POST",
         "/admin/reset-state",
-        br#"{"id":"abcdef12"}"#,
+        br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
     );
     assert_eq!(s, 403);
     assert!(e.runtime.all().is_empty());
@@ -616,6 +616,88 @@ fn prefixes_are_checked_against_pending_lists_too() {
             "POST",
             "/admin/cert-confirm",
             br#"{"name":"other"}"#
+        )
+        .0,
+        200
+    );
+}
+
+#[test]
+fn the_window_of_a_reset_lets_only_reading_and_stop_pass() {
+    let e = env("window");
+    let r = e.start();
+    let id = br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#;
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/reset-state", id).0,
+        200
+    );
+    let persons = br#"{"persons":[{"tenant":"acme","login":"alice"}]}"#.to_vec();
+    let create = serde_json::to_vec(&json!({"Image": "x"})).unwrap();
+    let own_stop = format!("/v1.44/containers/{OWN_ID}/stop");
+    let calls: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("POST", "/i3cm/persons", persons),
+        ("POST", "/i3cm/ready", vec![]),
+        ("POST", "/i3cm/host", br#"{"host":"h1"}"#.to_vec()),
+        ("POST", "/i3cm/release", br#"{"set":"2026.10"}"#.to_vec()),
+        ("POST", "/i3cm/trust-update", org_update(1, &org_files())),
+        (
+            "POST",
+            "/i3cm/deployment",
+            br#"{"id":"mail","block":2}"#.to_vec(),
+        ),
+        ("POST", "/i3cm/self-connect", vec![]),
+        ("POST", "/i3cm/take-file", vec![]),
+        (
+            "POST",
+            "/v1.44/containers/create?name=i3cm-basis-kernel",
+            create,
+        ),
+        ("POST", "/v1.44/containers/abc/start", vec![]),
+        ("POST", "/v1.44/containers/abc/kill", vec![]),
+        ("DELETE", "/v1.44/containers/abc", vec![]),
+        (
+            "POST",
+            "/v1.44/volumes/create",
+            br#"{"Name":"i3cm_data"}"#.to_vec(),
+        ),
+        ("DELETE", "/v1.44/volumes/i3cm_data", vec![]),
+        // The own container is never stopped through the window.
+        ("POST", &own_stop, vec![]),
+    ];
+    for (m, t, b) in &calls {
+        let (s, v) = send(&r.controller_socket, m, t, b);
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (409, Some("reset.in_progress")),
+            "{m} {t}: {v}"
+        );
+    }
+    assert!(e.runtime.changes().is_empty());
+    let l = r.proxy.latch();
+    assert!(!l.ready && l.persons.is_empty() && l.host.is_empty());
+    assert_eq!(l.reset.unwrap().id, "abcdef12abcdef12abcdef12abcdef12");
+    // Reading calls pass, and stop reaches the policy (an unknown container: not 409).
+    assert_eq!(send(&r.controller_socket, "GET", "/i3cm/trust", b"").0, 200);
+    let (s, _) = send(&r.controller_socket, "GET", "/v1.44/containers/json", b"");
+    assert_eq!(s, 200);
+    let (s, v) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/containers/abc/stop",
+        b"",
+    );
+    assert_ne!(s, 409, "{v}");
+    // The admin socket ends it; then the calls pass again.
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/reset-done", id).0,
+        200
+    );
+    assert_eq!(
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/host",
+            br#"{"host":"h1"}"#
         )
         .0,
         200

@@ -120,7 +120,7 @@ impl Shared {
             actions: Default::default(),
             reset_pending: Arc::new(Mutex::new(None)),
             reset_before: Arc::new(Mutex::new(None)),
-            run_id: crate::files::random_hex(8).unwrap_or_else(|_| {
+            run_id: crate::files::random_hex(32).unwrap_or_else(|_| {
                 format!("{}-{}", std::process::id(), crate::config::system_now())
             }),
         }

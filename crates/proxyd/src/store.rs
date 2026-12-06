@@ -245,6 +245,12 @@ pub struct ResetDoc {
     pub persons: Vec<PersonDoc>,
     /// `host` before.
     pub host: String,
+    /// `release` before.
+    #[serde(default)]
+    pub release: ReleaseDoc,
+    /// `previousRelease` before.
+    #[serde(default, rename = "previousRelease")]
+    pub previous_release: Option<ReleaseDoc>,
 }
 
 /// `release` of `latch.json`.

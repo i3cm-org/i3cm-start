@@ -208,9 +208,9 @@ fn a_begun_reset_halts_only_in_the_checked_directory() {
     let f = Fakes::new("reset-incomplete");
     ready(&f);
     // The proxy holds a reset and is not ready; ctl/ still carries reset.id.
-    f.w().reset = Some("abcdef0123456789".into());
+    f.w().reset = Some("abcdef0123456789abcdef0123456789".into());
     f.w().state.ready = false;
-    std::fs::write(f.ctl("reset.id"), "abcdef0123456789").unwrap();
+    std::fs::write(f.ctl("reset.id"), "abcdef0123456789abcdef0123456789").unwrap();
     assert_eq!(run(&f).unwrap_err().code(), "state.reset_incomplete");
     // A new ctl/ (no reset.id): the start goes on, and "ready" ends the reset; the first
     // line of the new log names the reset and the set-aside directory.

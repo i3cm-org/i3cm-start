@@ -320,7 +320,38 @@ fn digest_in(text: &str) -> Option<String> {
     trustcheck::hex::is_lower_hex(hex, 64).then(|| format!("sha256:{hex}"))
 }
 
+/// The answer to every changing call while a reset-state is begun.
+fn window_answer() -> Answer {
+    Answer::deny(
+        409,
+        "reset.in_progress",
+        "a reset-state is begun; only reading calls and stop pass until it ends",
+    )
+}
+
 impl Proxy {
+    /// The window of a begun reset-state: only `GET` and `stop` of a container (the policy
+    /// admits only containers of this instance; never the own container) pass.
+    fn window(&self, head: &Head) -> Option<Answer> {
+        if self.lock().latch.reset.is_none() || head.method == "GET" {
+            return None;
+        }
+        let path = head.path();
+        if head.method == "POST" {
+            if let Ok(segs) = normalize_path(path) {
+                if path.starts_with("/v1.44/")
+                    && segs.len() == 3
+                    && segs[0] == "containers"
+                    && segs[2] == "stop"
+                    && !self.cfg.own_container.starts_with(segs[1].as_str())
+                {
+                    return None;
+                }
+            }
+        }
+        Some(window_answer())
+    }
+
     pub(crate) fn handle_ctl(&self, head: &Head, reader: &mut impl BufRead) -> Answer {
         let path = head.path();
         if path == "/admin" || path.starts_with("/admin/") {
@@ -331,6 +362,9 @@ impl Proxy {
             );
         }
         if let Err(a) = precheck(head) {
+            return a;
+        }
+        if let Some(a) = self.window(head) {
             return a;
         }
         match path {
@@ -459,11 +493,13 @@ impl Proxy {
                     return Answer::deny(403, "body.not_allowed", "ready takes no body");
                 }
                 let mut inner = self.lock();
-                // "ready" also ends a begun reset-state.
-                if !inner.latch.ready || inner.latch.reset.is_some() {
+                // "ready" never ends a begun reset-state (the window refuses it anyway).
+                if inner.latch.reset.is_some() {
+                    return window_answer();
+                }
+                if !inner.latch.ready {
                     let mut latch = inner.latch.clone();
                     latch.ready = true;
-                    latch.reset = None;
                     if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
                         return a;
                     }
