@@ -214,6 +214,9 @@ pub struct Latch {
     /// The highest backup volume name ever closed (never falls); empty: none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub backup_closed_up_to: String,
+    /// A begun `reset-state` with the snapshot of before; a trust update leaves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<ResetDoc>,
     /// One-time approvals of a release choice; stays empty until `upgrade` is built (the
     /// admin call is blocked).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -226,6 +229,22 @@ pub struct Latch {
     /// SHA-256 over all fields before.
     #[serde(default)]
     pub sha256: String,
+}
+
+/// `reset` of `latch.json`: a begun `reset-state` and what the proxy held before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetDoc {
+    /// The id that binds the steps.
+    pub id: String,
+    /// When it began.
+    pub at: String,
+    /// `ready` before.
+    pub ready: bool,
+    /// `persons` before.
+    pub persons: Vec<PersonDoc>,
+    /// `host` before.
+    pub host: String,
 }
 
 /// `release` of `latch.json`.

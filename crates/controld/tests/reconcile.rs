@@ -87,6 +87,11 @@ fn lost_data_volumes_halt_the_reconcile() {
     let f = Fakes::new("rec3");
     let mut c = ready(&f);
     f.w().view.volumes.retain(|v| v.name != "i3cm_pgdata");
+    assert_eq!(c.reconcile().unwrap_err().code(), "state.partial_data");
+    f.w()
+        .view
+        .volumes
+        .retain(|v| v.name != "i3cm_modules" && v.name != "i3cm_data");
     assert_eq!(
         c.reconcile().unwrap_err().code(),
         "state.state_without_data"

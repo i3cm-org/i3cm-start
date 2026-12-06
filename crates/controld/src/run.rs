@@ -542,6 +542,46 @@ impl Ctl {
 
     // ---------------------------------------------------------------- S0
 
+    /// A reset-state that stopped between R2 and R4: the proxy names a reset, is not ready,
+    /// and `ctl/` is still the directory that was checked (it carries `reset.id`). Returns
+    /// the id of a reset the proxy holds otherwise (`ctl/` is new: the start goes on, and
+    /// "ready" ends the reset).
+    // ASSUMPTION: `ctl/reset.id` tells the checked directory from the new one; R1 writes it
+    // before R2 in every case, and a new `ctl/` never has it.
+    pub fn check_reset_incomplete(&self) -> Result<Option<String>, Stop> {
+        let (ready, reset) = self.proxy.reset_of_proxy()?;
+        let Some(id) = reset else {
+            return Ok(None);
+        };
+        if !ready && self.cfg.paths.ctl_file(crate::reset::ID_FILE).exists() {
+            return Err(Stop::halt(
+                "state.reset_incomplete",
+                format!("a reset-state ({id}) stopped after the proxy was set back"),
+                "continue it with `reset-state --confirm`, or end it with `reset-state --abort`",
+            ));
+        }
+        Ok(Some(id))
+    }
+
+    /// After R5 the first line of the new `host-actions.jsonl` names the reset-state and the
+    /// set-aside directory.
+    fn first_line_after_reset(&self, id: &str) {
+        let log = self.cfg.paths.log().join("host-actions.jsonl");
+        if log.exists() {
+            return;
+        }
+        let aside = crate::reset::aside_of(&self.cfg.paths.ctl(), id);
+        let a = crate::ctlsock::Answer::ok("", serde_json::json!({"id": id, "setAside": aside}));
+        let v = crate::actions::line(
+            self.cfg.now(),
+            "reset-state",
+            serde_json::json!({"confirm": true}),
+            &a,
+            None,
+        );
+        crate::actions::write_line(&self.cfg, &v);
+    }
+
     fn s0(&mut self) -> Result<(), Stop> {
         let paths = self.cfg.paths.clone();
         ensure_dir(&paths.ctl(), 0o700).map_err(|e| files::write_failed(&paths.ctl(), e))?;
@@ -569,6 +609,11 @@ impl Ctl {
         })?;
         probe.check()?;
         self.probe = Some(probe);
+        // A begun reset-state is checked first, before anything else about the state.
+        let reset = self.check_reset_incomplete()?;
+        if let Some(id) = reset {
+            self.first_line_after_reset(&id);
+        }
         self.open_op = Operation::read(&paths.ctl_file("op.json"))?;
         // An interrupted backup is never continued: its volume (without `complete`) goes.
         if self.open_op.as_ref().is_some_and(|o| o.op == "backup") {
@@ -639,12 +684,8 @@ impl Ctl {
                 "use `up single --development`",
             ));
         }
-        if self.log.done("S4") && DATA_VOLUMES.iter().any(|s| !has(s)) {
-            return Err(Stop::halt(
-                "state.state_without_data",
-                "the start reached the database stage before, but data volumes are missing",
-                "restore the volumes with `restore`, or reset the state with `reset-state --confirm`",
-            ));
+        if self.log.done("S4") {
+            data_volumes_case(DATA_VOLUMES.iter().filter(|s| !has(s)).count())?;
         }
         // Clock.
         let clock_path = paths.ctl_file("clock.json");
@@ -1834,6 +1875,23 @@ pub fn remove_temporaries(dir: &std::path::Path) {
 }
 
 /// The containers an open `repair` named: `params.containers`, or else its `step`.
+/// The named case for missing data volumes, from how many of the three are missing.
+pub fn data_volumes_case(missing: usize) -> Result<(), Stop> {
+    match missing {
+        0 => Ok(()),
+        3 => Err(Stop::halt(
+            "state.state_without_data",
+            "the start reached the database stage before, but the data volumes are missing",
+            "restore the volumes with `restore`, or reset the state with `reset-state --confirm`",
+        )),
+        _ => Err(Stop::halt(
+            "state.partial_data",
+            "only part of the data volumes is there; no command removes data",
+            "restore the missing data volumes, or remove the others with the runtime",
+        )),
+    }
+}
+
 pub fn repair_names(op: &Operation) -> Vec<String> {
     let listed: Vec<String> = op
         .params

@@ -316,6 +316,8 @@ pub struct World {
     pub release: Option<String>,
     /// `listed` of `GET /i3cm/self`.
     pub listed: String,
+    /// `reset` of `GET /i3cm/self` (the id of a begun reset-state).
+    pub reset: Option<String>,
     /// The answer of `/version`.
     pub version: Value,
     /// The kernel answers `/health` only while its container runs.
@@ -867,7 +869,8 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
             return ok(json!({"set": v["set"], "serial": 3, "features": []}));
         }
         ("GET", "/i3cm/self") => {
-            return ok(json!({"imageId": "sha256:aa", "repoDigests": [],
+            return ok(json!({"ready": w.state.ready, "reset": w.reset,
+                             "imageId": "sha256:aa", "repoDigests": [],
                              "listed": w.listed, "version": "0.1.0",
                              "durable": w.durable, "hardened": w.hardened}))
         }
@@ -889,6 +892,7 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
         }
         ("POST", "/i3cm/ready") => {
             w.state.ready = true;
+            w.reset = None;
             return ok(json!({"ready": true}));
         }
         _ => {}
@@ -1257,6 +1261,7 @@ impl Fakes {
             trust_updates: 0,
             release: None,
             listed: "unverifiable".into(),
+            reset: None,
             version: json!({"Version": "5.4.2", "ApiVersion": "1.41",
                 "Components": [{"Name": "Podman Engine", "Version": "5.4.2"}]}),
             kernel_up: false,

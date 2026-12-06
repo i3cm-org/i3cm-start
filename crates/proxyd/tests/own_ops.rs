@@ -83,7 +83,13 @@ fn host_is_set_once() {
     assert_eq!(create(&vol("h-0a1b2c")), 201);
     // Only reset-state clears it.
     assert_eq!(
-        send(&r.admin_socket, "POST", "/admin/reset-state", b"").0,
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/reset-state",
+            br#"{"id":"abcdef12"}"#
+        )
+        .0,
         200
     );
     assert_eq!(r.proxy.latch().host, "");

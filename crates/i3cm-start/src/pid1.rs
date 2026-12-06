@@ -6,7 +6,7 @@
 
 use crate::cli::StartArgs;
 use crate::layout::{self, Halt, Layout, CONTROLLER_GID, CONTROLLER_UID};
-use crate::supervisor::{ChildSpec, Supervisor};
+use crate::supervisor::{ChildSpec, SpawnError, Supervisor};
 use crate::sys;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -365,18 +365,34 @@ impl State {
                     }
                     let settings = self.layout.settings.clone();
                     let (r1, r2) = (self.reasons.clone(), self.reasons.clone());
+                    let layout = self.layout.clone();
                     self.sup = Some(Supervisor::new(
                         vec![
                             ChildSpec {
                                 name: "proxyd",
                                 spawn: Box::new(move || {
-                                    spawn(proxyd_command(&settings), "proxyd", r1.clone())
+                                    Ok(spawn(proxyd_command(&settings), "proxyd", r1.clone())?)
                                 }),
                             },
                             ChildSpec {
                                 name: "controld",
                                 spawn: Box::new(move || {
-                                    spawn(controld_command(), "controld", r2.clone())
+                                    // `ctl/` is checked and created before every start of
+                                    // the controller (after reset-state it is gone).
+                                    if let Err(h) = layout::prepare_dirs(
+                                        &layout,
+                                        0,
+                                        (CONTROLLER_UID, CONTROLLER_GID),
+                                    ) {
+                                        if let Ok(mut m) = r2.lock() {
+                                            m.insert("controld".into(), h.code.to_string());
+                                        }
+                                        return Err(SpawnError::Halt(format!(
+                                            "{} {}; next: {}",
+                                            h.code, h.detail, h.next
+                                        )));
+                                    }
+                                    Ok(spawn(controld_command(), "controld", r2.clone())?)
                                 }),
                             },
                         ],

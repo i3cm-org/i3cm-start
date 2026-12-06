@@ -459,9 +459,11 @@ impl Proxy {
                     return Answer::deny(403, "body.not_allowed", "ready takes no body");
                 }
                 let mut inner = self.lock();
-                if !inner.latch.ready {
+                // "ready" also ends a begun reset-state.
+                if !inner.latch.ready || inner.latch.reset.is_some() {
                     let mut latch = inner.latch.clone();
                     latch.ready = true;
+                    latch.reset = None;
                     if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
                         return a;
                     }
@@ -524,10 +526,27 @@ impl Proxy {
     /// `GET /i3cm/self`: reads the own container and its image (built-in calls, outside the
     /// label filter) and compares the repo digests with the verified list of i3cm-org.
     fn own_image(&self) -> Answer {
+        // `ready` and `reset` are told also when the own container is not identified: the
+        // controller checks a begun reset-state with them.
+        let (ready, reset) = {
+            let inner = self.lock();
+            (
+                inner.latch.ready,
+                inner.latch.reset.as_ref().map(|r| r.id.clone()),
+            )
+        };
+        let with_state = |mut a: Answer| {
+            if let Ok(mut v) = serde_json::from_slice::<Value>(&a.body) {
+                v["ready"] = json!(ready);
+                v["reset"] = json!(reset);
+                a.body = serde_json::to_vec(&v).unwrap_or_default();
+            }
+            a
+        };
         let target = format!("/v1.44/containers/{}/json", self.cfg.own_container);
         let me = match crate::view::get(&self.cfg.runtime_socket, &target) {
             Ok(v) => v,
-            Err(e) => return Answer::deny(502, "self.inspect", &e.0),
+            Err(e) => return with_state(Answer::deny(502, "self.inspect", &e.0)),
         };
         let holds_socket = me["Mounts"]
             .as_array()
@@ -538,7 +557,11 @@ impl Proxy {
             .as_str()
             .filter(|i| holds_socket && digest_in(i).as_deref() == Some(*i))
         else {
-            return Answer::deny(403, "self.not_self", "the own container is not identified");
+            return with_state(Answer::deny(
+                403,
+                "self.not_self",
+                "the own container is not identified",
+            ));
         };
         let image = match crate::view::get(
             &self.cfg.runtime_socket,
@@ -554,7 +577,6 @@ impl Proxy {
             .filter_map(|d| d.as_str().map(str::to_string))
             .collect();
         let inner = self.lock();
-        let ready = inner.latch.ready;
         let verified = inner
             .latch
             .targets_version
@@ -567,6 +589,7 @@ impl Proxy {
             200,
             json!({
                 "ready": ready,
+                "reset": reset,
                 "imageId": image_id,
                 "repoDigests": repo_digests,
                 "listed": listed,

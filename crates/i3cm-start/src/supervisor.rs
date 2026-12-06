@@ -5,7 +5,32 @@ use crate::sys::{self, Exit};
 use std::time::{Duration, Instant};
 
 /// Starts one child and returns its process id.
-pub type Spawn = Box<dyn Fn() -> std::io::Result<u32>>;
+pub type Spawn = Box<dyn Fn() -> Result<u32, SpawnError>>;
+
+/// Why a child was not started.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The start failed; it is tried again after a pause.
+    Io(std::io::Error),
+    /// A named case before the start (the output line after `halted `): the child stays
+    /// stopped until the container restarts.
+    Halt(String),
+}
+
+impl From<std::io::Error> for SpawnError {
+    fn from(e: std::io::Error) -> SpawnError {
+        SpawnError::Io(e)
+    }
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpawnError::Io(e) => write!(f, "{e}"),
+            SpawnError::Halt(l) => write!(f, "{l}"),
+        }
+    }
+}
 
 /// A child PID 1 keeps.
 pub struct ChildSpec {
@@ -125,6 +150,10 @@ impl Supervisor {
                     s.started = Some(now);
                     (self.log)(format!("notice child.started {} pid {pid}", s.spec.name));
                 }
+                Err(SpawnError::Halt(line)) => {
+                    s.stopped = true;
+                    (self.log)(format!("halted {line}"));
+                }
                 Err(e) => {
                     s.failures += 1;
                     s.quick += 1;
@@ -175,6 +204,17 @@ impl Supervisor {
                 s.spec.name,
                 s.quick,
                 SLOW_RETRY.as_secs()
+            ));
+            return true;
+        }
+        // A clean end is no crash: the child starts again at once (the controller ends with
+        // 0 after its state was set aside).
+        if exit == Exit::Code(0) {
+            s.failures = 0;
+            s.next_start = now;
+            (self.log)(format!(
+                "notice child.ended {} (exit 0); started again at once",
+                s.spec.name
             ));
             return true;
         }

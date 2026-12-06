@@ -925,6 +925,7 @@ fn first_latch(cfg: &Config) -> Latch {
         backup_open: None,
         backup_closed_up_to: String::new(),
         previous_release: None,
+        reset: None,
         release_once: vec![],
         rejoin_once: vec![],
         avoid_subnets: vec![],

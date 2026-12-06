@@ -232,6 +232,12 @@ impl Host for ExecHost {
         })
     }
 
+    fn set_aside_ctl(&self, id: &str) -> Result<Option<String>, String> {
+        controld::reset::set_aside(&self.paths.ctl(), id, controld::config::system_now())
+            .map(|p| p.map(|p| p.display().to_string()))
+            .map_err(|e| e.to_string())
+    }
+
     fn ask(&self, text: &str) -> Option<String> {
         print!("{text}");
         std::io::stdout().flush().ok()?;

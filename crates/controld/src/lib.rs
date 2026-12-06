@@ -12,6 +12,7 @@ pub mod hostcmd;
 pub mod http;
 pub mod names;
 pub mod out;
+pub mod reset;
 pub mod runtime;
 pub mod state;
 pub mod stop;
@@ -122,6 +123,10 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
         Ok(shared.clone())
     };
     loop {
+        // A named case set meanwhile (by a command) ends the passes.
+        if shared.halt().is_some() {
+            return Ok(shared.clone());
+        }
         let r = lock(&ctl).run();
         match r {
             Ok(_) => break,
@@ -137,6 +142,9 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
     loop {
         std::thread::sleep(times.reconcile);
         shared.flush_actions();
+        if shared.halt().is_some() {
+            return Ok(shared.clone());
+        }
         let r = lock(&ctl).reconcile();
         if let Err(e) = r {
             if report(&out, &e) {

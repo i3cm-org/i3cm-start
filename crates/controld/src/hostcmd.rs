@@ -24,7 +24,17 @@ pub trait Host {
     fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>>;
     /// Shows `text` at the terminal and reads one line typed by the person.
     fn ask(&self, text: &str) -> Option<String>;
+    /// R3 of `reset-state`, as user 0: renames `ctl/` beside itself if `ctl/reset.id` carries
+    /// `id`; the new name, or `None` when there was nothing to rename.
+    fn set_aside_ctl(&self, id: &str) -> Result<Option<String>, String>;
+    /// A short wait between two looks at the controller.
+    fn pause(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
+
+/// How often the `exec` side looks for the new controller after R4 (with a pause each).
+const RESTART_LOOKS: u32 = 60;
 
 /// Exit code of a call in the wrong form.
 const EXIT_USAGE: i32 = 2;
@@ -117,15 +127,134 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
 /// `reset-state --confirm`: the controller checks that no data volume exists, the proxy goes
 /// back to "before ready", then the controller sets `ctl/` aside and begins again.
 fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
-    let a = host.controller(&req.at_step("prepare", &[]));
+    // The id of a reset the proxy has begun holds (also for `--abort`).
+    let state = match host.admin("GET", "/admin/state", b"") {
+        Ok((200, v)) => v,
+        other => return admin_failed("state", other),
+    };
+    let begun = state["reset"]["id"].as_str().map(str::to_string);
+    if req.has("--abort") {
+        return reset_abort(host, req, begun);
+    }
+    // R1.
+    let mut hand: Vec<(&str, &str)> = vec![];
+    if let Some(id) = &begun {
+        hand.push(("id", id));
+    }
+    let a = host.controller(&req.at_step("prepare", &hand));
     if a.code != 0 {
         return a;
     }
-    let r = host.admin("POST", "/admin/reset-state", b"");
-    if !matches!(&r, Ok((s, _)) if *s < 300) {
-        return admin_failed("reset-state", r);
+    let Some(id) = a.data["id"].as_str().map(str::to_string) else {
+        return Answer::fail(
+            1,
+            "reset.id",
+            "the controller named no id",
+            "repeat the command",
+        );
+    };
+    let rollback = || {
+        let _ = host.controller(&req.at_step("rollback", &[("id", &id)]));
+    };
+    // R2.
+    let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
+    match host.admin("POST", "/admin/reset-state", &body) {
+        Ok((200, _)) => {}
+        Ok((s, v)) => {
+            rollback();
+            let code = v["code"].as_str().unwrap_or("admin.refused").to_string();
+            let exit = match code.as_str() {
+                "reset.data_present" => EXIT_PREREQUISITE,
+                "reset.in_progress" => 5,
+                _ if s >= 500 => 1,
+                _ => EXIT_USAGE,
+            };
+            return Answer::fail(
+                exit,
+                &code,
+                format!(
+                    "the proxy refused reset-state: {}",
+                    v["message"].as_str().unwrap_or("")
+                ),
+                "nothing was changed",
+            );
+        }
+        Err(e) => {
+            rollback();
+            return admin_failed("reset-state", Err(e));
+        }
     }
-    host.controller(&req.at_step("commit", &[]))
+    // R3, as user 0.
+    let aside =
+        match host.set_aside_ctl(&id) {
+            Ok(a) => a,
+            Err(e) => return Answer::fail(
+                1,
+                "reset.rename",
+                format!("the state directory could not be set aside: {e}"),
+                "the controller halts with state.reset_incomplete; repeat reset-state --confirm \
+                 or end it with reset-state --abort",
+            ),
+        };
+    // R4.
+    let commit = req.at_step("commit", &[("id", &id)]);
+    let a = host.controller(&commit);
+    if a.code != 0 {
+        return a;
+    }
+    if a.data["done"] != true {
+        let old = a.data["run"].clone();
+        let mut restarted = false;
+        for _ in 0..RESTART_LOOKS {
+            host.pause();
+            let b = host.controller(&commit);
+            if b.code == 0 && b.data["done"] == true && b.data["run"] != old {
+                restarted = true;
+                break;
+            }
+        }
+        if !restarted {
+            return Answer::fail(
+                1,
+                "reset.controller_alive",
+                "the controller did not begin again after the state was set aside",
+                "restart the container of i3cm-start",
+            );
+        }
+    }
+    // R6; without it, "ready" ends the reset.
+    let _ = host.admin("POST", "/admin/reset-done", &body);
+    let text = match &aside {
+        Some(a) => format!("state set aside as {a}; the start begins again\n"),
+        None => "the state was set aside before; the start begins again\n".into(),
+    };
+    Answer::ok(text, json!({"id": id, "setAside": aside}))
+}
+
+/// `reset-state --abort`: the proxy restores `ready`, `persons` and `host` from its own
+/// snapshot; then the controller drops the id and begins again.
+fn reset_abort(host: &dyn Host, req: &CommandRequest, begun: Option<String>) -> Answer {
+    let Some(id) = begun else {
+        return Answer::fail(
+            EXIT_PREREQUISITE,
+            "reset.not_applicable",
+            "the proxy holds no begun reset-state",
+            "i3cm-start status",
+        );
+    };
+    let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
+    match host.admin("POST", "/admin/reset-abort", &body) {
+        Ok((200, _)) => {}
+        other => return admin_failed("reset-abort", other),
+    }
+    let a = host.controller(&req.at_step("rollback", &[("id", &id), ("abort", "1")]));
+    if a.code != 0 {
+        return a;
+    }
+    Answer::ok(
+        "the begun reset-state is ended; the proxy holds its earlier state again\n",
+        json!({"id": id, "aborted": true}),
+    )
 }
 
 /// `list-certs`: what the proxy trusts is the source; the controller's lists are laid

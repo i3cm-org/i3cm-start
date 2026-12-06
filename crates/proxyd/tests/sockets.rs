@@ -125,7 +125,12 @@ fn only_the_expected_uid_may_call() {
     let r = proxyd::start(cfg).unwrap();
     let (s, b) = send(&r.controller_socket, "GET", "/v1.44/containers/json", b"");
     assert_eq!((s, b["code"].as_str()), (403, Some("peer.not_allowed")));
-    let (s, _) = send(&r.admin_socket, "POST", "/admin/reset-state", b"");
+    let (s, _) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/reset-state",
+        br#"{"id":"abcdef12"}"#,
+    );
     assert_eq!(s, 403);
     assert!(e.runtime.all().is_empty());
 }

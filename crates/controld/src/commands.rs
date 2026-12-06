@@ -97,6 +97,10 @@ pub struct Shared {
     pub halted: Arc<Mutex<Option<Stop>>>,
     /// `ctl/log/host-actions.jsonl`.
     pub actions: Arc<Mutex<crate::actions::ActionLog>>,
+    /// The id a `reset-state` rests under (R1) and since when.
+    pub reset_pending: Arc<Mutex<Option<(String, i64)>>>,
+    /// A random id of this process, so that the `exec` side sees a new controller.
+    pub run_id: String,
 }
 
 fn data_err(e: Stop) -> Answer {
@@ -112,6 +116,10 @@ impl Shared {
             ready,
             halted: Arc::new(Mutex::new(None)),
             actions: Default::default(),
+            reset_pending: Arc::new(Mutex::new(None)),
+            run_id: crate::files::random_hex(8).unwrap_or_else(|_| {
+                format!("{}-{}", std::process::id(), crate::config::system_now())
+            }),
         }
     }
 
@@ -185,7 +193,23 @@ impl Shared {
         }
         // `reset-state` is the way out of a named case and of a start that cannot go on.
         if name == "reset-state" {
-            let r = self.changing(&req, |c, r| reset_state(c, r, &self.halted));
+            // A controller that does not rest under the id (a new one after the state was set
+            // aside) answers "done" at once: no lock, no line in the new log.
+            if req.is_step("commit") {
+                let resting = self
+                    .reset_pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|(id, _)| req.handed("id") == Some(id.as_str()));
+                if !resting {
+                    return Answer::ok(
+                        "the reset is done; this controller began afresh\n",
+                        json!({"id": req.handed("id"), "done": true, "run": self.run_id}),
+                    );
+                }
+            }
+            let r = self.changing(&req, |c, r| reset_state(c, r, self));
             return r.unwrap_or_else(data_err);
         }
         let status = name == "status";
@@ -1259,110 +1283,178 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
 /// The volumes that hold the data of an instance.
 const DATA_VOLUMES: [&str; 3] = ["_pgdata", "_modules", "_data"];
 
-/// `reset-state --confirm`, the controller's two parts around the admin socket. With
-/// `prepare`: refused with 3 while a data volume exists. At `commit`: `ctl/` is renamed
-/// (never deleted) and the controller begins again.
-fn reset_state(
-    c: &mut Ctl,
-    req: &CommandRequest,
-    halted: &Mutex<Option<Stop>>,
-) -> Result<Answer, Stop> {
+/// `reset-state`, the controller's steps around the admin socket (see [`crate::reset`]).
+/// `prepare` (R1): only in the named cases it is the way out of; writes `ctl/reset.id` and
+/// rests under the id. `commit` (R4): ends the process with 0, writing nothing, when the
+/// proxy is not ready and the controller rests under the id; a controller that does not know
+/// the id answers "done". `rollback`: the rest ends before the proxy recorded the reset, or
+/// after `--abort` once the proxy holds no reset any more.
+fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Answer, Stop> {
     let paths = c.cfg.paths.clone();
-    let args = crate::state::StartArgs::read(&paths.start_args())?;
-    let prefix = policy::names::InstanceName::new(&args.instance)
-        .map(|n| n.prefix())
-        .map_err(|_| files::unknown_format(&paths.start_args(), "invalid instance name"))?;
-    let volumes = c.proxy.volumes()?;
-    let present: Vec<String> = DATA_VOLUMES
-        .iter()
-        .map(|s| format!("{prefix}{s}"))
-        .filter(|n| volumes.iter().any(|v| &v.name == n))
-        .collect();
-    if !present.is_empty() {
-        return Ok(Answer::fail(
-            EXIT_PREREQUISITE,
-            "reset.data_present",
-            format!("data volumes exist: {}", present.join(", ")),
-            "the state belongs to these data; use restore, or start a new instance beside it \
-             with --instance",
-        ));
-    }
-    let ctl = paths.ctl();
-    // The controller renames `ctl/` in its parent: without the right to write there, it stops
-    // here, before the proxy is reset, and nothing changes.
-    if ctl.exists() {
-        if let Err(e) = can_rename_in(&paths.state) {
-            return Ok(Answer::fail(
-                EXIT_PREREQUISITE,
-                "reset.cannot_rename",
-                format!(
-                    "the controller cannot rename {} in {}: {e}; nothing was changed",
-                    ctl.display(),
-                    paths.state.display()
-                ),
-                "this build cannot set the state aside in this layout; keep the state and \
-                 restore the data volumes with restore",
-            ));
+    let now = c.cfg.now();
+    let pending = || {
+        shared
+            .reset_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    };
+    let set_pending = |v: Option<(String, i64)>| {
+        *shared
+            .reset_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = v;
+    };
+    let drop_id_file = || {
+        let _ = std::fs::remove_file(paths.ctl_file(crate::reset::ID_FILE));
+    };
+    let (ready, proxy_reset) = c.proxy.reset_of_proxy()?;
+    // Before the proxy recorded it, the rest ends after ten minutes.
+    if let Some((id, since)) = pending() {
+        if now - since >= crate::reset::PENDING_SECONDS && proxy_reset.as_deref() != Some(&id) {
+            set_pending(None);
+            drop_id_file();
         }
     }
-    if req.is_step("prepare") {
-        return Ok(Answer::ok(String::new(), json!({"state": ctl.exists()})));
-    }
-    if !req.is_step("commit") {
+    let handed = req.handed("id").map(str::to_string);
+    if handed
+        .as_deref()
+        .is_some_and(|i| !crate::reset::valid_id(i))
+    {
         return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "the id of the reset is invalid",
+            "",
+        ));
+    }
+    match req.step.as_deref() {
+        Some("prepare") => {
+            let case = shared.halt().map(|h| h.code().to_string());
+            if !matches!(
+                case.as_deref(),
+                Some("state.state_without_data") | Some("state.reset_incomplete")
+            ) {
+                return Ok(Answer::fail(
+                    EXIT_PREREQUISITE,
+                    "reset.not_applicable",
+                    "reset-state is the way out of state.state_without_data and \
+                     state.reset_incomplete only",
+                    "i3cm-start status",
+                ));
+            }
+            let args = crate::state::StartArgs::read(&paths.start_args())?;
+            let prefix = policy::names::InstanceName::new(&args.instance)
+                .map(|n| n.prefix())
+                .map_err(|_| files::unknown_format(&paths.start_args(), "invalid instance name"))?;
+            let volumes = c.proxy.volumes()?;
+            let present: Vec<String> = DATA_VOLUMES
+                .iter()
+                .map(|s| format!("{prefix}{s}"))
+                .filter(|n| volumes.iter().any(|v| &v.name == n))
+                .collect();
+            if !present.is_empty() {
+                return Ok(Answer::fail(
+                    EXIT_PREREQUISITE,
+                    "reset.data_present",
+                    format!("data volumes exist: {}", present.join(", ")),
+                    "the state belongs to these data; use restore, or end a begun reset with \
+                     reset-state --abort",
+                ));
+            }
+            // The proxy's id holds when it has begun one; otherwise a new one.
+            let id = match handed.or(proxy_reset) {
+                Some(id) => id,
+                None => crate::reset::new_id()?,
+            };
+            if !paths.ctl().exists() {
+                return Ok(Answer::fail(
+                    EXIT_PREREQUISITE,
+                    "reset.not_applicable",
+                    "there is no state directory to set aside",
+                    "i3cm-start status",
+                ));
+            }
+            files::write_state(&paths.ctl_file(crate::reset::ID_FILE), id.as_bytes(), 0o600)?;
+            set_pending(Some((id.clone(), now)));
+            // The controller rests in its named case already: no stage and no reconcile runs.
+            Ok(Answer::ok(String::new(), json!({ "id": id })))
+        }
+        Some("commit") => {
+            let Some(id) = handed else {
+                return Ok(Answer::fail(
+                    2,
+                    "call.invalid",
+                    "commit needs the id of the reset",
+                    "",
+                ));
+            };
+            let resting = pending().is_some_and(|(p, _)| p == id);
+            if !resting {
+                // Not the controller that rested under this id (a new one after R5).
+                return Ok(Answer::ok(
+                    "the reset is done; this controller began afresh\n",
+                    json!({"id": id, "done": true, "run": shared.run_id}),
+                ));
+            }
+            if ready || proxy_reset.as_deref() != Some(&id) {
+                return Ok(Answer::fail(
+                    EXIT_PREREQUISITE,
+                    "admin.not_approved",
+                    "the proxy has not recorded this reset",
+                    "run the whole command again: i3cm-start reset-state --confirm",
+                ));
+            }
+            // R4: end with 0 and write nothing; PID 1 starts the controller anew.
+            *shared.halted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Stop::halt(
+                "state.reset",
+                "the state was set aside; the controller begins again",
+                "wait for the next start of the controller",
+            ));
+            RESTART_ASKED.store(true, Ordering::SeqCst);
+            Ok(Answer::ok(
+                String::new(),
+                json!({"id": id, "done": false, "ending": true, "run": shared.run_id}),
+            ))
+        }
+        Some("rollback") => {
+            if req.handed("abort").is_some() {
+                // After `--abort`: the proxy restored its snapshot. Only then the id goes and
+                // the controller begins again (S0 judges anew).
+                if proxy_reset.is_some() {
+                    return Ok(Answer::fail(
+                        EXIT_PREREQUISITE,
+                        "state.reset_incomplete",
+                        "the proxy still holds the reset",
+                        "i3cm-start reset-state --abort",
+                    ));
+                }
+                set_pending(None);
+                drop_id_file();
+                if shared
+                    .halt()
+                    .is_some_and(|h| h.code() == "state.reset_incomplete")
+                {
+                    RESTART_ASKED.store(true, Ordering::SeqCst);
+                }
+                return Ok(Answer::ok(String::new(), json!({"aborted": true})));
+            }
+            // Before R2 the rest ends; after R2 it stays (the proxy holds the reset).
+            if let Some((id, _)) = pending() {
+                if proxy_reset.as_deref() != Some(&id) {
+                    set_pending(None);
+                    drop_id_file();
+                }
+            }
+            Ok(Answer::ok(String::new(), json!({"rolledBack": true})))
+        }
+        _ => Ok(Answer::fail(
             2,
             "call.invalid",
             "reset-state is run through the exec side",
             "i3cm-start reset-state --confirm",
-        ));
+        )),
     }
-    // ASSUMPTION: the set-aside directory is named `ctl.discarded-<time>` (an English name in
-    // place of the one the documentation of the profile gives).
-    let aside = paths.state.join(format!(
-        "ctl.discarded-{}",
-        crate::backup::stamp(c.cfg.now())
-    ));
-    let moved = if ctl.exists() {
-        std::fs::rename(&ctl, &aside).map_err(|e| {
-            Stop::failed(
-                "reset.rename",
-                format!("cannot rename {}: {e}", ctl.display()),
-            )
-        })?;
-        true
-    } else {
-        false
-    };
-    *halted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Stop::halt(
-        "state.reset",
-        "the state was set aside; the controller begins again",
-        "wait for the next start of the controller",
-    ));
-    RESTART_ASKED.store(true, Ordering::SeqCst);
-    let (text, aside) = if moved {
-        let a = aside.display().to_string();
-        (
-            format!("state set aside as {a}; the start begins again\n"),
-            Some(a),
-        )
-    } else {
-        (
-            "no state to set aside; the start begins again\n".into(),
-            None,
-        )
-    };
-    Ok(Answer::ok(
-        text,
-        json!({"setAside": aside, "proxyReset": true}),
-    ))
-}
-
-/// Whether the controller may create and remove entries in `dir` (a probe directory is made
-/// and removed at once).
-fn can_rename_in(dir: &std::path::Path) -> std::io::Result<()> {
-    let probe = dir.join(format!(".reset-probe-{}", std::process::id()));
-    std::fs::create_dir(&probe)?;
-    std::fs::remove_dir(&probe)
 }
 
 /// `backup [--json]`: a new backup volume, checked by reading back.

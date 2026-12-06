@@ -192,8 +192,43 @@ fn a_plain_conflict_on_create_is_not_foreign_when_the_container_is_ours() {
 fn state_without_data_halts() {
     let f = Fakes::new("nodata");
     ready(&f);
+    // Only part of the data volumes missing: no command removes data.
     f.w().view.volumes.retain(|v| v.name != "i3cm_data");
+    assert_eq!(run(&f).unwrap_err().code(), "state.partial_data");
+    // All three missing: the state without data.
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules"].contains(&v.name.as_str()));
     assert_eq!(run(&f).unwrap_err().code(), "state.state_without_data");
+}
+
+#[test]
+fn a_begun_reset_halts_only_in_the_checked_directory() {
+    let f = Fakes::new("reset-incomplete");
+    ready(&f);
+    // The proxy holds a reset and is not ready; ctl/ still carries reset.id.
+    f.w().reset = Some("abcdef0123456789".into());
+    f.w().state.ready = false;
+    std::fs::write(f.ctl("reset.id"), "abcdef0123456789").unwrap();
+    assert_eq!(run(&f).unwrap_err().code(), "state.reset_incomplete");
+    // A new ctl/ (no reset.id): the start goes on, and "ready" ends the reset; the first
+    // line of the new log names the reset and the set-aside directory.
+    let aside = f.dir.join("state/ctl.discarded-20261205T120000Z");
+    std::fs::rename(f.dir.join("state/ctl"), &aside).unwrap();
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    run(&f).unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(f.w().reset.is_none());
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(first["cmd"], "reset-state");
+    assert_eq!(
+        first["detail"]["setAside"],
+        "ctl.discarded-20261205T120000Z"
+    );
 }
 
 #[test]

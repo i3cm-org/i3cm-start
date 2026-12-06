@@ -41,6 +41,21 @@ struct NameBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct IdBody {
+    id: String,
+}
+
+/// The id of a reset: 8 to 64 characters of `[a-z0-9]`.
+// ASSUMPTION: the form of the id is not fixed; the controller makes 32 hex digits.
+pub fn valid_reset_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListBody {
     list: String,
 }
@@ -123,6 +138,8 @@ impl Proxy {
                 "this admin call is blocked until the command that uses it is built",
             ),
             "reset-state" => self.reset_state(&body),
+            "reset-abort" => self.reset_abort(&body),
+            "reset-done" => self.reset_done(&body),
             "forget-list-versions" => self.forget_list_versions(&body),
             "cert-add" => self.cert_add(&body),
             "cert-confirm" => self.cert_confirm(&body),
@@ -284,31 +301,124 @@ impl Proxy {
 
     /// `ready` false; persons, one-time approvals and development packages emptied; the
     /// targets version of every list set to 0.
+    /// R2 of `reset-state {id}`: the proxy checks the data volumes itself and records the
+    /// reset with a snapshot of `ready`, `persons` and `host`; the lists, their versions and
+    /// the release stay.
     fn reset_state(&self, body: &[u8]) -> Answer {
-        if !body.is_empty() {
-            return Answer::deny(403, "body.not_allowed", "reset-state takes no body");
+        let b: IdBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        if !valid_reset_id(&b.id) {
+            return Answer::deny(400, "body.invalid", "the id is 8 to 64 characters [a-z0-9]");
+        }
+        match self.data_volumes() {
+            Ok(found) if !found.is_empty() => {
+                return Answer::deny(
+                    403,
+                    "reset.data_present",
+                    &format!("data volumes exist: {}", found.join(", ")),
+                )
+            }
+            Ok(_) => {}
+            Err(a) => return a,
         }
         let mut inner = self.lock();
+        match &inner.latch.reset {
+            Some(r) if r.id == b.id => return Answer::json(200, json!({"id": b.id})),
+            Some(_) => {
+                return Answer::deny(409, "reset.in_progress", "another reset-state is begun")
+            }
+            None => {}
+        }
         let mut latch = inner.latch.clone();
+        latch.reset = Some(crate::store::ResetDoc {
+            id: b.id.clone(),
+            at: crate::store::format_time((self.cfg.clock)()),
+            ready: latch.ready,
+            persons: latch.persons.clone(),
+            host: latch.host.clone(),
+        });
         latch.ready = false;
         latch.persons.clear();
         latch.invite_once.clear();
         latch.dev_packages.clear();
         latch.host.clear();
-        for v in latch.targets_version.values_mut() {
-            *v = 0;
-        }
-        let mut trust = inner.trust.clone();
-        for l in trust.lists.values_mut() {
-            l.targets_version = 0;
-        }
-        if let Err(a) = self.persist(&mut inner, Some(trust), Some(latch), None) {
+        if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;
         }
-        for l in inner.lists.values_mut() {
-            l.targets_version = 0;
+        Answer::json(200, json!({"id": b.id}))
+    }
+
+    /// `reset-abort {id}`: the proxy restores `ready`, `persons` and `host` from its own
+    /// snapshot and ends the reset; nothing comes from the controller.
+    fn reset_abort(&self, body: &[u8]) -> Answer {
+        let b: IdBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        let mut inner = self.lock();
+        let Some(r) = inner.latch.reset.clone() else {
+            return Answer::json(200, json!({"reset": null}));
+        };
+        if r.id != b.id {
+            return Answer::deny(409, "reset.in_progress", "another reset-state is begun");
         }
-        Answer::json(200, json!({"ok": true}))
+        let mut latch = inner.latch.clone();
+        latch.ready = r.ready;
+        latch.persons = r.persons;
+        latch.host = r.host;
+        latch.reset = None;
+        if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+            return a;
+        }
+        Answer::json(200, json!({"reset": null, "restored": true}))
+    }
+
+    /// `reset-done {id}` (R6): ends the reset if the id matches; otherwise nothing.
+    fn reset_done(&self, body: &[u8]) -> Answer {
+        let b: IdBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        let mut inner = self.lock();
+        if inner.latch.reset.as_ref().is_some_and(|r| r.id == b.id) {
+            let mut latch = inner.latch.clone();
+            latch.reset = None;
+            if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                return a;
+            }
+        }
+        Answer::json(
+            200,
+            json!({"reset": inner.latch.reset.as_ref().map(|r| r.id.clone())}),
+        )
+    }
+
+    /// The data volumes of this instance the runtime holds (by exact name and label).
+    fn data_volumes(&self) -> Result<Vec<String>, Answer> {
+        let data =
+            crate::view::read_view(&self.cfg.runtime_socket).map_err(|e| Answer::runtime(&e))?;
+        let inner = self.lock();
+        let instance = inner.latch.instance.clone();
+        drop(inner);
+        let prefix = policy::names::InstanceName::new(&instance)
+            .map(|n| n.prefix())
+            .unwrap_or(instance.clone());
+        let names: Vec<String> = ["_pgdata", "_modules", "_data"]
+            .iter()
+            .map(|s| format!("{prefix}{s}"))
+            .collect();
+        Ok(data
+            .view
+            .volumes
+            .iter()
+            .filter(|v| {
+                names.contains(&v.name)
+                    && v.labels.get(policy::names::LABEL_INSTANCE) == Some(&instance)
+            })
+            .map(|v| v.name.clone())
+            .collect())
     }
 
     /// `cert-add`: the checks that need no network; the list becomes pending.

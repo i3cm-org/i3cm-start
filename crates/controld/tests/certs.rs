@@ -32,6 +32,12 @@ struct TestHost<'a> {
     admin_calls: RefCell<Vec<String>>,
     /// Changes a request before and the answer after the controller (a controller that lies).
     tamper: Option<Tamper>,
+    /// Makes a new controller when the old one asked to end (the restart by PID 1).
+    restart_with: Option<fn(&Fakes) -> Shared>,
+    /// The controller after a restart.
+    restarted: RefCell<Option<Shared>>,
+    /// R3 fails (the state directory cannot be renamed).
+    fail_rename: bool,
 }
 
 type Tamper = fn(&TestHost<'_>, &mut CommandRequest, &mut Option<Answer>);
@@ -64,7 +70,12 @@ impl Host for TestHost<'_> {
         if let Some(t) = self.tamper {
             t(self, &mut r, &mut out);
         }
-        let mut a = self.shared.handle(r.clone());
+        let target = self
+            .restarted
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.shared.clone());
+        let mut a = target.handle(r.clone());
         if let Some(t) = self.tamper {
             out = Some(a);
             t(self, &mut r, &mut out);
@@ -83,6 +94,24 @@ impl Host for TestHost<'_> {
     }
     fn ask(&self, _text: &str) -> Option<String> {
         self.typed.borrow_mut().pop()
+    }
+    fn set_aside_ctl(&self, id: &str) -> Result<Option<String>, String> {
+        if self.fail_rename {
+            return Err("permission denied".into());
+        }
+        controld::reset::set_aside(&self.f.dir.join("state").join("ctl"), id, now())
+            .map(|p| p.map(|p| p.display().to_string()))
+            .map_err(|e| e.to_string())
+    }
+    fn pause(&self) {
+        // A restart of the controller: the next answers come from a new one.
+        if let Some(make) = self.restart_with {
+            if self.restarted.borrow().is_none()
+                && controld::commands::RESTART_ASKED.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                *self.restarted.borrow_mut() = Some(make(self.f));
+            }
+        }
     }
 }
 
@@ -154,6 +183,9 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         not_development: false,
         admin_calls: RefCell::new(vec![]),
         tamper: None,
+        restart_with: None,
+        restarted: RefCell::new(None),
+        fail_rename: false,
     }
 }
 
@@ -581,41 +613,135 @@ fn another_account_is_invited_after_a_one_time_approval() {
     assert_eq!(h.admin_calls.borrow().len(), 1);
 }
 
+fn restarted_controller(f: &Fakes) -> Shared {
+    Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(Ctl::new(f.config()))),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// The data volumes go; the controller halts in the state without data.
+fn halt_without_data(f: &Fakes, shared: &Shared) {
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    halt_by_reconcile(shared, "state.state_without_data");
+}
+
+fn halt_by_reconcile(shared: &Shared, code: &str) {
+    let e = shared.ctl.lock().unwrap().reconcile().unwrap_err();
+    assert_eq!(e.code(), code, "{e}");
+    *shared.halted.lock().unwrap() = Some(e);
+}
+
 #[test]
 fn reset_state_sets_the_state_aside_only_without_data() {
     use std::sync::atomic::Ordering;
     let (f, shared, _) = started("reset-state");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
-    let h = host(&f, &shared, b"");
+    let mut h = host(&f, &shared, b"");
+    h.restart_with = Some(restarted_controller);
     let reset = || req("reset-state", &[("--confirm", "")]);
-    // Data volumes exist: refused before the proxy is touched.
+    // Not in its named case: refused, nothing changed at the proxy.
     let a = controld::hostcmd::run(&h, &reset());
     assert_eq!(
         (a.code, a.id.as_deref()),
-        (3, Some("reset.data_present")),
+        (3, Some("reset.not_applicable")),
         "{a:?}"
     );
-    assert!(h.admin_calls.borrow().is_empty());
+    assert_eq!(h.admin_calls.borrow().as_slice(), ["/admin/state"]);
     assert!(proxy.latch().ready);
-    // A state without data (the data volumes are gone): set aside, the proxy back to
-    // "before ready", the controller begins again.
-    f.w()
-        .view
-        .volumes
-        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    h.admin_calls.borrow_mut().clear();
+    // The state without data: R1 to R6.
+    halt_without_data(&f, &shared);
     let a = controld::hostcmd::run(&h, &reset());
     assert_eq!(a.code, 0, "{a:?}");
-    assert_eq!(h.admin_calls.borrow().as_slice(), ["/admin/reset-state"]);
-    assert!(!proxy.latch().ready);
+    assert_eq!(
+        h.admin_calls.borrow().as_slice(),
+        ["/admin/state", "/admin/reset-state", "/admin/reset-done"]
+    );
+    let l = proxy.latch();
+    assert!(!l.ready && l.persons.is_empty() && l.host.is_empty());
+    assert!(l.reset.is_none(), "R6 ended the reset");
+    assert!(
+        l.targets_version["org"] > 0,
+        "the versions of the lists stay"
+    );
     let aside = a.data["setAside"].as_str().unwrap().to_string();
     assert!(aside.contains("ctl.discarded-"), "{aside}");
-    assert!(std::path::Path::new(&aside).join("start.yaml").exists());
+    let aside = std::path::Path::new(&aside);
+    assert!(aside.join("start.yaml").exists());
+    assert_eq!(
+        std::fs::read_to_string(aside.join("reset.id")).unwrap(),
+        a.data["id"].as_str().unwrap()
+    );
     assert!(!f.ctl("start.yaml").exists());
     assert!(controld::commands::RESTART_ASKED.load(Ordering::SeqCst));
     assert_eq!(
         shared.halt().map(|h| h.code().to_string()).as_deref(),
         Some("state.reset")
     );
+}
+
+#[test]
+fn a_reset_that_stopped_after_the_proxy_is_continued_or_ended() {
+    let (f, shared, _) = started("reset-incomplete");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let persons = proxy.latch().persons.clone();
+    let mut h = host(&f, &shared, b"");
+    h.fail_rename = true;
+    halt_without_data(&f, &shared);
+    // R3 fails: exit 1, the proxy holds the reset, ctl/ stays with reset.id.
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("reset.rename")),
+        "{a:?}"
+    );
+    let id = proxy.latch().reset.unwrap().id;
+    assert!(!proxy.latch().ready);
+    assert!(f.ctl("reset.id").exists() && f.ctl("start.yaml").exists());
+    // Every pass now halts with the begun reset first (also a new controller).
+    let fresh = restarted_controller(&f);
+    halt_by_reconcile(&fresh, "state.reset_incomplete");
+    // --abort: the proxy restores its snapshot; the controller drops the id.
+    let h2 = host(&f, &fresh, b"");
+    let a = controld::hostcmd::run(&h2, &req("reset-state", &[("--abort", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let l = proxy.latch();
+    assert!(l.ready && l.reset.is_none());
+    assert_eq!(l.persons, persons);
+    assert!(!f.ctl("reset.id").exists());
+    assert!(f.ctl("start.yaml").exists(), "--abort touches no state");
+    // Again without data: this time it is continued with the proxy's id.
+    let mut h3 = host(&f, &fresh, b"");
+    h3.fail_rename = true;
+    *fresh.halted.lock().unwrap() = None;
+    halt_by_reconcile(&fresh, "state.state_without_data");
+    let a = controld::hostcmd::run(&h3, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(a.code, 1, "{a:?}");
+    let id2 = proxy.latch().reset.unwrap().id;
+    assert_ne!(id, id2);
+    let again = restarted_controller(&f);
+    halt_by_reconcile(&again, "state.reset_incomplete");
+    let mut h4 = host(&f, &again, b"");
+    h4.restart_with = Some(restarted_controller);
+    let a = controld::hostcmd::run(&h4, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["id"], id2.as_str());
+    assert!(proxy.latch().reset.is_none());
+    assert!(!f.ctl("start.yaml").exists());
+    // Another id while the proxy holds one: 409, exit 5 (the proxy refuses it directly).
+    let body = serde_json::to_vec(&serde_json::json!({"id": "aaaaaaaa"})).unwrap();
+    assert_eq!(
+        h4.admin("POST", "/admin/reset-state", &body).unwrap().0,
+        200
+    );
+    let other = serde_json::to_vec(&serde_json::json!({"id": "bbbbbbbb"})).unwrap();
+    let (s, v) = h4.admin("POST", "/admin/reset-state", &other).unwrap();
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.in_progress")));
 }
 
 #[test]
@@ -659,40 +785,6 @@ fn names_that_would_leave_their_directory_are_refused_everywhere() {
     let a = shared.handle(req("list-certs", &[]));
     assert_eq!(a.code, 0, "{a:?}");
     assert!(!a.text.contains("Bad.Name"));
-}
-
-#[test]
-fn reset_state_changes_nothing_when_ctl_cannot_be_renamed() {
-    use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        // User 0 writes in any directory: the case cannot be shown here.
-        eprintln!("skipped: runs as user 0");
-        return;
-    }
-    let (f, shared, _) = started("reset-no-rename");
-    let proxy = &f.proxyd.as_ref().unwrap().proxy;
-    let h = host(&f, &shared, b"");
-    f.w()
-        .view
-        .volumes
-        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
-    // Like the image: the state directory is not the controller's to write in (0:0 0755
-    // there; here a directory without write permission for its user).
-    let state = f.dir.join("state");
-    let mode = std::fs::metadata(&state).unwrap().permissions().mode();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).unwrap();
-    assert_eq!(
-        (a.code, a.id.as_deref()),
-        (3, Some("reset.cannot_rename")),
-        "{a:?}"
-    );
-    assert!(h.admin_calls.borrow().is_empty());
-    assert!(proxy.latch().ready);
-    assert!(f.ctl("start.yaml").exists());
-    assert!(shared.halt().is_none());
 }
 
 #[test]

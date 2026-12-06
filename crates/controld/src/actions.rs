@@ -67,6 +67,11 @@ pub fn line(t: i64, cmd: &str, args: Value, a: &Answer, repeated: Option<u64>) -
     v
 }
 
+/// Appends one line to `host-actions.jsonl` outside the log of a command handler.
+pub fn write_line(cfg: &Config, v: &Value) {
+    ActionLog::default().append(cfg, v, true);
+}
+
 impl ActionLog {
     fn append(&mut self, cfg: &Config, v: &Value, ran: bool) {
         let p = cfg.paths.log().join("host-actions.jsonl");

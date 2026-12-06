@@ -14,6 +14,7 @@ fn spawn(cmd: &'static str) -> i3cm_start::supervisor::Spawn {
             .arg(cmd)
             .spawn()
             .map(|c| c.id())
+            .map_err(Into::into)
     })
 }
 
@@ -186,4 +187,48 @@ fn pid1_behaviour() {
             .count(),
         4
     );
+    drop(log);
+
+    // A clean end (exit 0, as after reset-state) starts again at once; a named case before
+    // the start (the state directory cannot be created) stops the child.
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l2 = log.clone();
+    let mut sup = Supervisor::new(
+        vec![
+            ChildSpec {
+                name: "clean",
+                spawn: spawn("sleep 1.2; exit 0"),
+            },
+            ChildSpec {
+                name: "nodir",
+                spawn: Box::new(|| {
+                    Err(i3cm_start::supervisor::SpawnError::Halt(
+                        "state.bad_permissions cannot create ctl".into(),
+                    ))
+                }),
+            },
+        ],
+        Box::new(move |line| l2.lock().unwrap().push(line)),
+    );
+    let t = Instant::now();
+    sup.start_due(t);
+    assert!(sup.is_stopped("nodir"));
+    let pid = sup.pid_of("clean").unwrap();
+    let e = reap_until(pid as u32, Duration::from_secs(5)).unwrap();
+    let later = t + Duration::from_secs(2);
+    sup.ended(pid, e, later);
+    sup.start_due(later);
+    assert!(
+        sup.pid_of("clean").is_some(),
+        "started again without a pause"
+    );
+    let log = log.lock().unwrap();
+    assert!(log
+        .iter()
+        .any(|l| l.starts_with("halted state.bad_permissions")));
+    assert!(log
+        .iter()
+        .any(|l| l.contains("clean (exit 0); started again at once")));
+    drop(log);
+    sup.shutdown(&[("clean", Duration::from_secs(2))]);
 }

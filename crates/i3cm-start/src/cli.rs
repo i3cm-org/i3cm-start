@@ -329,9 +329,9 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "reset-state",
         min: 0,
         max: 0,
-        options: &[("--confirm", Flag)],
+        options: &[("--confirm", Flag), ("--abort", Flag)],
         required: &[],
-        usage: "reset-state --confirm",
+        usage: "reset-state --confirm | reset-state --abort",
         summary: "set the state aside and begin again (state without data)",
     },
     CommandSpec {
@@ -703,7 +703,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
 /// before anything else happens.
 pub fn confirm_missing(c: &Command) -> bool {
     let needs = match c.name {
-        "restore" | "upgrade" | "reset-state" | "trust-reset" => true,
+        "restore" | "upgrade" | "trust-reset" => true,
+        // `--abort` ends a begun reset and touches no data: no confirmation.
+        "reset-state" => !c.options.contains_key("--abort"),
         "mode" => c.positional[0] == "single" || c.positional[0] == "solo",
         _ => false,
     };

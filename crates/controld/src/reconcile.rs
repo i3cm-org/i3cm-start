@@ -35,6 +35,8 @@ impl Ctl {
         if let Some(y) = StartYaml::read(&paths.ctl_file("start.yaml"))? {
             self.yaml = Some(y);
         }
+        // A begun reset-state is checked first, in every pass.
+        self.check_reset_incomplete()?;
         let mut pass = Pass::default();
         // The list, hourly. A named case halts; anything else is reported and the base set
         // keeps running with the trusted state it has.
@@ -75,16 +77,12 @@ impl Ctl {
         self.skip_reported = None;
         let prefix = self.prefix();
         let volumes = self.proxy.volumes()?;
-        if DATA_VOLUMES
-            .iter()
-            .any(|s| !volumes.iter().any(|v| v.name == format!("{prefix}{s}")))
-        {
-            return Err(Stop::halt(
-                "state.state_without_data",
-                "data volumes of the instance are missing",
-                "restore the volumes with `restore`, or reset the state with `reset-state --confirm`",
-            ));
-        }
+        crate::run::data_volumes_case(
+            DATA_VOLUMES
+                .iter()
+                .filter(|s| !volumes.iter().any(|v| v.name == format!("{prefix}{s}")))
+                .count(),
+        )?;
         // The connection to P-ctl belongs to the running container; it is renewed whenever
         // the kernel does not answer (and networks or volumes that went missing come back).
         if !self.kernel().healthy() {

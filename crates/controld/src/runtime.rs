@@ -595,6 +595,17 @@ impl Proxy {
         self.json_ok("GET", "/i3cm/self", &[])
     }
 
+    /// `ready` and the id of a begun `reset-state` from `GET /i3cm/self` (told also when the
+    /// proxy cannot identify the own container).
+    pub fn reset_of_proxy(&self) -> Result<(bool, Option<String>), Stop> {
+        let r = self.call("GET", "/i3cm/self", &[])?;
+        let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+        match v["ready"].as_bool() {
+            Some(ready) => Ok((ready, v["reset"].as_str().map(str::to_string))),
+            None => Err(Proxy::refused("self", &r)),
+        }
+    }
+
     /// `POST /i3cm/persons`.
     pub fn persons(&self, persons: &[(String, String)]) -> Result<(), Stop> {
         let p: Vec<Value> = persons
