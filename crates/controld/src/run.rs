@@ -525,6 +525,8 @@ impl Ctl {
             self.lock = Some(Lock::take(&paths.ctl_file("lock"))?);
             // Temporary files of an interrupted write (they may hold secrets).
             remove_temporaries(&paths.ctl());
+            // What a command handed over and did not see used (an interrupted command).
+            let _ = std::fs::remove_dir_all(paths.incoming());
         }
         let probe = self.proxy.probe().map_err(|e| {
             Stop::waiting(
@@ -666,7 +668,8 @@ impl Ctl {
         }
         // A controller that became ready in an earlier process has no view yet: S1 fetches.
         self.list_fetched = None;
-        self.s1()
+        self.s1()?;
+        self.refresh_own_lists()
     }
 
     fn report_release_once(&mut self, code: &'static str, set: &str, text: &str) {

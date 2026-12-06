@@ -1,0 +1,458 @@
+//! Lists of one's own on the controller's side: the checks of `add-cert` that need the
+//! network (the list is fetched and verified with the given root), the files below
+//! `ctl/trust/lists/<name>/`, the hand-over of a confirmed list to the proxy
+//! (`trust-update`), and what `remove-cert` finds still depending on a list.
+//!
+//! What a list is trusted for is decided by the proxy alone (it holds the root, the prefixes
+//! and the keys after `confirm-cert` at its admin socket); the controller cannot add trust.
+
+use crate::files::{self, read_optional};
+use crate::run::Ctl;
+use crate::stop::Stop;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tuf::lists::{AddCert, ListFile, OrgNames};
+
+/// Largest root document accepted from stdin.
+pub const MAX_ROOT: u64 = 1024 * 1024;
+
+/// Exit code of a refused list, signature, digest or checksum.
+const EXIT_REFUSED: i32 = 7;
+/// Exit code of a call in the wrong form.
+const EXIT_USAGE: i32 = 2;
+/// Exit code of a missing prerequisite.
+const EXIT_PREREQUISITE: i32 = 3;
+/// Exit code of a named case.
+const EXIT_STOPPED: i32 = 4;
+
+/// What `add-cert` was given on the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertArgs {
+    /// `--name`.
+    pub name: String,
+    /// `--url`.
+    pub url: String,
+    /// `--registry`, one or more.
+    pub registries: Vec<String>,
+    /// `--module-prefix`.
+    pub module_prefix: Option<String>,
+    /// `--module-key`, zero or more.
+    pub module_keys: Vec<String>,
+    /// `--expect-sha256`.
+    pub expect_sha256: String,
+}
+
+/// The result of `add-cert` on the controller's side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CertAdded {
+    /// The list as noted.
+    pub list: ListFile,
+    /// Nothing changed (same data, same root).
+    pub unchanged: bool,
+    /// Expiry of the root (RFC 3339).
+    pub root_expires: String,
+    /// Keys the list names that were not given as `--module-key` (they do not count).
+    pub unconfirmed_keys: Vec<String>,
+    /// The body for `POST /admin/cert-add`.
+    pub admin_body: Value,
+}
+
+fn tuf_failed(e: tuf::Error) -> Stop {
+    // Form of the call: 2; the root, the checksum or the list refused: 7.
+    let exit = match e.code {
+        "cert.name" | "cert.url" | "cert.registry" | "cert.module_prefix" | "cert.module_key" => {
+            EXIT_USAGE
+        }
+        "list.unreachable" | "list.offline" => EXIT_PREREQUISITE,
+        _ => EXIT_REFUSED,
+    };
+    Stop::failed_with(e.code, e.detail, exit)
+}
+
+/// Whether two lists name the same thing (the dates of entering and confirming aside).
+fn same_list(a: &ListFile, b: &ListFile) -> bool {
+    a.url == b.url
+        && a.registries == b.registries
+        && a.module_prefix == b.module_prefix
+        && a.module_keys == b.module_keys
+        && a.root_sha256 == b.root_sha256
+}
+
+impl Ctl {
+    /// The directory of a list of one's own.
+    pub fn list_dir(&self, name: &str) -> PathBuf {
+        self.cfg.paths.trust_lists().join(name)
+    }
+
+    /// The lists of one's own below `ctl/trust/lists/`, read strictly.
+    pub fn own_lists(&self) -> Result<Vec<ListFile>, Stop> {
+        let dir = self.cfg.paths.trust_lists();
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(out);
+        };
+        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names.into_iter().filter(|p| p.is_dir()) {
+            let (l, _) = tuf::lists::load_list(&p).map_err(|e| files::unknown_format(&p, e))?;
+            out.push(l);
+        }
+        Ok(out)
+    }
+
+    /// The names the list of i3cm-org reserves and names, from the verified state.
+    fn org_names(&self) -> Result<OrgNames, Stop> {
+        self.org
+            .clone()
+            .ok_or_else(|| Stop::failed("list.unreachable", "the list of i3cm-org is not read yet"))
+    }
+
+    /// `add-cert`: checks, fetches and verifies the list with the given root, and notes it as
+    /// pending below `ctl/trust/lists/<name>/`. The same data with the same root again
+    /// changes nothing; other data under the same name is the case `cert.name_taken`.
+    pub fn cert_add(&mut self, a: &CertArgs, root: &[u8]) -> Result<CertAdded, Stop> {
+        let mut others = self.own_lists()?;
+        let existing = others.iter().position(|l| l.name == a.name);
+        let existing = existing.map(|i| others.remove(i));
+        let org = self.org_names()?;
+        let now = self.cfg.now();
+        let (list, trusted_root) = tuf::lists::check_add_cert(
+            &AddCert {
+                name: &a.name,
+                url: &a.url,
+                registries: a.registries.clone(),
+                module_prefix: a.module_prefix.clone(),
+                module_keys: a.module_keys.clone(),
+                expect_sha256: &a.expect_sha256,
+                root,
+            },
+            &org,
+            &others,
+            now,
+        )
+        .map_err(tuf_failed)?;
+        // ASSUMPTION: `cert.name_taken` ends the command with exit 4 and leaves the running
+        // controller alone; it is not a lasting halt of the instance.
+        if let Some(old) = &existing {
+            if !same_list(old, &list) {
+                return Err(Stop::failed_with(
+                    "cert.name_taken",
+                    format!("a list named {} exists with other data", a.name),
+                    EXIT_STOPPED,
+                ));
+            }
+        }
+        // Fetch and verify with the given root as anchor.
+        let dir = self.list_dir(&a.name);
+        let cache_dir = dir.join("cache");
+        let mut cache = if existing.is_some() {
+            tuf::Cache::load(&cache_dir).map_err(|e| files::unknown_format(&cache_dir, e))?
+        } else {
+            tuf::Cache::default()
+        };
+        let cfg = tuf::ListConfig {
+            short: a.name.clone(),
+            anchor_root: root.to_vec(),
+            kind: tuf::ListKind::Own(list.clone()),
+        };
+        let fetch = self.cfg.sources.own_list(&a.url).map_err(|e| {
+            Stop::failed_with(
+                "list.unreachable",
+                format!("{}: {e}", a.url),
+                EXIT_PREREQUISITE,
+            )
+        })?;
+        let highest = read_optional(&self.cfg.paths.ctl_file("clock.json"))?
+            .and_then(|b| tuf::clock::parse(&b).ok());
+        let check = tuf::clock::check(now, highest);
+        let outcome = tuf::refresh(&cfg, fetch.as_ref(), &mut cache, check);
+        if let Some(e) = outcome.error.clone() {
+            return Err(tuf_failed(e));
+        }
+        let Some(view) = outcome.view.clone() else {
+            return Err(Stop::failed_with(
+                "list.unreachable",
+                format!("the list {} gave no trusted state", a.name),
+                EXIT_PREREQUISITE,
+            ));
+        };
+        tuf::lists::check_fetched_list(&list, &view).map_err(tuf_failed)?;
+        let named: Vec<String> = view
+            .files
+            .iter()
+            .filter(|(p, _)| p.starts_with("keys/wasm-") && p.ends_with(".pub"))
+            .map(|(_, b)| String::from_utf8_lossy(b).trim().to_string())
+            .filter(|k| !list.module_keys.contains(k))
+            .collect();
+        let unchanged = existing.is_some();
+        let list = existing.unwrap_or(list);
+        if !unchanged {
+            tuf::lists::save_list(&dir, &list, root)
+                .map_err(|e| files::write_failed(&dir, std::io::Error::other(e.to_string())))?;
+            cache.save(&cache_dir).map_err(|e| {
+                files::write_failed(&cache_dir, std::io::Error::other(e.to_string()))
+            })?;
+        }
+        let admin_body = json!({
+            "name": list.name,
+            "url": list.url,
+            "registries": list.registries,
+            "modulePrefix": list.module_prefix,
+            "moduleKeys": list.module_keys,
+            "root": String::from_utf8_lossy(root),
+        });
+        Ok(CertAdded {
+            root_expires: files::format_time(trusted_root.expires),
+            list,
+            unchanged,
+            unconfirmed_keys: named,
+            admin_body,
+        })
+    }
+
+    /// Whether the proxy trusts the list (it is confirmed at the admin socket).
+    fn proxy_trusts(&self, name: &str) -> Result<bool, Stop> {
+        let trust = self.proxy.trust()?;
+        let pt = tuf::proxy::ProxyTrust::parse(&trust).map_err(tuf_failed)?;
+        Ok(pt.root_version(name).is_ok())
+    }
+
+    /// Takes back a pending list whose entry the proxy refused.
+    pub fn cert_rollback(&self, name: &str) -> Result<(), Stop> {
+        let dir = self.list_dir(name);
+        match tuf::lists::load_list(&dir) {
+            Ok((l, _)) if l.pending => remove_dir(&dir),
+            _ => Ok(()),
+        }
+    }
+
+    /// After `cert-confirm` at the proxy: the list is trusted, its state is handed to the
+    /// proxy, and `trusted-keys` for the kernel is written anew (it takes effect with the
+    /// next restart of the kernel).
+    pub fn cert_confirmed(&mut self, name: &str) -> Result<Vec<String>, Stop> {
+        // Only what the proxy trusts counts as confirmed (a call that skipped the admin
+        // socket changes nothing).
+        if !self.proxy_trusts(name)? {
+            return Err(Stop::failed_with(
+                "cert.unconfirmed",
+                format!("the proxy does not trust the list {name}"),
+                EXIT_USAGE,
+            ));
+        }
+        let dir = self.list_dir(name);
+        let (mut list, root) = tuf::lists::load_list(&dir).map_err(|e| {
+            Stop::failed_with("cert.unknown", format!("no list {name}: {e}"), EXIT_USAGE)
+        })?;
+        if list.pending {
+            list.pending = false;
+            list.confirmed = Some(files::format_time(self.cfg.now()));
+            tuf::lists::save_list(&dir, &list, &root)
+                .map_err(|e| files::write_failed(&dir, std::io::Error::other(e.to_string())))?;
+        }
+        let reports = self.refresh_own(&list, &root)?;
+        self.write_trusted_keys()?;
+        Ok(reports)
+    }
+
+    /// Fetches a confirmed list of one's own and hands it to the proxy; returns the notices
+    /// (entries dropped by the namespace rules, expiry).
+    pub fn refresh_own(&mut self, list: &ListFile, root: &[u8]) -> Result<Vec<String>, Stop> {
+        let dir = self.list_dir(&list.name);
+        let cache_dir = dir.join("cache");
+        let mut cache =
+            tuf::Cache::load(&cache_dir).map_err(|e| files::unknown_format(&cache_dir, e))?;
+        let cfg = tuf::ListConfig {
+            short: list.name.clone(),
+            anchor_root: root.to_vec(),
+            kind: tuf::ListKind::Own(list.clone()),
+        };
+        let highest = read_optional(&self.cfg.paths.ctl_file("clock.json"))?
+            .and_then(|b| tuf::clock::parse(&b).ok());
+        let check = tuf::clock::check(self.cfg.now(), highest);
+        let outcome = match self.cfg.sources.own_list(&list.url) {
+            Ok(f) => tuf::refresh(&cfg, f.as_ref(), &mut cache, check),
+            Err(e) => {
+                let off = tuf::MemoryRepo::new();
+                off.set_offline(true);
+                self.cfg
+                    .out
+                    .notice("list.unreachable", &format!("{}: {e}", list.name));
+                tuf::refresh(&cfg, &off, &mut cache, check)
+            }
+        };
+        cache
+            .save(&cache_dir)
+            .map_err(|e| files::write_failed(&cache_dir, std::io::Error::other(e.to_string())))?;
+        let mut notes: Vec<String> = outcome
+            .reports
+            .iter()
+            .map(|r| format!("{} {}", r.code, r.detail))
+            .collect();
+        let Some(view) = outcome.view.clone() else {
+            let e = outcome.error.clone().unwrap_or(tuf::Error {
+                code: "list.unreachable",
+                detail: format!("no trusted state of the list {}", list.name),
+            });
+            return Err(tuf_failed(e));
+        };
+        let org = self.org_names()?;
+        let trust = self.proxy.trust()?;
+        let pt = tuf::proxy::ProxyTrust::parse(&trust).map_err(tuf_failed)?;
+        let root_version = pt.root_version(&list.name).map_err(tuf_failed)?;
+        let (body, dropped) =
+            tuf::trust_update_body(&list.name, Some(list), &cache, &view, &org, root_version)
+                .map_err(tuf_failed)?;
+        notes.extend(dropped.iter().map(|r| format!("{} {}", r.code, r.detail)));
+        let r = self.proxy.trust_update(&body)?;
+        if !r.ok() {
+            return Err(crate::runtime::Proxy::refused("trust-update", &r));
+        }
+        if let Some(v) = r.json() {
+            for d in v["dropped"].as_array().into_iter().flatten() {
+                notes.push(format!(
+                    "{} {}",
+                    d["code"].as_str().unwrap_or("list.dropped"),
+                    d["path"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        for n in &notes {
+            let (code, text) = n.split_once(' ').unwrap_or((n.as_str(), ""));
+            self.cfg.out.notice(notice_code(code), text);
+        }
+        Ok(notes)
+    }
+
+    /// Fetches every confirmed list of one's own (start and hourly). A failure of one list
+    /// holds only that list; it is reported and the rest goes on.
+    pub fn refresh_own_lists(&mut self) -> Result<(), Stop> {
+        for list in self.own_lists()?.into_iter().filter(|l| !l.pending) {
+            let dir = self.list_dir(&list.name);
+            let root = match std::fs::read(dir.join("root.json")) {
+                Ok(r) => r,
+                Err(e) => return Err(files::write_failed(&dir, e)),
+            };
+            if let Err(e) = self.refresh_own(&list, &root) {
+                if matches!(e, Stop::Halt { .. }) {
+                    return Err(e);
+                }
+                self.cfg
+                    .out
+                    .notice(e.code(), &format!("list {}: {}", list.name, e.detail()));
+            }
+        }
+        Ok(())
+    }
+
+    /// `trusted-keys` for the kernel, written by the proxy from the keys it trusts.
+    pub fn write_trusted_keys(&self) -> Result<(), Stop> {
+        let helper = self.with_base(|b| b.pkg_helper())?;
+        self.with_helper(
+            helper,
+            policy::archive::ArchiveTarget::Pkg,
+            &[(policy::archive::TRUSTED_KEYS, 0o444, 0, b"")],
+        )
+    }
+
+    /// What still depends on a list of one's own: its entries (images, modules, workers) in
+    /// the last verified state, which the catalog shows.
+    // ASSUMPTION: without deployments in this build, "something still depends on it" means
+    // the list carries images or packages in its last verified state.
+    pub fn cert_dependants(&self, name: &str) -> Result<Vec<String>, Stop> {
+        let cache_dir = self.list_dir(name).join("cache");
+        if !cache_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let cache =
+            tuf::Cache::load(&cache_dir).map_err(|e| files::unknown_format(&cache_dir, e))?;
+        Ok(cache
+            .files
+            .keys()
+            .filter(|p| {
+                ["images/", "modules/", "workers/"]
+                    .iter()
+                    .any(|t| p.starts_with(t))
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// After `cert-remove` at the proxy: the files of the list go, `trusted-keys` is written
+    /// anew.
+    pub fn cert_removed(&self, name: &str) -> Result<(), Stop> {
+        // A pending entry at the proxy grants nothing; a trusted one must go first.
+        if self.proxy_trusts(name)? {
+            return Err(Stop::failed_with(
+                "cert.still_trusted",
+                format!("the proxy still holds the list {name}"),
+                EXIT_USAGE,
+            ));
+        }
+        let dir = self.list_dir(name);
+        if dir.exists() {
+            remove_dir(&dir)?;
+        }
+        self.write_trusted_keys()
+    }
+}
+
+/// Codes of the notices about a list are stable codes; anything else is shown as
+/// `list.notice`.
+fn notice_code(code: &str) -> &'static str {
+    const KNOWN: [&str; 10] = [
+        "list.out_of_namespace",
+        "list.invalid_entry",
+        "list.shadowed",
+        "list.expiring",
+        "list.root_expiring",
+        "list.expired",
+        "list.root_replaced",
+        "list.key_unconfirmed",
+        "list.wasm_key_unknown",
+        "list.unreachable",
+    ];
+    KNOWN
+        .iter()
+        .copied()
+        .find(|k| *k == code)
+        .unwrap_or("list.notice")
+}
+
+fn remove_dir(dir: &Path) -> Result<(), Stop> {
+    std::fs::remove_dir_all(dir).map_err(|e| files::write_failed(dir, e))
+}
+
+// ASSUMPTION: input larger than a command request (a root, a package) is copied by the
+// `exec` side as the controller's user into `ctl/incoming/` on the state volume (never a
+// shared temporary directory) and removed once read; the start removes leftovers.
+/// Reads a file handed over in `ctl/incoming/` (at most `max` bytes) and removes it. The
+/// name is a plain file name made by the `exec` side.
+pub fn take_incoming(paths: &crate::config::Paths, name: &str, max: u64) -> Result<Vec<u8>, Stop> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    {
+        return Err(Stop::failed_with(
+            "call.invalid",
+            "invalid name of a handed-over file",
+            EXIT_USAGE,
+        ));
+    }
+    let path = paths.incoming().join(name);
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| Stop::failed_with("call.invalid", format!("{name}: {e}"), EXIT_USAGE))?;
+    if !meta.is_file() || meta.len() > max {
+        let _ = std::fs::remove_file(&path);
+        return Err(Stop::failed_with(
+            "call.invalid",
+            format!("{name} is not a file of at most {max} bytes"),
+            EXIT_USAGE,
+        ));
+    }
+    let b = std::fs::read(&path).map_err(|e| files::write_failed(&path, e))?;
+    let _ = std::fs::remove_file(&path);
+    Ok(b)
+}

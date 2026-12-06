@@ -3,6 +3,7 @@
 //! and `controld` are the two processes it starts; every other name is a command run
 //! through `exec`.
 
+pub mod admin;
 pub mod cli;
 pub mod commands;
 pub mod exit;

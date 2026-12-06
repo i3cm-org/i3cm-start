@@ -72,6 +72,19 @@ impl Paths {
     pub fn trust_org(&self) -> PathBuf {
         self.ctl().join("trust").join("org")
     }
+    /// `ctl/trust/lists/`: the lists of one's own, one directory each.
+    pub fn trust_lists(&self) -> PathBuf {
+        self.ctl().join("trust").join("lists")
+    }
+    /// `ctl/incoming/`: what a command hands over from stdin (a root, a package), written by
+    /// the command as the controller's user and removed once used.
+    pub fn incoming(&self) -> PathBuf {
+        self.ctl().join("incoming")
+    }
+    /// The admin socket of the proxy (owner 0; only the `exec` side as user 0 uses it).
+    pub fn admin_socket(&self) -> PathBuf {
+        self.run.join("proxy-admin.sock")
+    }
     /// `ctl/log/`.
     pub fn log(&self) -> PathBuf {
         self.ctl().join("log")
@@ -82,6 +95,8 @@ impl Paths {
 pub trait Sources: Send + Sync {
     /// A transport for the list of i3cm-org; a new one for each run of the workflow.
     fn list(&self) -> Result<Box<dyn tuf::Fetch>, String>;
+    /// A transport for a list of one's own at `url` (the address entered with `add-cert`).
+    fn own_list(&self, url: &str) -> Result<Box<dyn tuf::Fetch>, String>;
     /// HTTPS for registries (signatures of images).
     fn registry(&self) -> &dyn cosign::registry::Http;
     /// HTTPS for package downloads.
@@ -99,6 +114,11 @@ pub struct Https {
 impl Sources for Https {
     fn list(&self) -> Result<Box<dyn tuf::Fetch>, String> {
         tuf::transport::HttpsFetch::new(tuf::ORG_BASE_URL)
+            .map(|f| Box::new(f) as Box<dyn tuf::Fetch>)
+            .map_err(|e| e.to_string())
+    }
+    fn own_list(&self, url: &str) -> Result<Box<dyn tuf::Fetch>, String> {
+        tuf::transport::HttpsFetch::new(url)
             .map(|f| Box::new(f) as Box<dyn tuf::Fetch>)
             .map_err(|e| e.to_string())
     }
@@ -129,6 +149,9 @@ impl cosign::registry::Http for NoHttp {
 
 impl Sources for Offline {
     fn list(&self) -> Result<Box<dyn tuf::Fetch>, String> {
+        Err("this build has no HTTPS transport".into())
+    }
+    fn own_list(&self, _url: &str) -> Result<Box<dyn tuf::Fetch>, String> {
         Err("this build has no HTTPS transport".into())
     }
     fn registry(&self) -> &dyn cosign::registry::Http {

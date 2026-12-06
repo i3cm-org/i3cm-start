@@ -327,17 +327,41 @@ impl Proxy {
         if own_prefixes.iter().any(|o| overlaps(&mp, o)) {
             return invalid("the module prefix overlaps another list");
         }
-        if b.module_keys.is_empty()
-            || b.module_keys.len() > 16
+        if b.module_keys.len() > 16
             || b.module_keys
                 .iter()
                 .any(|k| !trustcheck::hex::is_lower_hex(k, 64))
         {
-            return invalid("one to sixteen ed25519 keys, hex");
+            return invalid("at most sixteen ed25519 keys, hex");
         }
-        if certs(&inner.latch).iter().any(|c| c.name == b.name) || inner.lists.contains_key(&b.name)
-        {
-            return Answer::deny(409, "cert.exists", "a list with this name exists");
+        // The same list with the same root again changes nothing; other data under the same
+        // name is a named case for the person (remove it first).
+        if let Some(c) = certs(&inner.latch).iter().find(|c| c.name == b.name) {
+            let same = c.url == b.url
+                && c.registries == b.registries
+                && c.module_prefix == b.module_prefix
+                && c.module_keys == b.module_keys
+                && c.root_sha256 == root.sha256;
+            return if same {
+                Answer::json(
+                    200,
+                    json!({"name": b.name, "pending": !c.confirmed, "unchanged": true,
+                           "rootSha256": root.sha256}),
+                )
+            } else {
+                Answer::deny(
+                    409,
+                    "cert.name_taken",
+                    "a list with this name exists with other data",
+                )
+            };
+        }
+        if inner.lists.contains_key(&b.name) {
+            return Answer::deny(
+                409,
+                "cert.name_taken",
+                "a list with this name exists with other data",
+            );
         }
         let cert = CertDoc {
             name: b.name.clone(),

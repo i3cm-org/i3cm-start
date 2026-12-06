@@ -121,7 +121,12 @@ pub fn org_files() -> BTreeMap<String, Vec<u8>> {
 
 impl TestRepo {
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> TestRepo {
-        let keys = [key(1), key(2), key(3), key(4)];
+        TestRepo::with_keys(files, 1)
+    }
+
+    /// A repository signed by the keys from seed `first` to `first + 3`.
+    pub fn with_keys(files: BTreeMap<String, Vec<u8>>, first: u8) -> TestRepo {
+        let keys = [key(first), key(first + 1), key(first + 2), key(first + 3)];
         let signed = root_signed_roles(
             1,
             &format_time(now() + 365 * DAY),
@@ -188,6 +193,8 @@ pub struct TestSources {
     pub fetched: Mutex<Vec<String>>,
     /// How often the list was fetched.
     pub list_fetches: AtomicU32,
+    /// Lists of one's own, by address.
+    pub own: Mutex<BTreeMap<String, Arc<MemoryRepo>>>,
 }
 
 impl cosign::registry::Http for TestSources {
@@ -218,6 +225,12 @@ impl Sources for TestSources {
     fn list(&self) -> Result<Box<dyn tuf::Fetch>, String> {
         self.list_fetches.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(SharedRepo(self.repo.clone())))
+    }
+    fn own_list(&self, url: &str) -> Result<Box<dyn tuf::Fetch>, String> {
+        match self.own.lock().unwrap().get(url) {
+            Some(r) => Ok(Box::new(SharedRepo(r.clone()))),
+            None => Err(format!("{url}: unreachable")),
+        }
     }
     fn registry(&self) -> &dyn cosign::registry::Http {
         self
@@ -1242,6 +1255,7 @@ impl Fakes {
             downloads: Mutex::new(downloads),
             fetched: Mutex::new(vec![]),
             list_fetches: AtomicU32::new(0),
+            own: Mutex::new(BTreeMap::new()),
         });
         let f = Fakes {
             world,

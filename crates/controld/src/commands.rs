@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The commands this build serves; every other command answers `command.not_implemented`.
-pub const SERVED: [&str; 8] = [
+pub const SERVED: [&str; 11] = [
     "status",
     "check",
     "invite",
@@ -31,10 +31,25 @@ pub const SERVED: [&str; 8] = [
     "catalog",
     "list-certs",
     "repair",
+    "add-cert",
+    "confirm-cert",
+    "remove-cert",
 ];
 
 /// The commands that change something.
-pub const CHANGING: [&str; 4] = ["stop-all", "start-all", "invite", "repair"];
+pub const CHANGING: [&str; 7] = [
+    "stop-all",
+    "start-all",
+    "invite",
+    "repair",
+    "add-cert",
+    "confirm-cert",
+    "remove-cert",
+];
+
+/// The commands that talk to the admin socket of the proxy first (the `exec` side as user
+/// 0); the controller does its part when the `exec` side calls it afterwards.
+pub const ADMIN: [&str; 3] = ["add-cert", "confirm-cert", "remove-cert"];
 
 /// Exit code of a busy controller (also while the start runs).
 pub const EXIT_BUSY: i32 = 5;
@@ -187,6 +202,9 @@ impl Shared {
             "start-all" => self.changing(&req, |c, _| start_all(c)),
             "invite" => self.changing(&req, invite),
             "repair" => self.changing(&req, repair),
+            "add-cert" => self.changing(&req, add_cert),
+            "confirm-cert" => self.changing(&req, confirm_cert),
+            "remove-cert" => self.changing(&req, remove_cert),
             _ => unreachable!("served"),
         };
         r.unwrap_or_else(data_err)
@@ -485,12 +503,26 @@ impl Shared {
     fn list_certs(&self) -> Result<Answer, Stop> {
         let org = org_list(&self.cfg);
         let mut lists = vec![org];
-        let own = self.cfg.paths.ctl().join("trust").join("lists");
+        let own = self.cfg.paths.trust_lists();
         if let Ok(d) = std::fs::read_dir(&own) {
-            for e in d.filter_map(|e| e.ok()) {
-                if let Ok((l, _)) = tuf::lists::load_list(&e.path()) {
-                    lists.push(json!({"name": l.name, "url": l.url, "pending": l.pending,
-                                      "registries": l.registries}));
+            let mut dirs: Vec<_> = d.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            dirs.sort();
+            for p in dirs {
+                if let Ok((l, _)) = tuf::lists::load_list(&p) {
+                    let mut v = list_state_at(&p.join("cache"), self.cfg.now());
+                    let o = v.as_object_mut().expect("object");
+                    for (k, x) in [
+                        ("name", json!(l.name)),
+                        ("url", json!(l.url)),
+                        ("pending", json!(l.pending)),
+                        ("registries", json!(l.registries)),
+                        ("modulePrefix", json!(l.module_prefix)),
+                        ("moduleKeys", json!(l.module_keys)),
+                        ("rootSha256", json!(l.root_sha256)),
+                    ] {
+                        o.insert(k.into(), x);
+                    }
+                    lists.push(v);
                 }
             }
         }
@@ -516,9 +548,19 @@ impl Shared {
 
 /// The state of the list of i3cm-org from the controller's cache.
 pub fn org_list(cfg: &Config) -> Value {
-    let dir = cfg.paths.trust_org();
-    let Ok(cache) = tuf::Cache::load(&dir) else {
-        return json!({"name": "org", "state": "unreadable", "pending": false});
+    let mut v = list_state_at(&cfg.paths.trust_org(), cfg.now());
+    let o = v.as_object_mut().expect("object");
+    o.insert("name".into(), json!("org"));
+    o.insert("url".into(), json!(tuf::ORG_BASE_URL));
+    o.insert("pending".into(), json!(false));
+    v
+}
+
+/// The state of a list from its cache: version and expiry of `targets`, root version, last
+/// success, and fresh, expiring, expired or none.
+fn list_state_at(dir: &std::path::Path, now: i64) -> Value {
+    let Ok(cache) = tuf::Cache::load(dir) else {
+        return json!({"state": "unreadable"});
     };
     let signed = |b: &Option<Vec<u8>>| -> Value {
         b.as_ref()
@@ -530,12 +572,11 @@ pub fn org_list(cfg: &Config) -> Value {
     let expires = t["expires"].as_str().map(str::to_string);
     let state = match expires.as_deref().and_then(trustcheck::time::parse) {
         None => "none",
-        Some(e) if e <= cfg.now() => "expired",
-        Some(e) if e - cfg.now() < 7 * 86_400 => "expiring",
+        Some(e) if e <= now => "expired",
+        Some(e) if e - now < 7 * 86_400 => "expiring",
         Some(_) => "fresh",
     };
     json!({
-        "name": "org", "url": tuf::ORG_BASE_URL, "pending": false,
         "version": t["version"], "expires": expires,
         "rootVersion": cache.roots.keys().max(),
         "lastSuccess": cache.last_success.map(files::format_time),
@@ -723,6 +764,140 @@ impl Shared {
             data,
         )
     }
+}
+
+// ------------------------------------------------------------ lists of one's own
+
+fn name_option(req: &CommandRequest) -> Result<String, Box<Answer>> {
+    match req.value("--name") {
+        Some(n) if !n.is_empty() => Ok(n.to_string()),
+        _ => Err(Box::new(Answer::fail(
+            2,
+            "call.invalid",
+            "--name is required",
+            "i3cm-start help",
+        ))),
+    }
+}
+
+/// `add-cert` on the controller's side. With `--root-file` (the root the `exec` side wrote
+/// to `ctl/incoming/`): checks, fetches and verifies the list and notes it as pending; the
+/// answer carries the body for the admin call. With `--rollback`: takes a pending list back
+/// after the proxy refused it.
+fn add_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let name = match name_option(req) {
+        Ok(n) => n,
+        Err(a) => return Ok(*a),
+    };
+    if req.has("--rollback") {
+        c.cert_rollback(&name)?;
+        return Ok(Answer::ok("", json!({"name": name, "rolledBack": true})));
+    }
+    let Some(file) = req.value("--root-file") else {
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "the root comes on stdin",
+            "i3cm-start add-cert … < root.json",
+        ));
+    };
+    let root = crate::certs::take_incoming(&c.cfg.paths, file, crate::certs::MAX_ROOT)?;
+    let all = |o: &str| req.options.get(o).cloned().unwrap_or_default();
+    let args = crate::certs::CertArgs {
+        name: name.clone(),
+        url: req.value("--url").unwrap_or_default().to_string(),
+        registries: all("--registry"),
+        module_prefix: req.value("--module-prefix").map(str::to_string),
+        module_keys: all("--module-key"),
+        expect_sha256: req.value("--expect-sha256").unwrap_or_default().to_string(),
+    };
+    let added = c.cert_add(&args, &root)?;
+    let l = &added.list;
+    let mut text = format!(
+        "list {} {}\n  address        {}\n  registries     {}\n  module prefix  {}\n  root sha256    {}\n  root expires   {}\n  module keys    {}\n",
+        l.name,
+        if added.unchanged { "already noted" } else { "noted (pending)" },
+        l.url,
+        l.registries.join(", "),
+        l.module_prefix,
+        l.root_sha256,
+        added.root_expires,
+        if l.module_keys.is_empty() { "none".to_string() } else { l.module_keys.join(", ") },
+    );
+    for k in &added.unconfirmed_keys {
+        text.push_str(&format!(
+            "  not counted    {k} (the list names it, --module-key did not)\n"
+        ));
+    }
+    text.push_str(&format!(
+        "nothing of it is in force; a person confirms it with: i3cm-start confirm-cert --name {}\n",
+        l.name
+    ));
+    Ok(Answer::ok(
+        text,
+        json!({
+            "name": l.name, "url": l.url, "registries": l.registries,
+            "modulePrefix": l.module_prefix, "moduleKeys": l.module_keys,
+            "rootSha256": l.root_sha256, "rootExpires": added.root_expires,
+            "pending": true, "unchanged": added.unchanged,
+            "unconfirmedKeys": added.unconfirmed_keys,
+            "admin": added.admin_body,
+        }),
+    ))
+}
+
+/// `confirm-cert` on the controller's side, after the proxy trusts the list: the list is
+/// fetched and handed to the proxy, `trusted-keys` is written anew.
+fn confirm_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let name = match name_option(req) {
+        Ok(n) => n,
+        Err(a) => return Ok(*a),
+    };
+    let notes = c.cert_confirmed(&name)?;
+    let mut text = format!(
+        "list {name} is trusted\nthe kernel takes its package keys with its next restart \
+         (i3cm-start repair --confirm, or the next restart of the instance)\n"
+    );
+    for n in &notes {
+        text.push_str(&format!("  {n}\n"));
+    }
+    Ok(Answer::ok(
+        text,
+        json!({"name": name, "confirmed": true, "notices": notes, "kernelRestart": "next"}),
+    ))
+}
+
+/// `remove-cert` on the controller's side. Without `--commit`: what still depends on the
+/// list (without `--confirm` then exit 8). With `--commit` (after the proxy removed it): the
+/// files go, `trusted-keys` is written anew.
+fn remove_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let name = match name_option(req) {
+        Ok(n) => n,
+        Err(a) => return Ok(*a),
+    };
+    if req.has("--commit") {
+        c.cert_removed(&name)?;
+        return Ok(Answer::ok(
+            format!("list {name} removed\n"),
+            json!({"name": name, "removed": true}),
+        ));
+    }
+    let deps = c.cert_dependants(&name)?;
+    if !deps.is_empty() && !req.has("--confirm") {
+        let mut a = Answer::fail(
+            EXIT_CONFIRMATION,
+            "confirm.missing",
+            format!(
+                "{} entries depend on the list {name}: {}",
+                deps.len(),
+                deps.join(", ")
+            ),
+            format!("i3cm-start remove-cert --name {name} --confirm"),
+        );
+        a.data = json!({"name": name, "dependants": deps});
+        return Ok(a);
+    }
+    Ok(Answer::ok("", json!({"name": name, "dependants": deps})))
 }
 
 /// The members of the base set whose hash differs from the container.

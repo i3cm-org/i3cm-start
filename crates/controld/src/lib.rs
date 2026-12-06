@@ -4,8 +4,10 @@
 
 pub mod actions;
 pub mod basis;
+pub mod certs;
 pub mod commands;
 pub mod files;
+pub mod hostcmd;
 pub mod http;
 pub mod out;
 pub mod runtime;

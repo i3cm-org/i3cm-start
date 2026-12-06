@@ -67,6 +67,9 @@ fn main() {
             "run it with exec -it",
             c.json(),
         ),
+        Invocation::Command(c) if i3cm_start::admin::is_admin(c.name) => {
+            i3cm_start::admin::run(&c, terminal())
+        }
         Invocation::Command(c) if i3cm_start::commands::served(c.name) => {
             i3cm_start::commands::run(&c, terminal())
         }

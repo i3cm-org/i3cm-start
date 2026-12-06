@@ -1,0 +1,319 @@
+//! Lists of one's own: `add-cert`, `confirm-cert`, `remove-cert` and `list-certs` in the
+//! order the `exec` side runs them, against the real proxy (its admin socket decides) and
+//! the controller.
+
+mod common;
+
+use common::*;
+use controld::commands::Shared;
+use controld::ctlsock::{Answer, CommandRequest};
+use controld::hostcmd::Host;
+use controld::http::{self, Endpoint, Request};
+use controld::run::Ctl;
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use trustcheck::testing::{image_file, package_file};
+
+const URL: &str = "https://lists.acme.example/tuf/";
+const REGISTRY: &str = "registry.acme.example/i3cm/";
+
+struct TestHost<'a> {
+    f: &'a Fakes,
+    shared: Shared,
+    stdin: Vec<u8>,
+    typed: RefCell<Vec<String>>,
+    refuse_admin: bool,
+    admin_calls: RefCell<Vec<String>>,
+}
+
+impl Host for TestHost<'_> {
+    fn admin(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Value), String> {
+        self.admin_calls.borrow_mut().push(path.to_string());
+        if self.refuse_admin && method == "POST" {
+            return Ok((
+                403,
+                serde_json::json!({"code": "cert.registry", "message": "refused"}),
+            ));
+        }
+        let r = http::send(
+            &Endpoint::Unix(self.f.dir.join("run").join(proxyd::ADMIN_SOCKET)),
+            &Request::new(method, path)
+                .body(body)
+                .timeout(Duration::from_secs(10)),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((r.status, r.json().unwrap_or(Value::Null)))
+    }
+    fn controller(&self, req: &CommandRequest) -> Answer {
+        self.shared.handle(req.clone())
+    }
+    fn stdin_to_incoming(&self, hint: &str, _max: u64) -> Result<(String, String), Box<Answer>> {
+        let dir = self.f.ctl("incoming");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(hint), &self.stdin).unwrap();
+        Ok((hint.to_string(), String::new()))
+    }
+    fn ask(&self, _text: &str) -> Option<String> {
+        self.typed.borrow_mut().pop()
+    }
+}
+
+fn own_repo() -> TestRepo {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "images/registry.acme.example/i3cm/mailer/1.0.0.json".to_string(),
+        image_file(
+            "registry.acme.example/i3cm/mailer",
+            "1.0.0",
+            &digest(0x41),
+            &["drone"],
+            "own",
+        ),
+    );
+    files.insert(
+        "modules/acme-mail/1.0.0.json".into(),
+        package_file("module", "acme-mail", "1.0.0", b"p", b"s"),
+    );
+    files.insert("keys/wasm-1.pub".into(), "22".repeat(32).into_bytes());
+    TestRepo::with_keys(files, 31)
+}
+
+fn sha(b: &[u8]) -> String {
+    trustcheck::testing::target_entry(b)["hashes"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn req(name: &str, options: &[(&str, &str)]) -> CommandRequest {
+    let mut o: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in options {
+        o.entry(k.to_string()).or_default().push(v.to_string());
+    }
+    CommandRequest {
+        command: name.into(),
+        positional: vec![],
+        options: o,
+    }
+}
+
+fn started(tag: &str) -> (Fakes, Shared, TestRepo) {
+    let f = Fakes::with_real_proxy(tag);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let shared = Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let repo = own_repo();
+    f.sources
+        .own
+        .lock()
+        .unwrap()
+        .insert(URL.into(), repo.mem.clone());
+    (f, shared, repo)
+}
+
+fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
+    TestHost {
+        f,
+        shared: shared.clone(),
+        stdin: root.to_vec(),
+        typed: RefCell::new(vec![]),
+        refuse_admin: false,
+        admin_calls: RefCell::new(vec![]),
+    }
+}
+
+fn add_req(registry: &str, root: &[u8]) -> CommandRequest {
+    let s = sha(root);
+    let key = "22".repeat(32);
+    req(
+        "add-cert",
+        &[
+            ("--name", "acme"),
+            ("--url", URL),
+            ("--registry", registry),
+            ("--module-key", &key),
+            ("--expect-sha256", &s),
+        ],
+    )
+}
+
+#[test]
+fn a_list_of_ones_own_is_added_confirmed_and_removed() {
+    let (f, shared, repo) = started("certs-flow");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, &repo.root);
+
+    // add-cert: checked, fetched, noted as pending at the controller and the proxy.
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["pending"], true);
+    assert_eq!(a.data["unchanged"], false);
+    assert_eq!(a.data["modulePrefix"], "acme-");
+    assert!(a.data.get("admin").is_none());
+    assert!(proxy.is_pending("acme"));
+    assert!(f.ctl("trust/lists/acme/list.json").exists());
+    assert!(
+        std::fs::read_dir(f.ctl("incoming"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "the handed-over root is removed"
+    );
+    // Nothing of it is in force yet.
+    assert!(!proxy.trust().lists.contains_key("acme"));
+
+    // The same again: nothing changes.
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(
+        (a.code, a.data["unchanged"].as_bool()),
+        (0, Some(true)),
+        "{a:?}"
+    );
+    // Other data under the same name: the named case.
+    let a = controld::hostcmd::run(&h, &add_req("registry.acme.example/other/", &repo.root));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (4, Some("cert.name_taken")),
+        "{a:?}"
+    );
+    assert!(proxy.is_pending("acme"));
+
+    // list-certs shows the pending list beside the list of i3cm-org.
+    let a = shared.handle(req("list-certs", &[]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let lists = a.data["lists"].as_array().unwrap();
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert_eq!(lists[1]["name"], "acme");
+    assert_eq!(lists[1]["pending"], true);
+    assert_eq!(lists[1]["version"], 1);
+    assert_eq!(lists[1]["state"], "fresh");
+
+    // confirm-cert: a wrong typed name puts nothing in force.
+    h.typed.borrow_mut().push("acm".into());
+    let a = controld::hostcmd::run(&h, &req("confirm-cert", &[("--name", "acme")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (8, Some("confirm.mismatch")),
+        "{a:?}"
+    );
+    assert!(proxy.is_pending("acme"));
+    h.typed.borrow_mut().push("acme\n".into());
+    let a = controld::hostcmd::run(&h, &req("confirm-cert", &[("--name", "acme")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(!proxy.is_pending("acme"));
+    assert_eq!(proxy.latch().targets_version.get("acme"), Some(&1));
+    assert!(proxy
+        .latch()
+        .images
+        .iter()
+        .any(|i| i.name.starts_with(REGISTRY)));
+    let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
+    assert!(!l.pending && l.confirmed.is_some());
+    // Confirmed already: 0 without asking.
+    let a = controld::hostcmd::run(&h, &req("confirm-cert", &[("--name", "acme")]));
+    assert_eq!(
+        (a.code, a.data["unchanged"].as_bool()),
+        (0, Some(true)),
+        "{a:?}"
+    );
+
+    // The hourly refresh fetches the confirmed list again without a notice of failure.
+    shared.ctl.lock().unwrap().refresh_own_lists().unwrap();
+
+    // remove-cert: entries depend on it, so only with --confirm.
+    let a = controld::hostcmd::run(&h, &req("remove-cert", &[("--name", "acme")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (8, Some("confirm.missing")),
+        "{a:?}"
+    );
+    assert!(proxy.trust().lists.contains_key("acme"));
+    let a = controld::hostcmd::run(
+        &h,
+        &req("remove-cert", &[("--name", "acme"), ("--confirm", "")]),
+    );
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(!proxy.trust().lists.contains_key("acme"));
+    assert!(proxy.latch().own_lists.is_empty());
+    assert!(!f.ctl("trust/lists/acme").exists());
+
+    // Every changing step is in the audit log of the host.
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    for c in ["add-cert", "confirm-cert", "remove-cert"] {
+        assert!(log.contains(&format!("\"{c}\"")), "{c}: {log}");
+    }
+}
+
+#[test]
+fn a_list_the_proxy_refuses_is_taken_back() {
+    let (f, shared, repo) = started("certs-refused");
+    let mut h = host(&f, &shared, &repo.root);
+    h.refuse_admin = true;
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (2, Some("cert.registry")),
+        "{a:?}"
+    );
+    assert!(!f.ctl("trust/lists/acme").exists());
+    assert!(f
+        .proxyd
+        .as_ref()
+        .unwrap()
+        .proxy
+        .latch()
+        .own_lists
+        .is_empty());
+}
+
+#[test]
+fn a_wrong_root_or_an_unreachable_list_is_refused_before_the_proxy_is_asked() {
+    let (f, shared, repo) = started("certs-wrong");
+    let h = host(&f, &shared, &repo.root);
+    // A checksum that does not match the root.
+    let mut r = add_req(REGISTRY, &repo.root);
+    r.options
+        .insert("--expect-sha256".into(), vec!["00".repeat(32)]);
+    let a = controld::hostcmd::run(&h, &r);
+    assert_eq!((a.code, a.id.as_deref()), (7, Some("cert.sha256")), "{a:?}");
+    // A registry under the namespace of i3cm-org.
+    let a = controld::hostcmd::run(&h, &add_req("ghcr.io/i3cm-org/acme/", &repo.root));
+    assert_eq!(a.code, 2, "{a:?}");
+    // An address nobody answers.
+    let mut r = add_req(REGISTRY, &repo.root);
+    r.options
+        .insert("--url".into(), vec!["https://nowhere.example/tuf/".into()]);
+    let a = controld::hostcmd::run(&h, &r);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("list.unreachable")),
+        "{a:?}"
+    );
+    assert!(h.admin_calls.borrow().is_empty());
+    assert!(!f.ctl("trust/lists/acme").exists());
+}
+
+#[test]
+fn the_controller_alone_cannot_put_a_list_in_force() {
+    let (f, shared, repo) = started("certs-alone");
+    let h = host(&f, &shared, &repo.root);
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(a.code, 0, "{a:?}");
+    // confirm-cert straight at the command socket, without the admin socket.
+    let a = shared.handle(req("confirm-cert", &[("--name", "acme")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (2, Some("cert.unconfirmed")),
+        "{a:?}"
+    );
+    let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
+    assert!(l.pending);
+}

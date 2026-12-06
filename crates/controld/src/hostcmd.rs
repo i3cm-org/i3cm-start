@@ -1,0 +1,224 @@
+//! The `exec` side of the commands that talk to the admin socket of the proxy first
+//! (`add-cert`, `confirm-cert`, `remove-cert`): the command runs as user 0 in the container,
+//! speaks to `proxy-admin.sock` itself and to the controller as its user. The order keeps
+//! trust where it belongs: the proxy decides what a list is trusted for, the controller only
+//! fetches and hands over what the proxy then checks again.
+//!
+//! The steps are written against [`Host`], so that the same order runs in the tests against
+//! the real proxy and the controller.
+
+use crate::ctlsock::{Answer, CommandRequest};
+use serde_json::{json, Value};
+
+/// What the `exec` side can do.
+pub trait Host {
+    /// A call at the admin socket of the proxy: status and JSON answer.
+    fn admin(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Value), String>;
+    /// A command to the controller, as its user.
+    fn controller(&self, req: &CommandRequest) -> Answer;
+    /// Copies stdin (at most `max` bytes) as the controller's user into `ctl/incoming/` and
+    /// returns the file name there and the SHA-256 of the content.
+    fn stdin_to_incoming(&self, hint: &str, max: u64) -> Result<(String, String), Box<Answer>>;
+    /// Shows `text` at the terminal and reads one line typed by the person.
+    fn ask(&self, text: &str) -> Option<String>;
+}
+
+/// Exit code of a call in the wrong form.
+const EXIT_USAGE: i32 = 2;
+/// Exit code of a missing confirmation.
+const EXIT_CONFIRMATION: i32 = 8;
+
+fn admin_failed(call: &str, r: Result<(u16, Value), String>) -> Answer {
+    match r {
+        Ok((status, v)) => {
+            let code = v["code"].as_str().unwrap_or("admin.refused").to_string();
+            let exit = match code.as_str() {
+                "cert.name_taken" => 4,
+                "admin.not_development" => 3,
+                "cert.root" | "cert.sha256" => 7,
+                _ if status >= 500 => 1,
+                _ => EXIT_USAGE,
+            };
+            Answer::fail(
+                exit,
+                &code,
+                format!(
+                    "the proxy refused {call}: {}",
+                    v["detail"].as_str().or(v["message"].as_str()).unwrap_or("")
+                ),
+                "check the values; nothing was put in force",
+            )
+        }
+        Err(e) => Answer::fail(
+            1,
+            "admin.unavailable",
+            format!("the admin socket of the proxy does not answer: {e}"),
+            "run the command with exec as the user of the container (0)",
+        ),
+    }
+}
+
+fn with_option(req: &CommandRequest, key: &str, value: &str) -> CommandRequest {
+    let mut r = req.clone();
+    r.options
+        .entry(key.to_string())
+        .or_default()
+        .push(value.to_string());
+    r
+}
+
+/// Runs one of the admin commands; anything else is not an admin command.
+pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
+    match req.command.as_str() {
+        "add-cert" => add_cert(host, req),
+        "confirm-cert" => confirm_cert(host, req),
+        "remove-cert" => remove_cert(host, req),
+        other => Answer::fail(
+            1,
+            "command.not_implemented",
+            format!("{other} is not an admin command"),
+            "i3cm-start help",
+        ),
+    }
+}
+
+fn add_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
+    // 1. The root, from stdin, handed to the controller as a file.
+    let (file, _) = match host.stdin_to_incoming("root.json", crate::certs::MAX_ROOT) {
+        Ok(f) => f,
+        Err(a) => return *a,
+    };
+    // 2. The controller checks, fetches and verifies the list and notes it.
+    let a = host.controller(&with_option(req, "--root-file", &file));
+    if a.code != 0 {
+        return a;
+    }
+    // 3. The proxy notes it as pending after its own checks.
+    let body = serde_json::to_vec(&a.data["admin"]).expect("JSON");
+    match host.admin("POST", "/admin/cert-add", &body) {
+        Ok((200, _)) => {
+            let mut a = a;
+            if let Some(o) = a.data.as_object_mut() {
+                o.remove("admin");
+            }
+            a
+        }
+        other => {
+            let name = a.data["name"].as_str().unwrap_or_default();
+            if a.data["unchanged"] != true {
+                let mut back = req.clone();
+                back.options.clear();
+                back.options.insert("--name".into(), vec![name.to_string()]);
+                back.options
+                    .insert("--rollback".into(), vec![String::new()]);
+                let _ = host.controller(&back);
+            }
+            admin_failed("cert-add", other)
+        }
+    }
+}
+
+/// The pending list as the proxy holds it (not as the controller wrote it).
+fn pending_at_proxy(host: &dyn Host, name: &str) -> Result<Option<Value>, Box<Answer>> {
+    let (status, v) = host
+        .admin("GET", "/admin/state", b"")
+        .map_err(|e| Box::new(admin_failed("state", Err(e))))?;
+    if status != 200 {
+        return Err(Box::new(admin_failed("state", Ok((status, v)))));
+    }
+    Ok(v["ownLists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["name"].as_str() == Some(name))
+        .cloned())
+}
+
+fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let name = req.value("--name").unwrap_or_default().to_string();
+    let cert = match pending_at_proxy(host, &name) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Answer::fail(
+                EXIT_USAGE,
+                "cert.unknown",
+                format!("the proxy holds no list named {name}"),
+                "note it first with i3cm-start add-cert",
+            )
+        }
+        Err(a) => return *a,
+    };
+    if cert["confirmed"] == true {
+        // Already in force: hand its state to the proxy again, nothing else.
+        let a = host.controller(req);
+        if a.code != 0 {
+            return a;
+        }
+        return Answer::ok(
+            format!("list {name} is already trusted\n"),
+            json!({"name": name, "confirmed": true, "unchanged": true}),
+        );
+    }
+    let list = |k: &str| {
+        cert[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    let text = format!(
+        "list            {name}\n\
+         address         {}\n\
+         registries      {}\n\
+         module prefix   {}\n\
+         root sha256     {}\n\
+         module keys     {}\n\
+         Until the kernel binds package keys to a prefix, a key of this list can sign a \
+         package of any name, and the kernel takes it if it is installed by another way \
+         than i3cm-start.\n\
+         Type the short name of the list to put it in force: ",
+        cert["url"].as_str().unwrap_or_default(),
+        list("registries"),
+        cert["modulePrefix"].as_str().unwrap_or_default(),
+        cert["rootSha256"].as_str().unwrap_or_default(),
+        list("moduleKeys"),
+    );
+    // ASSUMPTION: a typed name that does not match is a missing confirmation (exit 8).
+    let typed = host.ask(&text);
+    if typed.as_deref().map(str::trim) != Some(name.as_str()) {
+        return Answer::fail(
+            EXIT_CONFIRMATION,
+            "confirm.mismatch",
+            "the typed name does not match; nothing was put in force",
+            format!("i3cm-start confirm-cert --name {name}"),
+        );
+    }
+    let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
+    match host.admin("POST", "/admin/cert-confirm", &body) {
+        Ok((200, _)) => host.controller(req),
+        other => admin_failed("cert-confirm", other),
+    }
+}
+
+fn remove_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let name = req.value("--name").unwrap_or_default().to_string();
+    // 1. What depends on it (without --confirm the controller answers 8).
+    let a = host.controller(req);
+    if a.code != 0 {
+        return a;
+    }
+    // 2. The proxy strikes the list, its prefixes and keys.
+    let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
+    match host.admin("POST", "/admin/cert-remove", &body) {
+        Ok((200, _)) => {}
+        // Unknown at the proxy: only the files of the controller are left.
+        Ok((404, _)) => {}
+        other => return admin_failed("cert-remove", other),
+    }
+    // 3. The controller removes its files and has trusted-keys written anew.
+    host.controller(&with_option(req, "--commit", ""))
+}

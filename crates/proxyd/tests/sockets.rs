@@ -399,6 +399,26 @@ fn lists_of_ones_own_are_added_confirmed_and_removed() {
     let own = &r.proxy.latch().own_lists[0];
     assert_eq!(own.root_sha256, b["rootSha256"].as_str().unwrap());
     assert!(!own.confirmed);
+    // The same list again changes nothing; other data under the name is a named case.
+    let (s, b) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-add",
+        &add("acme", "registry.acme.example/i3cm/"),
+    );
+    assert_eq!((s, b["unchanged"].as_bool()), (200, Some(true)), "{b}");
+    let (s, b) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-add",
+        &add("acme", "registry.acme.example/other/"),
+    );
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (409, Some("cert.name_taken")),
+        "{b}"
+    );
+    assert_eq!(r.proxy.latch().own_lists.len(), 1);
     // Pending: nothing in force, a trust update of the list is refused.
     let (s, b) = send(
         &r.controller_socket,
