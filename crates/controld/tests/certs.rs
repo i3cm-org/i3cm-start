@@ -1488,3 +1488,41 @@ fn handover_takes_only_the_keys_of_its_command() {
         assert_eq!(a.data["run"], shared.run_id.as_str());
     }
 }
+
+#[test]
+fn x24_commits_straight_at_the_command_socket_change_nothing() {
+    let (f, shared, repo) = started("x24-commits");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    // reset-state: no rest, no reset at the proxy.
+    let id = "0123456789abcdef0123456789abcdef";
+    let a =
+        shared.handle(req("reset-state", &[("--confirm", "")]).at_step("commit", &[("id", id)]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("admin.not_approved")),
+        "{a:?}"
+    );
+    assert!(shared.halt().is_none());
+    assert!(f.ctl("start.yaml").exists());
+    // remove-cert: the proxy still holds the list.
+    let h = host(&f, &shared, &repo.root);
+    assert_eq!(
+        controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root)).code,
+        0
+    );
+    h.typed.borrow_mut().push("acme\n".into());
+    assert_eq!(
+        controld::hostcmd::run(&h, &req("confirm-cert", &[("--name", "acme")])).code,
+        0
+    );
+    let a = shared.handle(
+        req("remove-cert", &[("--name", "acme"), ("--confirm", "")]).at_step("commit", &[]),
+    );
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("admin.not_approved")),
+        "{a:?}"
+    );
+    assert!(proxy.trust().lists.contains_key("acme"));
+    assert!(f.ctl("trust/lists/acme").exists());
+}

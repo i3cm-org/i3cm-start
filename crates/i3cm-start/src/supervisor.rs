@@ -46,6 +46,8 @@ struct Slot {
     started: Option<Instant>,
     failures: u32,
     quick: u32,
+    /// Recent clean ends (exit 0), within [`CLEAN_WINDOW`].
+    clean_ends: Vec<Instant>,
     stopped: bool,
     reminded: Option<Instant>,
     next_start: Instant,
@@ -72,6 +74,11 @@ pub const QUICK: Duration = Duration::from_secs(1);
 pub const MAX_QUICK: u32 = 3;
 /// Pause between tries of a child in `child.crash_loop`.
 pub const SLOW_RETRY: Duration = Duration::from_secs(60);
+/// Clean ends within this window that start a child again at once; the next one waits as
+/// after a crash.
+pub const CLEAN_WINDOW: Duration = Duration::from_secs(10);
+/// How many clean ends within [`CLEAN_WINDOW`] are started again at once.
+pub const MAX_CLEAN: usize = 2;
 /// How often a child stopped for good is reported again.
 pub const REMIND: Duration = Duration::from_secs(600);
 /// Exit code with which a child reports a case a person has to decide (not restarted).
@@ -98,6 +105,7 @@ impl Supervisor {
                     started: None,
                     failures: 0,
                     quick: 0,
+                    clean_ends: Vec::new(),
                     stopped: false,
                     reminded: None,
                     next_start: now,
@@ -208,8 +216,14 @@ impl Supervisor {
             return true;
         }
         // A clean end is no crash: the child starts again at once (the controller ends with
-        // 0 after its state was set aside).
-        if exit == Exit::Code(0) {
+        // 0 after its state was set aside). The third within 10 s waits as after a crash.
+        let clean = exit == Exit::Code(0);
+        if clean {
+            s.clean_ends
+                .retain(|t| now.duration_since(*t) < CLEAN_WINDOW);
+            s.clean_ends.push(now);
+        }
+        if clean && s.clean_ends.len() <= MAX_CLEAN {
             s.failures = 0;
             s.next_start = now;
             (self.log)(format!(

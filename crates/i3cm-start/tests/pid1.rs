@@ -222,6 +222,19 @@ fn pid1_behaviour() {
         sup.pid_of("clean").is_some(),
         "started again without a pause"
     );
+    // The second clean end within 10 s starts it again at once, the third waits as after a
+    // crash.
+    let mut now = later;
+    for (n, at_once) in [(2, true), (3, false)] {
+        let pid = sup.pid_of("clean").unwrap();
+        let e = reap_until(pid as u32, Duration::from_secs(5)).unwrap();
+        now += Duration::from_secs(3);
+        sup.ended(pid, e, now);
+        sup.start_due(now);
+        assert_eq!(sup.pid_of("clean").is_some(), at_once, "clean end {n}");
+    }
+    sup.start_due(now + Duration::from_secs(2));
+    assert!(sup.pid_of("clean").is_some(), "started after the pause");
     let log = log.lock().unwrap();
     assert!(log
         .iter()

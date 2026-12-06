@@ -635,6 +635,11 @@ fn the_own_image_is_read_by_the_proxy() {
     // No list verified yet: not verifiable.
     assert_eq!(body["listed"], "unverifiable");
     assert!(e.runtime.all().iter().all(|x| x.method == "GET"));
+    // The runtime is asked once per process of the proxy.
+    let asked = e.runtime.all().len();
+    let (status, again) = send(&r.controller_socket, "GET", "/i3cm/self", b"");
+    assert_eq!((status, &again), (200, &body));
+    assert_eq!(e.runtime.all().len(), asked);
     assert_eq!(send(&r.controller_socket, "POST", "/i3cm/self", b"").0, 403);
     assert_eq!(
         send(&r.controller_socket, "GET", "/i3cm/self?x=1", b"").0,
@@ -658,6 +663,15 @@ fn self_connect_refuses_a_container_without_the_socket() {
         send(&r.controller_socket, "POST", "/i3cm/self-connect", b"").0,
         403
     );
+    // The error form of GET /i3cm/self carries ready and reset.
+    let (status, me) = send(&r.controller_socket, "GET", "/i3cm/self", b"");
+    assert_eq!((status, me["code"].as_str()), (403, Some("self.not_self")));
+    assert_eq!(
+        (&me["ready"], &me["reset"]),
+        (&json!(false), &Value::Null),
+        "{me}"
+    );
+    assert!(me["message"].is_string());
     assert!(e.runtime.changes().iter().all(|x| x.method == "GET"));
 }
 

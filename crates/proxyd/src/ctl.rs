@@ -602,11 +602,55 @@ impl Proxy {
             }
             a
         };
-        let target = format!("/v1.44/containers/{}/json", self.cfg.own_container);
-        let me = match crate::view::get(&self.cfg.runtime_socket, &target) {
-            Ok(v) => v,
-            Err(e) => return with_state(Answer::deny(502, "self.inspect", &e.0)),
+        // The runtime is asked once per process; a failure to read is asked again.
+        let cached = self.lock().own_self.clone();
+        let own = match cached {
+            Some(o) => o,
+            None => match self.read_own_self() {
+                Ok(o) => {
+                    self.lock().own_self = Some(o.clone());
+                    o
+                }
+                Err(a) => return with_state(a),
+            },
         };
+        let Ok(own) = own else {
+            return with_state(Answer::deny(
+                403,
+                "self.not_self",
+                "the own container is not identified",
+            ));
+        };
+        let inner = self.lock();
+        let verified = inner
+            .latch
+            .targets_version
+            .get(ORG_LIST)
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        let listed = listed(&own.repo_digests, &inner.latch.images, verified);
+        Answer::json(
+            200,
+            json!({
+                "ready": ready,
+                "reset": reset,
+                "imageId": own.image_id,
+                "repoDigests": own.repo_digests,
+                "listed": listed,
+                "version": env!("CARGO_PKG_VERSION"),
+                "durable": own.durable,
+                "hardened": own.hardened,
+            }),
+        )
+    }
+
+    /// Reads the own container and its image from the runtime: `Ok(Err(()))` for a container
+    /// that is not the own one (no socket mount, no image id with a digest).
+    fn read_own_self(&self) -> Result<Result<crate::OwnSelf, ()>, Answer> {
+        let target = format!("/v1.44/containers/{}/json", self.cfg.own_container);
+        let me = crate::view::get(&self.cfg.runtime_socket, &target)
+            .map_err(|e| Answer::deny(502, "self.inspect", &e.0))?;
         let holds_socket = me["Mounts"]
             .as_array()
             .into_iter()
@@ -616,47 +660,25 @@ impl Proxy {
             .as_str()
             .filter(|i| holds_socket && digest_in(i).as_deref() == Some(*i))
         else {
-            return with_state(Answer::deny(
-                403,
-                "self.not_self",
-                "the own container is not identified",
-            ));
+            return Ok(Err(()));
         };
-        let image = match crate::view::get(
+        let image = crate::view::get(
             &self.cfg.runtime_socket,
             &format!("/v1.44/images/{image_id}/json"),
-        ) {
-            Ok(v) => v,
-            Err(e) => return Answer::deny(502, "self.inspect", &e.0),
-        };
+        )
+        .map_err(|e| Answer::deny(502, "self.inspect", &e.0))?;
         let repo_digests: Vec<String> = image["RepoDigests"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|d| d.as_str().map(str::to_string))
             .collect();
-        let inner = self.lock();
-        let verified = inner
-            .latch
-            .targets_version
-            .get(ORG_LIST)
-            .copied()
-            .unwrap_or(0)
-            > 0;
-        let listed = listed(&repo_digests, &inner.latch.images, verified);
-        Answer::json(
-            200,
-            json!({
-                "ready": ready,
-                "reset": reset,
-                "imageId": image_id,
-                "repoDigests": repo_digests,
-                "listed": listed,
-                "version": env!("CARGO_PKG_VERSION"),
-                "durable": durable(&me),
-                "hardened": hardened(&me),
-            }),
-        )
+        Ok(Ok(crate::OwnSelf {
+            image_id: image_id.to_string(),
+            repo_digests,
+            durable: durable(&me),
+            hardened: hardened(&me),
+        }))
     }
 
     /// `POST /i3cm/host`: once, while the field is empty.
@@ -1095,8 +1117,8 @@ impl Proxy {
         } else {
             return Ok(None);
         };
-        let now = (self.cfg.clock)();
         let mut inner = self.lock();
+        let now = inner.approval_now((self.cfg.clock)());
         let mut latch = inner.latch.clone();
         let taken = match &need {
             Need::Invite(p) => {
@@ -1110,7 +1132,7 @@ impl Proxy {
                     .filter(|(_, o)| {
                         o.tenant == p.tenant
                             && o.login == p.login
-                            && crate::admin::approval_live(&o.at, now)
+                            && crate::admin::entry_live(&o.id, &o.at, now)
                     })
                     .min_by(|a, b| a.1.at.cmp(&b.1.at))
                     .map(|(i, _)| i);
@@ -1132,7 +1154,7 @@ impl Proxy {
                     .filter(|(_, o)| {
                         &o.file == file
                             && &o.sha256 == hex
-                            && crate::admin::approval_live(&o.at, now)
+                            && crate::admin::entry_live(&o.id, &o.at, now)
                     })
                     .min_by(|a, b| a.1.at.cmp(&b.1.at))
                     .map(|(i, _)| i);
@@ -1507,10 +1529,10 @@ impl Proxy {
                 })
                 .collect(),
         };
-        let now = (self.cfg.clock)();
         let mut st = state.clone();
         {
             let inner = self.lock();
+            let now = inner.approval_now((self.cfg.clock)());
             st.ready = inner.latch.ready;
             st.backup_open = inner.latch.backup_open.clone();
             if role.once() {

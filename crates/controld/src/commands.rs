@@ -360,9 +360,24 @@ impl Shared {
                     .as_ref()
                     .is_some_and(|(id, _, _)| req.handed("id") == Some(id.as_str()));
                 if !resting {
+                    // Only for a reset the proxy recorded and whose state was set aside;
+                    // otherwise a commit without the steps before it.
+                    let id = req.handed("id").unwrap_or_default();
+                    let recorded = self
+                        .proxy()
+                        .reset_of_proxy()
+                        .is_ok_and(|(_, r)| r.as_deref() == Some(id));
+                    if !recorded || crate::reset::aside_of(&self.cfg.paths.ctl(), id).is_none() {
+                        return Answer::fail(
+                            EXIT_PREREQUISITE,
+                            "admin.not_approved",
+                            "the proxy has not recorded this reset",
+                            "run the whole command: i3cm-start reset-state --confirm",
+                        );
+                    }
                     return Answer::ok(
                         "the reset is done; this controller began afresh\n",
-                        json!({"id": req.handed("id"), "done": true}),
+                        json!({"id": id, "done": true}),
                     );
                 }
             }

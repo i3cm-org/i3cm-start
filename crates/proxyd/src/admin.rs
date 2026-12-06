@@ -71,9 +71,13 @@ pub const MAX_APPROVALS: usize = 8;
 
 /// Whether an approval given at `at` is still open at `now`.
 pub fn approval_live(at: &str, now: i64) -> bool {
-    // ASSUMPTION: an approval time up to 60 s ahead of the clock still counts (clock skew
-    // between the moments of writing and reading).
-    trustcheck::time::parse(at).is_some_and(|t| t <= now + 60 && now - t < APPROVAL_TTL)
+    trustcheck::time::parse(at).is_some_and(|t| t <= now && now - t < APPROVAL_TTL)
+}
+
+/// An approval entry counts only with its id and its time (an entry of an earlier build
+/// without them is expired).
+pub fn entry_live(id: &str, at: &str, now: i64) -> bool {
+    !id.is_empty() && approval_live(at, now)
 }
 
 fn too_many() -> Answer {
@@ -199,10 +203,13 @@ impl Proxy {
             Ok(id) => id,
             Err(a) => return a,
         };
-        let now = (self.cfg.clock)();
         let mut inner = self.lock();
+        // ASSUMPTION: an approval is written at the same moment it is measured against
+        // (the clock, or the highest time when the clock lags behind); otherwise a lagging
+        // clock would let it expire at once.
+        let now = inner.approval_now((self.cfg.clock)());
         let mut latch = inner.latch.clone();
-        latch.invite_once.retain(|o| approval_live(&o.at, now));
+        latch.invite_once.retain(|o| entry_live(&o.id, &o.at, now));
         if latch.invite_once.len() >= MAX_APPROVALS {
             return too_many();
         }
@@ -260,8 +267,8 @@ impl Proxy {
             Ok(id) => id,
             Err(a) => return a,
         };
-        let now = (self.cfg.clock)();
         let mut inner = self.lock();
+        let now = inner.approval_now((self.cfg.clock)());
         let mut latch = inner.latch.clone();
         if !latch.development {
             return Answer::deny(403, "admin.not_development", "not a development instance");
@@ -280,7 +287,7 @@ impl Proxy {
         {
             return Answer::deny(403, "admin.reserved", "the name lies under a module prefix");
         }
-        latch.dev_packages.retain(|o| approval_live(&o.at, now));
+        latch.dev_packages.retain(|o| entry_live(&o.id, &o.at, now));
         if latch.dev_packages.len() >= MAX_APPROVALS {
             return too_many();
         }
@@ -490,7 +497,9 @@ impl Proxy {
             .collect();
         let others: Vec<(String, String)> = others.into_iter().chain(pending).collect();
         for p in registries {
+            // Exactly one slash at the end: "x//" would bound nothing more than "x/".
             let canonical = p.ends_with('/')
+                && !p.ends_with("//")
                 && policy::image::canonical_name(p.trim_end_matches('/'))
                     .ok()
                     .as_deref()
@@ -516,7 +525,9 @@ impl Proxy {
             }
         }
         let mp = bounded(module_prefix);
+        // The prefix is mandatory and names something: "-" alone would cover every module.
         if module_prefix.is_empty()
+            || mp.trim_end_matches('-').is_empty()
             || !mp
                 .trim_end_matches('-')
                 .bytes()
@@ -748,5 +759,25 @@ impl Proxy {
         }
         inner.lists.remove(&b.name);
         Answer::json(200, json!({"name": b.name, "removed": true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approvals_live_ten_minutes_and_never_from_the_future() {
+        let at = "2026-12-05T12:00:00Z";
+        let t = trustcheck::time::parse(at).unwrap();
+        assert!(approval_live(at, t));
+        assert!(approval_live(at, t + APPROVAL_TTL - 1));
+        assert!(!approval_live(at, t + APPROVAL_TTL));
+        // A time ahead of the moment of measuring counts as expired (no tolerance).
+        assert!(!approval_live(at, t - 1));
+        // Entries without id or time are expired.
+        assert!(!entry_live("", at, t));
+        assert!(!entry_live("ab", "", t));
+        assert!(entry_live("ab", at, t));
     }
 }

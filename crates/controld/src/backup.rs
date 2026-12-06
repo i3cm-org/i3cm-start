@@ -343,8 +343,8 @@ impl Ctl {
                 if e.code() == "backup.exists" {
                     return Err(e);
                 }
-                // ASSUMPTION: an abort by a signal or the end of the exec (exit 10) is not
-                // seen by the controller in this build; such a run goes on to its end.
+                // There is no abort by the person: when the exec ends, the controller goes on
+                // and finishes the backup.
                 Err(Stop::failed_with(
                     "backup.failed",
                     format!("{} ({})", e.detail(), e.code()),

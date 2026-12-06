@@ -73,8 +73,7 @@ pub struct DevPackageDoc {
 #[serde(deny_unknown_fields)]
 pub struct InviteOnceDoc {
     /// 128 random bits, lowercase hex.
-    // ASSUMPTION: an entry written by an earlier build has no id and no time; it counts as
-    // expired.
+    // An entry written by an earlier build has no id and no time; it counts as expired.
     #[serde(default)]
     pub id: String,
     /// Tenant.

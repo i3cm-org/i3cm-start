@@ -37,6 +37,21 @@ impl ExecHost {
 
     /// Runs `f` in a child as the controller's user and returns what it wrote, as JSON.
     fn as_controller(&self, f: impl FnOnce() -> Value) -> Result<Value, String> {
+        self.as_controller_fed(|_| f(), |_| Ok(())).map(|(v, _)| v)
+    }
+
+    /// Like [`ExecHost::as_controller`], with a pipe from this process to the child: `feed`
+    /// writes into it here (as user 0), `f` reads from it in the child.
+    fn as_controller_fed<T>(
+        &self,
+        f: impl FnOnce(&mut std::fs::File) -> Value,
+        feed: impl FnOnce(&mut std::fs::File) -> Result<T, String>,
+    ) -> Result<(Value, Result<T, String>), String> {
+        let mut input = [0i32; 2];
+        // SAFETY: pipe writes two descriptors into the array.
+        if unsafe { libc::pipe(input.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
         let mut fds = [0i32; 2];
         // SAFETY: pipe writes two descriptors into the array.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -49,8 +64,14 @@ impl ExecHost {
             return Err(std::io::Error::last_os_error().to_string());
         }
         if pid == 0 {
-            // SAFETY: the read end is not used in the child.
-            unsafe { libc::close(fds[0]) };
+            // SAFETY: the read end of the answer and the write end of the input are not used
+            // in the child.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(input[1]);
+            }
+            // SAFETY: the read end of the input belongs to the child from here on.
+            let mut fed = unsafe { std::fs::File::from_raw_fd(input[0]) };
             let v = if sys::set_no_new_privs().is_ok()
                 && sys::set_identity(
                     crate::layout::CONTROLLER_UID,
@@ -59,7 +80,7 @@ impl ExecHost {
                 )
                 .is_ok()
             {
-                f()
+                f(&mut fed)
             } else {
                 serde_json::to_value(Answer::fail(
                     exit::ERROR,
@@ -76,8 +97,17 @@ impl ExecHost {
             // SAFETY: ends the child without running the parent's exit handlers.
             unsafe { libc::_exit(0) };
         }
-        // SAFETY: the write end is not used in the parent.
-        unsafe { libc::close(fds[1]) };
+        // SAFETY: the write end of the answer and the read end of the input are not used in
+        // the parent.
+        unsafe {
+            libc::close(fds[1]);
+            libc::close(input[0]);
+        }
+        // SAFETY: the write end of the input belongs to the parent from here on; it is
+        // closed before the answer is read.
+        let mut w = unsafe { std::fs::File::from_raw_fd(input[1]) };
+        let fed = feed(&mut w);
+        drop(w);
         // SAFETY: the read end belongs to the parent from here on.
         let mut r = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let mut buf = Vec::new();
@@ -86,7 +116,9 @@ impl ExecHost {
         // SAFETY: waits for the own child.
         unsafe { libc::waitpid(pid, &mut status, 0) };
         read.map_err(|e| e.to_string())?;
-        serde_json::from_slice(&buf).map_err(|e| format!("broken answer of the child: {e}"))
+        let v =
+            serde_json::from_slice(&buf).map_err(|e| format!("broken answer of the child: {e}"))?;
+        Ok((v, fed))
     }
 }
 
@@ -155,6 +187,54 @@ pub fn copy_limited(
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Reads `input` (at most `max` bytes, not empty) into `out`, hashing it; the SHA-256.
+pub fn feed_limited(input: &mut dyn Read, out: &mut dyn Write, max: u64) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("stdin: {e}")),
+        };
+        total += n as u64;
+        if total > max {
+            return Err(format!("stdin holds more than {max} bytes"));
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("the copy ended early: {e}"))?;
+    }
+    if total == 0 {
+        return Err("stdin is empty".into());
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Reads a file of `ctl/incoming/` without following a link, at most `max` bytes.
+pub fn read_limited(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if md.len() > max {
+        return Err(std::io::Error::other(format!("larger than {max} bytes")));
+    }
+    let mut out = Vec::new();
+    f.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(std::io::Error::other(format!("larger than {max} bytes")));
+    }
+    Ok(out)
+}
+
 /// A file name in `ctl/incoming/` for a hint like `root.json`.
 pub fn incoming_name(hint: &str) -> String {
     let (stem, ext) = hint.rsplit_once('.').unwrap_or((hint, "bin"));
@@ -199,22 +279,36 @@ impl Host for ExecHost {
         let dir: PathBuf = self.paths.incoming();
         let name = incoming_name(hint);
         let n = name.clone();
-        let v = self.as_controller(move || {
-            match copy_limited(&mut std::io::stdin().lock(), &dir, &n, max) {
+        // This process (user 0) reads stdin and computes the checksum; the child writes the
+        // file as the controller's user from what it is fed.
+        let r = self.as_controller_fed(
+            move |fed| match copy_limited(fed, &dir, &n, max) {
                 Ok(sha) => serde_json::json!({ "sha256": sha }),
                 Err(e) => serde_json::json!({ "error": e }),
-            }
-        });
-        match v {
-            Ok(v) if v["sha256"].is_string() => {
-                Ok((name, v["sha256"].as_str().unwrap_or_default().to_string()))
-            }
-            Ok(v) => Err(Box::new(Answer::fail(
+            },
+            |w| feed_limited(&mut std::io::stdin().lock(), w, max),
+        );
+        let fail = |e: &str| {
+            Box::new(Answer::fail(
                 exit::USAGE,
                 "call.invalid",
-                v["error"].as_str().unwrap_or("stdin could not be read"),
+                e,
                 "hand the file over on stdin: exec -i … < file",
-            ))),
+            ))
+        };
+        match r {
+            // The child's own failure first: it ends the copy early.
+            Ok((v, _)) if v["error"].is_string() => {
+                Err(fail(v["error"].as_str().unwrap_or_default()))
+            }
+            Ok((_, Err(e))) => Err(fail(&e)),
+            Ok((v, Ok(sha))) if v["sha256"].as_str() == Some(sha.as_str()) => Ok((name, sha)),
+            Ok((v, Ok(_))) if v["sha256"].is_string() => {
+                Err(fail("the copy differs from what was read from stdin"))
+            }
+            Ok((v, Ok(_))) => Err(fail(
+                v["error"].as_str().unwrap_or("stdin could not be read"),
+            )),
             Err(e) => Err(Box::new(answer_of(Err(e)))),
         }
     }
@@ -222,7 +316,9 @@ impl Host for ExecHost {
     fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>> {
         let f =
             controld::names::FileName::new(name).map_err(|e| Box::new(Answer::from_stop(&e)))?;
-        std::fs::read(self.paths.incoming_file(&f)).map_err(|e| {
+        // ASSUMPTION: the largest file handed over is a package (256 MiB); a root is checked
+        // for its own limit where it is parsed.
+        read_limited(&self.paths.incoming_file(&f), 256 << 20).map_err(|e| {
             Box::new(Answer::fail(
                 1,
                 "call.invalid",
@@ -306,6 +402,18 @@ mod tests {
         assert!(copy_limited(&mut &b"abc"[..], &dir, &"a".repeat(129), 10).is_err());
         let n = incoming_name("root.json");
         assert!(n.starts_with("root-") && n.ends_with(".json"), "{n}");
+        // The reading side hashes what it hands on, with the same limit.
+        let mut out = Vec::new();
+        assert_eq!(feed_limited(&mut &b"abc"[..], &mut out, 10).unwrap(), sha);
+        assert_eq!(out, b"abc");
+        assert!(feed_limited(&mut &b"abcdef"[..], &mut Vec::new(), 3).is_err());
+        assert!(feed_limited(&mut &b""[..], &mut Vec::new(), 3).is_err());
+        // Files are read without following a link and with a limit.
+        assert_eq!(read_limited(&dir.join("a.json"), 3).unwrap(), b"abc");
+        assert!(read_limited(&dir.join("a.json"), 2).is_err());
+        std::os::unix::fs::symlink(dir.join("a.json"), dir.join("link.json")).unwrap();
+        assert!(read_limited(&dir.join("link.json"), 10).is_err());
+        assert!(read_limited(&dir, 10).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

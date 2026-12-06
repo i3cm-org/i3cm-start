@@ -160,7 +160,19 @@ pub(crate) struct Inner {
     pub(crate) once_approved: BTreeMap<String, String>,
     /// Memory holds a closed backup that latch.json does not yet (its write failed).
     pub(crate) latch_unwritten: bool,
+    /// What the runtime said about the own container and its image, read once per process
+    /// (`Err` for a container that is not identified).
+    pub(crate) own_self: Option<Result<OwnSelf, ()>>,
     probe: Option<Probe>,
+}
+
+/// The own container and its image, as read once from the runtime.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnSelf {
+    pub(crate) image_id: String,
+    pub(crate) repo_digests: Vec<String>,
+    pub(crate) durable: bool,
+    pub(crate) hardened: bool,
 }
 
 /// The running proxy.
@@ -176,6 +188,14 @@ pub struct Proxy {
     pub(crate) halted: AtomicBool,
     /// Clock value when the proxy started (for `logs.stale`).
     pub(crate) started: i64,
+}
+
+impl Inner {
+    /// The moment approvals are written at and measured against: the clock, or the highest
+    /// time seen when the clock lags behind it.
+    pub(crate) fn approval_now(&self, clock: i64) -> i64 {
+        clock.max(trustcheck::time::parse(&self.trust.highest_time).unwrap_or(0))
+    }
 }
 
 /// The images of the chosen release and of the previous choice, per role.
@@ -486,6 +506,7 @@ impl Proxy {
                 deployments: Vec::new(),
                 logs_taken: BTreeSet::new(),
                 once_approved: BTreeMap::new(),
+                own_self: None,
                 latch_unwritten: false,
                 probe: None,
             }),
@@ -617,7 +638,7 @@ impl Proxy {
             .filter(|c| c.confirmed && !c.module_prefix.is_empty())
             .map(|c| (bounded(&c.module_prefix), c.name))
             .collect();
-        let now = (self.cfg.clock)();
+        let now = inner.approval_now((self.cfg.clock)());
         let person = |p: &PersonDoc| Person {
             tenant: p.tenant.clone(),
             login: p.login.clone(),
@@ -667,7 +688,7 @@ impl Proxy {
             invite_once: l
                 .invite_once
                 .iter()
-                .filter(|o| admin::approval_live(&o.at, now))
+                .filter(|o| admin::entry_live(&o.id, &o.at, now))
                 .map(|o| Person {
                     tenant: o.tenant.clone(),
                     login: o.login.clone(),
@@ -727,7 +748,7 @@ impl Proxy {
             dev_packages: l
                 .dev_packages
                 .iter()
-                .filter(|d| admin::approval_live(&d.at, now))
+                .filter(|d| admin::entry_live(&d.id, &d.at, now))
                 .map(|d| DevPackage {
                     file: d.file.clone(),
                     sha256: d.sha256.clone(),

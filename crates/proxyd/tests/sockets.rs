@@ -585,6 +585,36 @@ fn prefixes_are_checked_against_pending_lists_too() {
         }))
         .unwrap()
     };
+    // The module prefix is mandatory and names something; a registry prefix ends in one
+    // slash.
+    for (registry, prefix) in [
+        ("registry.acme.example/i3cm/", ""),
+        ("registry.acme.example/i3cm/", "-"),
+        ("registry.acme.example/i3cm/", "--"),
+        ("registry.acme.example/i3cm//", "acme-"),
+    ] {
+        let (s, v) = send(
+            &r.admin_socket,
+            "POST",
+            "/admin/cert-add",
+            &add("acme", registry, prefix),
+        );
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (403, Some("admin.invalid")),
+            "{registry} {prefix}: {v}"
+        );
+    }
+    let mut missing: Value =
+        serde_json::from_slice(&add("acme", "registry.acme.example/i3cm/", "acme-")).unwrap();
+    missing.as_object_mut().unwrap().remove("modulePrefix");
+    let (s, _) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/cert-add",
+        &serde_json::to_vec(&missing).unwrap(),
+    );
+    assert_eq!(s, 400);
     let a = add("acme", "registry.acme.example/i3cm/", "acme-");
     assert_eq!(send(&r.admin_socket, "POST", "/admin/cert-add", &a).0, 200);
     // A second pending list with an overlapping registry or module prefix: refused.

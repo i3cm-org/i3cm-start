@@ -83,6 +83,13 @@ impl Ctl {
                 .filter(|s| !volumes.iter().any(|v| v.name == format!("{prefix}{s}")))
                 .count(),
         )?;
+        // Nothing is created or started before the stages of this process verified the list
+        // and handed the choice to the proxy (S1) and took the images (S2): a member
+        // rendered without them would look like drift or be created wrongly.
+        if self.release.is_none() || self.view.is_none() || self.images.kernel.is_empty() {
+            pass.skipped = Some("stages");
+            return Ok(pass);
+        }
         // The connection to P-ctl belongs to the running container; it is renewed whenever
         // the kernel does not answer (and networks or volumes that went missing come back).
         if !self.kernel().healthy() {

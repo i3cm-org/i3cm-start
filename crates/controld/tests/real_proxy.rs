@@ -803,3 +803,18 @@ fn x26_a_newer_release_after_ready_is_told_and_a_foreign_kernel_image_is_refused
         "{e}"
     );
 }
+
+#[test]
+fn the_reconcile_starts_nothing_before_s1() {
+    let f = Fakes::with_real_proxy("reconcile-before-s1");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    drop(c);
+    // A new process that has not passed S1 yet.
+    let mut fresh = Ctl::new(f.config());
+    let before = runtime_changes(&f).len();
+    let pass = fresh.reconcile().unwrap();
+    assert_eq!(pass.skipped, Some("stages"), "{pass:?}");
+    assert!(pass.created.is_empty() && pass.started.is_empty());
+    assert_eq!(runtime_changes(&f).len(), before);
+}

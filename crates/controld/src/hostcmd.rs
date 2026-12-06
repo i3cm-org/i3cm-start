@@ -647,6 +647,17 @@ fn remove_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     if a.code != 0 {
         return a;
     }
+    // The proxy is asked only when the switch is in the person's call.
+    if !req.has("--confirm") {
+        let mut f = Answer::fail(
+            EXIT_CONFIRMATION,
+            "confirm.missing",
+            format!("removing the list {name} needs the confirmation"),
+            format!("i3cm-start remove-cert --name {name} --confirm"),
+        );
+        f.data = a.data;
+        return f;
+    }
     // 2. The proxy strikes the list, its prefixes and keys.
     let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
     match host.admin("POST", "/admin/cert-remove", &body) {
