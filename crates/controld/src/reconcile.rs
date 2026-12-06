@@ -30,6 +30,14 @@ impl Ctl {
             self.yaml = Some(y);
         }
         let mut pass = Pass::default();
+        // The list, hourly. A named case halts; anything else is reported and the base set
+        // keeps running with the trusted state it has.
+        if let Err(e) = self.refresh_list() {
+            if matches!(e, Stop::Halt { .. }) {
+                return Err(e);
+            }
+            self.cfg.out.notice(e.code(), e.detail());
+        }
         let reason = match Operation::read(&paths.ctl_file("op.json"))? {
             Some(op) => Some(format!("operation {}", op.op)),
             None if self.yaml.as_ref().is_some_and(|y| y.stopped) => Some("stopped".into()),

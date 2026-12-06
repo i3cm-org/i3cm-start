@@ -655,6 +655,25 @@ impl Ctl {
 
     // ---------------------------------------------------------------- S1
 
+    /// The list fetched again when its period is over (after "ready": hourly, from the
+    /// reconcile loop). The chosen release stays the one in `start.yaml`.
+    pub fn refresh_list(&mut self) -> Result<(), Stop> {
+        if self.list_fetched.is_some_and(|t| t.elapsed() < LIST_PERIOD) {
+            return Ok(());
+        }
+        // A controller that became ready in an earlier process has no view yet: S1 fetches.
+        self.list_fetched = None;
+        self.s1()
+    }
+
+    /// Makes the next [`Ctl::refresh_list`] fetch (the period is measured with the monotonic
+    /// clock, which a test cannot advance).
+    pub fn forget_list_fetch(&mut self) {
+        if let Some(t) = self.list_fetched {
+            self.list_fetched = t.checked_sub(LIST_PERIOD).or(Some(t));
+        }
+    }
+
     fn s1(&mut self) -> Result<(), Stop> {
         // A retry of the run (the kernel did not answer in S5, say) does not fetch the list
         // again before the period of the list fetch is over.
@@ -799,11 +818,13 @@ impl Ctl {
             y.write(&paths.ctl_file("start.yaml"))?;
             self.yaml = Some(y);
         }
-        // The own image.
+        // The own image, once per process (the hourly fetch does not repeat the notice).
+        let first = self.view.is_none();
         // The proxy may not identify the own container (no image id that is a digest, the
         // runtime socket mounted elsewhere): then the image cannot be checked, which is the
         // same case as "unverifiable", not a failure of the stage.
         let me = match self.proxy.own_image() {
+            Ok(_) if !first => serde_json::json!({ "listed": "yes" }),
             Ok(v) => v,
             Err(e) if e.code() != "runtime.unreachable" => {
                 eprintln!("controller: GET /i3cm/self: {}", e.detail());

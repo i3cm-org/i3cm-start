@@ -105,3 +105,20 @@ fn the_connection_to_the_kernel_network_is_renewed_when_the_kernel_is_unreachabl
         .iter()
         .any(|(m, t)| m == "POST" && t == "/i3cm/self-connect"));
 }
+
+#[test]
+fn the_list_is_fetched_again_hourly_and_the_release_stays() {
+    use std::sync::atomic::Ordering;
+    let f = Fakes::new("rec-list");
+    let mut c = ready(&f);
+    c.reconcile().unwrap();
+    assert_eq!(f.sources.list_fetches.load(Ordering::SeqCst), 1);
+    let lines = f.lines().len();
+    c.forget_list_fetch();
+    let pass = c.reconcile().unwrap();
+    assert_eq!(pass, Default::default());
+    assert_eq!(f.sources.list_fetches.load(Ordering::SeqCst), 2);
+    // No stage line and no repeated notice about the own image.
+    let new = &f.lines()[lines..];
+    assert!(new.iter().all(|l| !l.contains("self_")), "{new:?}");
+}
