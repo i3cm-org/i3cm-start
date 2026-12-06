@@ -312,8 +312,11 @@ impl Proxy {
         }))
     }
 
-    /// `POST /containers/create`. A name that is taken although no container of the
-    /// instance carries it belongs to someone else: `state.foreign_container`.
+    /// `POST /containers/create`. The proxy answers `409 state.foreign_container` itself when
+    /// the name is taken by an object without the label of this instance. A `409` of the
+    /// runtime alone does not mean "foreign" (it may be the controller's own repetition or a
+    /// left-over of its own): the container is read through the proxy, which shows only
+    /// objects with the label; seen, it is ours and its id is returned; unseen, it is foreign.
     pub fn create(&self, name: &str, spec: &policy::ContainerSpec) -> Result<String, Stop> {
         let body = spec.to_json();
         let r = self.call(
@@ -321,16 +324,13 @@ impl Proxy {
             &format!("{API}/containers/create?name={}", encode(name)),
             &body,
         )?;
-        // ASSUMPTION: the proxy hides objects without the instance label, so a name conflict
-        // on create is the only sign of a foreign container under one of our names.
         if r.status == 409 {
-            return Err(Stop::halt(
-                "state.foreign_container",
-                format!(
-                    "the name {name} is taken by a container without the label of this instance"
-                ),
-                format!("remove or rename the container {name}; nothing was changed"),
-            ));
+            if !is_foreign(&r) {
+                if let Some(v) = self.inspect(name)? {
+                    return Ok(v["Id"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            return Err(foreign_object(name));
         }
         if !r.ok() {
             return Err(Proxy::refused(&format!("create {name}"), &r));
@@ -451,7 +451,11 @@ impl Proxy {
             &format!("{API}/networks/create"),
             body.to_string().as_bytes(),
         )?;
-        if r.ok() || r.status == 409 {
+        // A plain 409 is a network of the same name; whether it is ours, the listing through
+        // the proxy (with the label) tells afterwards.
+        if r.status == 409 && is_foreign(&r) {
+            Err(foreign_object(name))
+        } else if r.ok() || r.status == 409 {
             Ok(())
         } else {
             Err(Proxy::refused(&format!("network {name}"), &r))
@@ -466,7 +470,9 @@ impl Proxy {
             &format!("{API}/volumes/create"),
             body.to_string().as_bytes(),
         )?;
-        if r.ok() {
+        if r.status == 409 && is_foreign(&r) {
+            Err(foreign_object(name))
+        } else if r.ok() {
             Ok(())
         } else {
             Err(Proxy::refused(&format!("volume {name}"), &r))
@@ -581,6 +587,20 @@ pub fn basis_labels(instance: &str, host: &str) -> Labels {
     l.insert(policy::names::LABEL_HOST.into(), host.into());
     l.insert(policy::names::LABEL_DEPLOYMENT.into(), "basis".into());
     l
+}
+
+/// The proxy's own answer for a name taken by an object without the label of this instance.
+fn is_foreign(r: &Response) -> bool {
+    r.code().as_deref() == Some("state.foreign_container")
+}
+
+/// The named case for a foreign object under a name of the instance.
+pub fn foreign_object(name: &str) -> Stop {
+    Stop::halt(
+        "state.foreign_container",
+        format!("the name {name} is taken by an object without the label of this instance"),
+        format!("remove or rename {name}; nothing was changed"),
+    )
 }
 
 #[cfg(test)]

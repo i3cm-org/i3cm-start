@@ -843,6 +843,15 @@ impl Proxy {
         } = call;
         let path = target.split('?').next().unwrap_or("").to_string();
         let segs: Vec<&str> = path.split('/').skip(2).collect();
+        // A name taken by an object without the label of this instance: the proxy answers
+        // itself. The view is the whole runtime, compared by the exact name (the runtime's own
+        // name filter matches parts of names).
+        let creates = created_object(&method, &path, &target, &body);
+        if let Some((kind, name)) = &creates {
+            if foreign_object(state, view, kind, name) {
+                return foreign_answer(name);
+            }
+        }
         let is_archive = method == "PUT" && segs.len() == 3 && segs[2] == "archive";
         // `trusted-keys` arrives without content; the proxy writes it from its own keys.
         if is_archive {
@@ -954,6 +963,23 @@ impl Proxy {
             Ok(r) => r,
             Err(e) => return Answer::runtime(&e),
         };
+        // A volume create returns an existing volume of the same name silently: the proxy
+        // reads it back and checks the label. A foreign one is neither used nor deleted.
+        if ok {
+            if let Some(("volume", name)) = creates.as_ref().map(|(k, n)| (*k, n)) {
+                let owned = crate::view::get(
+                    &self.cfg.runtime_socket,
+                    &format!("/v1.44/volumes/{}", percent(name)),
+                )
+                .is_ok_and(|v| {
+                    v["Name"].as_str() == Some(name.as_str())
+                        && state.owns(&crate::view::labels(&v["Labels"]))
+                });
+                if !owned {
+                    return foreign_answer(name);
+                }
+            }
+        }
         if ok {
             if let Err(a) = self.after_success(&method, &path, &target, &body, closes_backup) {
                 return a;
@@ -1426,4 +1452,77 @@ mod self_tests {
             "no"
         );
     }
+}
+
+/// The kind and name of the object a call creates, if it creates one.
+fn created_object(
+    method: &str,
+    path: &str,
+    target: &str,
+    body: &[u8],
+) -> Option<(&'static str, String)> {
+    if method != "POST" {
+        return None;
+    }
+    match path {
+        "/v1.44/containers/create" => {
+            let query = target.split_once('?').map(|(_, q)| q);
+            parse_query(query)
+                .ok()
+                .and_then(|q| q.get("name").cloned())
+                .map(|n| ("container", n))
+        }
+        "/v1.44/networks/create" | "/v1.44/volumes/create" => {
+            let kind = if path.contains("networks") {
+                "network"
+            } else {
+                "volume"
+            };
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v["Name"].as_str().map(str::to_string))
+                .map(|n| (kind, n))
+        }
+        _ => None,
+    }
+}
+
+/// Whether an object of that exact name exists without the label of this instance.
+fn foreign_object(state: &ProxyState, view: &RuntimeView, kind: &str, name: &str) -> bool {
+    match kind {
+        "container" => view
+            .containers
+            .iter()
+            .any(|c| c.name == name && !state.owns(&c.labels)),
+        "network" => view
+            .networks
+            .iter()
+            .any(|n| n.name == name && !state.owns(&n.labels)),
+        _ => view
+            .volumes
+            .iter()
+            .any(|v| v.name == name && !state.owns(&v.labels)),
+    }
+}
+
+fn foreign_answer(name: &str) -> Answer {
+    Answer::deny(
+        409,
+        "state.foreign_container",
+        &format!("the name {name} is taken by an object without the label of this instance"),
+    )
+}
+
+/// Percent-encodes a name for a path segment (names of the instance are plain; anything
+/// else is encoded).
+fn percent(name: &str) -> String {
+    name.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }

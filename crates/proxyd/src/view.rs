@@ -15,7 +15,7 @@ fn get_json(socket: &Path, target: &str) -> Result<Value, RuntimeError> {
     serde_json::from_slice(&r.body).map_err(|e| RuntimeError(format!("{target}: {e}")))
 }
 
-fn labels(v: &Value) -> BTreeMap<String, String> {
+pub fn labels(v: &Value) -> BTreeMap<String, String> {
     v.as_object()
         .map(|o| {
             o.iter()

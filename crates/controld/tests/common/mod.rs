@@ -307,6 +307,8 @@ pub struct World {
     pub exit_by_cmd: BTreeMap<String, i64>,
     /// Names that are taken by objects of another instance.
     pub foreign_names: BTreeSet<String>,
+    /// Names whose create succeeds but answers with a plain 409 (an own repetition).
+    pub race_create: BTreeSet<String>,
     next: u32,
 }
 
@@ -553,9 +555,14 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             if w.fail_create.remove(&name) {
                 return (500, br#"{"message":"storage full"}"#.to_vec());
             }
-            if w.view.container(&name).is_some() || w.foreign_names.contains(&name) {
+            // The proxy answers a foreign name itself; the runtime's own conflict is plain.
+            if w.foreign_names.contains(&name) {
+                return (409, br#"{"code":"state.foreign_container"}"#.to_vec());
+            }
+            if w.view.container(&name).is_some() {
                 return (409, br#"{"message":"name in use"}"#.to_vec());
             }
+            let raced = w.race_create.remove(&name);
             let spec = ContainerSpec::from_json(body).expect("spec");
             let id = w.id();
             let labels = spec.labels.clone().unwrap_or_default();
@@ -575,12 +582,18 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                     spec,
                 },
             );
+            if raced {
+                // Created, but the answer is the conflict of a repetition.
+                return (409, br#"{"message":"name in use"}"#.to_vec());
+            }
             (201, json!({"Id": id}).to_string().into_bytes())
         }
         ("GET", ["containers", id, "json"]) => {
             let c = w.view.container(id).unwrap().id.clone();
             let b = &w.boxes[&c];
-            ok(json!({"State": {"Status": b.status, "ExitCode": b.exit, "OOMKilled": false}}))
+            ok(
+                json!({"Id": c, "State": {"Status": b.status, "ExitCode": b.exit, "OOMKilled": false}}),
+            )
         }
         ("POST", ["containers", id, "start"]) => {
             let name = w.container_name(id).unwrap();
@@ -689,7 +702,7 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             let v: Value = serde_json::from_slice(body).unwrap();
             let name = v["Name"].as_str().unwrap().to_string();
             if w.foreign_names.contains(&name) {
-                return (409, br#"{"message":"exists"}"#.to_vec());
+                return (409, br#"{"code":"state.foreign_container"}"#.to_vec());
             }
             let labels = serde_json::from_value(v["Labels"].clone()).unwrap_or_default();
             let id = w.id();
@@ -1150,6 +1163,7 @@ impl Fakes {
             kernel_up: false,
             exit_by_cmd: BTreeMap::new(),
             foreign_names: BTreeSet::new(),
+            race_create: BTreeSet::new(),
             next: 0,
         }));
         let proxyd = if real {

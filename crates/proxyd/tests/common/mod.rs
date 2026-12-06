@@ -140,15 +140,18 @@ impl FakeRuntime {
 }
 
 pub fn is_view_read(r: &Recorded) -> bool {
+    // The read-back of a created volume is the proxy's own check, not a change.
+    let volume_read = r.target.starts_with("/v1.44/volumes/");
     r.method == "GET"
-        && matches!(
-            r.target.as_str(),
-            "/v1.44/containers/json?all=1"
-                | "/v1.44/volumes"
-                | "/v1.44/networks"
-                | "/v1.44/version"
-                | "/v1.44/images/json"
-        )
+        && (volume_read
+            || matches!(
+                r.target.as_str(),
+                "/v1.44/containers/json?all=1"
+                    | "/v1.44/volumes"
+                    | "/v1.44/networks"
+                    | "/v1.44/version"
+                    | "/v1.44/images/json"
+            ))
 }
 
 fn read_request(s: &UnixStream) -> Option<Recorded> {
@@ -208,6 +211,12 @@ pub fn default_answer(containers: &Value, volumes: &Value, r: &Recorded) -> (u16
             })),
         ),
         ("POST", _) => (201, j(json!({"Id": "new"}))),
+        // A volume read back after its create: the one just created, with the label.
+        ("GET", p) if p.starts_with("/v1.44/volumes/") => (
+            200,
+            j(json!({"Name": p.trim_start_matches("/v1.44/volumes/"),
+                     "Labels": {"i3cm.instance": "i3cm"}})),
+        ),
         _ => (200, j(json!({}))),
     }
 }

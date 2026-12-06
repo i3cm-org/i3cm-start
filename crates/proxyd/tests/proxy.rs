@@ -1051,3 +1051,59 @@ fn take_file_refused_while_the_volume_is_carried() {
     );
     assert!(e.runtime.changes().is_empty());
 }
+
+#[test]
+fn names_taken_by_foreign_objects_are_answered_by_the_proxy() {
+    // A foreign volume and a foreign network under names of the instance, and a volume whose
+    // name contains one of ours (the runtime's name filter would match it).
+    let e = env("foreign");
+    *e.runtime.volumes.lock().unwrap() = json!({"Volumes": [
+        {"Name": "i3cm_pgdata", "Labels": {}},
+        {"Name": "i3cm_modules-old", "Labels": {}}
+    ]});
+    let r = e.start();
+    let vol =
+        |name: &str| serde_json::to_vec(&json!({"Name": name, "Labels": basis_labels()})).unwrap();
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/volumes/create",
+        &vol("i3cm_pgdata"),
+    );
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (409, Some("state.foreign_container"))
+    );
+    assert!(
+        e.runtime.changes().is_empty(),
+        "nothing reached the runtime"
+    );
+    // Exact comparison: a similar name does not make ours foreign.
+    let (s, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/volumes/create",
+        &vol("i3cm_modules"),
+    );
+    assert_eq!(s, 201);
+}
+
+#[test]
+fn a_volume_returned_silently_without_the_label_is_foreign() {
+    // The runtime answers the create with an existing volume that has no label (it was not in
+    // the view yet: a race with a third party).
+    let handler: Handler = Arc::new(|r: &Recorded| {
+        (r.method == "GET" && r.path() == "/v1.44/volumes/i3cm_data")
+            .then(|| (200, br#"{"Name":"i3cm_data","Labels":{}}"#.to_vec()))
+    });
+    let e = env_with("foreign-late", Some(handler));
+    let r = e.start();
+    let body = serde_json::to_vec(&json!({"Name": "i3cm_data", "Labels": basis_labels()})).unwrap();
+    let (s, b) = send(&r.controller_socket, "POST", "/v1.44/volumes/create", &body);
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (409, Some("state.foreign_container"))
+    );
+    // Neither used nor deleted.
+    assert!(e.runtime.changes().iter().all(|c| c.method != "DELETE"));
+}

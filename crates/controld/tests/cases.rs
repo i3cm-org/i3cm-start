@@ -180,6 +180,14 @@ fn a_foreign_object_under_our_name_halts() {
 }
 
 #[test]
+fn a_plain_conflict_on_create_is_not_foreign_when_the_container_is_ours() {
+    let f = Fakes::new("race");
+    f.w().race_create.insert("i3cm-basis-db".into());
+    run(&f).unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(f.w().container("i3cm-basis-db").is_some());
+}
+
+#[test]
 fn state_without_data_halts() {
     let f = Fakes::new("nodata");
     ready(&f);
