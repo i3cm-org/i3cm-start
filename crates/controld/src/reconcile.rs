@@ -30,15 +30,28 @@ impl Ctl {
             self.yaml = Some(y);
         }
         let mut pass = Pass::default();
-        if Operation::read(&paths.ctl_file("op.json"))?.is_some() {
-            pass.skipped = Some("operation");
+        let reason = match Operation::read(&paths.ctl_file("op.json"))? {
+            Some(op) => Some(format!("operation {}", op.op)),
+            None if self.yaml.as_ref().is_some_and(|y| y.stopped) => Some("stopped".into()),
+            None => None,
+        };
+        if let Some(reason) = reason {
+            pass.skipped = Some(if reason == "stopped" {
+                "stopped"
+            } else {
+                "operation"
+            });
+            // Once per reason, not every five minutes.
+            if self.skip_reported.as_deref() != Some(reason.as_str()) {
+                self.cfg.out.notice(
+                    "reconcile.skipped",
+                    &format!("the base set is left alone: {reason}"),
+                );
+                self.skip_reported = Some(reason);
+            }
             return Ok(pass);
         }
-        let stopped = self.yaml.as_ref().is_some_and(|y| y.stopped);
-        if stopped {
-            pass.skipped = Some("stopped");
-            return Ok(pass);
-        }
+        self.skip_reported = None;
         let prefix = self.prefix();
         let volumes = self.proxy.volumes()?;
         if DATA_VOLUMES

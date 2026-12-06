@@ -10,7 +10,7 @@ use crate::basis::Member;
 use crate::config::Config;
 use crate::ctlsock::{Answer, CommandRequest};
 use crate::files;
-use crate::run::{Ctl, Ensured};
+use crate::run::Ctl;
 use crate::runtime::Proxy;
 use crate::state::{Operation, StageLog, StartYaml};
 use crate::stop::Stop;
@@ -591,15 +591,17 @@ pub fn drifting(c: &Ctl) -> Result<Vec<(Member, String, String)>, Stop> {
 
 /// `repair [--confirm]`: shows the drift of the base set; with `--confirm` the drifting
 /// members are created anew from their template (stopped, removed, created, started),
-/// under the operation `repair` in `op.json`.
+/// under the operation `repair` in `op.json`. An open `repair` (a step failed, or the
+/// controller ended in it) is continued by the same command, also when no drift is left.
 pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let open = Operation::read(&c.cfg.paths.ctl_file("op.json"))?.filter(|o| o.op == "repair");
     let drift = drifting(c)?;
     let prefix = c.prefix();
     let rows: Vec<Value> = drift
         .iter()
         .map(|(m, have, want)| json!({"name": m.name(&prefix), "have": have, "want": want}))
         .collect();
-    let text: String = rows
+    let mut text: String = rows
         .iter()
         .map(|r| {
             format!(
@@ -610,7 +612,20 @@ pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             )
         })
         .collect();
-    if drift.is_empty() {
+    let mut names: Vec<String> = open
+        .as_ref()
+        .map(crate::run::repair_names)
+        .unwrap_or_default();
+    if !names.is_empty() {
+        text.push_str(&format!("open repair of {}\n", names.join(", ")));
+    }
+    for (m, _, _) in &drift {
+        let n = m.name(&prefix);
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    if names.is_empty() {
         return Ok(Answer::ok("no drift\n", json!({ "drift": [] })));
     }
     if !req.has("--confirm") {
@@ -621,40 +636,13 @@ pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             "i3cm-start repair --confirm",
         );
         a.text = text;
-        a.data = json!({ "drift": rows });
+        a.data = json!({ "drift": rows, "containers": names });
         return Ok(a);
     }
-    let op_path = c.cfg.paths.ctl_file("op.json");
-    let mut kernel = false;
-    for (m, _, _) in &drift {
-        let name = m.name(&prefix);
-        Operation {
-            format: 1,
-            op: "repair".into(),
-            step: format!("replace {name}"),
-            state: "running".into(),
-            started: files::format_time(c.cfg.now()),
-            params: Default::default(),
-        }
-        .write(&op_path)?;
-        c.proxy.stop(&name, STOP_GRACE)?;
-        c.proxy.remove(&name)?;
-        if c.ensure_member(*m)? != Ensured::Created {
-            return Err(Stop::failed(
-                "repair.failed",
-                format!("{name} was not created anew"),
-            ));
-        }
-        kernel |= *m == Member::Kernel;
-    }
-    Operation::clear(&op_path)?;
-    c.drift_seen.clear();
-    if kernel && !c.yaml.as_ref().is_some_and(|y| y.stopped) {
-        c.wait_kernel()?;
-    }
+    c.repair_members(&names)?;
     Ok(Answer::ok(
         format!("{text}recreated\n"),
-        json!({ "drift": rows, "recreated": true }),
+        json!({ "drift": rows, "containers": names, "recreated": true }),
     ))
 }
 

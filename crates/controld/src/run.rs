@@ -68,6 +68,8 @@ pub struct Ctl {
     pub open_op: Option<Operation>,
     /// Members whose drift was reported by the reconcile already.
     pub drift_seen: std::collections::BTreeSet<String>,
+    /// Why the reconcile last left the base set alone, once reported.
+    pub skip_reported: Option<String>,
 }
 
 /// How a member of the base set was found.
@@ -185,6 +187,7 @@ impl Ctl {
             images: Images::default(),
             open_op: None,
             drift_seen: Default::default(),
+            skip_reported: None,
         }
     }
 
@@ -465,6 +468,13 @@ impl Ctl {
         })?;
         self.stage(5, "Kernel", |c| {
             c.s6_open_restart()?;
+            let repaired = c.continue_repair()?;
+            if !repaired.is_empty() {
+                c.cfg.out.notice(
+                    "repair.continued",
+                    &format!("finished the open repair of {}", repaired.join(", ")),
+                );
+            }
             let members = c.with_base(|b| b.members())?;
             for m in members.into_iter().filter(|m| *m != Member::Db) {
                 c.ensure_reported(m)?;
@@ -1018,14 +1028,115 @@ impl Ctl {
         Ok(resp.body)
     }
 
-    /// Finishes a restart of the kernel that `op.json` names as open.
+    /// Finishes a restart of the kernel that `op.json` names as open: the kernel is started
+    /// if it stands, and awaited; it is not restarted a second time.
     fn s6_open_restart(&mut self) -> Result<(), Stop> {
         if self
             .open_op
             .as_ref()
             .is_some_and(|o| o.op == "kernel-restart")
         {
-            self.restart_kernel()?;
+            let op_path = self.cfg.paths.ctl_file("op.json");
+            let name = Member::Kernel.name(&self.prefix());
+            if self
+                .proxy
+                .state(&name)?
+                .is_some_and(|s| s.status != "running")
+            {
+                self.proxy.start(&name)?;
+            }
+            self.wait_kernel()?;
+            Operation::clear(&op_path)?;
+            self.open_op = None;
+        }
+        Ok(())
+    }
+
+    /// Finishes a `repair` that `op.json` names as open (after a crash or a failed step):
+    /// the containers it named are checked and created anew where needed.
+    pub fn continue_repair(&mut self) -> Result<Vec<String>, Stop> {
+        let op_path = self.cfg.paths.ctl_file("op.json");
+        let Some(op) = Operation::read(&op_path)?.filter(|o| o.op == "repair") else {
+            return Ok(Vec::new());
+        };
+        let names = repair_names(&op);
+        self.repair_members(&names)?;
+        Ok(names)
+    }
+
+    /// Creates the named members of the base set anew from their template, one after the
+    /// other, under the operation `repair` in `op.json` (`step` is the container's name,
+    /// `running` before and `done` after it). A container that already runs with the hash
+    /// its template asks for is left alone, so the same call continues an interrupted one.
+    /// `op.json` is cleared at the end.
+    pub fn repair_members(&mut self, names: &[String]) -> Result<(), Stop> {
+        let op_path = self.cfg.paths.ctl_file("op.json");
+        let prefix = self.prefix();
+        let members = self.with_base(|b| b.members())?;
+        let started = Operation::read(&op_path)?
+            .filter(|o| o.op == "repair")
+            .map(|o| o.started)
+            .unwrap_or_else(|| now_text(&self.cfg));
+        let mut params = serde_json::Map::new();
+        params.insert("containers".into(), serde_json::json!(names));
+        let write = |step: &str, state: &str| {
+            Operation {
+                format: 1,
+                op: "repair".into(),
+                step: step.to_string(),
+                state: state.into(),
+                started: started.clone(),
+                params: params.clone(),
+            }
+            .write(&op_path)
+        };
+        let stopped = self.yaml().stopped;
+        let mut kernel = false;
+        for name in names {
+            let Some(m) = members.iter().copied().find(|m| m.name(&prefix) == *name) else {
+                continue;
+            };
+            write(name, "running")?;
+            let (_, hash) = self.with_base(|b| b.render(m))?.map_err(|d| {
+                Stop::failed("template.render", format!("{}: {}", d.code, d.detail))
+            })?;
+            let found = self
+                .proxy
+                .containers()?
+                .into_iter()
+                .find(|c| c.name == *name);
+            let fine = found.as_ref().is_some_and(|c| {
+                c.label(policy::names::LABEL_SPEC) == Some(hash.as_str())
+                    && (stopped || c.state == "running")
+            });
+            if !fine {
+                if let Some(c) = &found {
+                    if c.label(policy::names::LABEL_SPEC) != Some(hash.as_str()) {
+                        if c.state == "running" {
+                            self.proxy.stop(name, crate::commands::STOP_GRACE)?;
+                        }
+                        self.proxy.remove(name)?;
+                    }
+                }
+                if self.ensure_member(m)? == Ensured::Drift {
+                    return Err(Stop::failed(
+                        "repair.failed",
+                        format!("{name} was not created anew"),
+                    ));
+                }
+                kernel |= m == Member::Kernel;
+            }
+            write(name, "done")?;
+        }
+        Operation::clear(&op_path)?;
+        if self.open_op.as_ref().is_some_and(|o| o.op == "repair") {
+            self.open_op = None;
+        }
+        for n in names {
+            self.drift_seen.remove(n);
+        }
+        if kernel && !stopped {
+            self.wait_kernel()?;
         }
         Ok(())
     }
@@ -1320,6 +1431,25 @@ impl Ctl {
     /// The path of the link file of a tenant and login.
     pub fn invite_path(&self, tenant: &str, login: &str) -> PathBuf {
         self.cfg.paths.secret(&invite_file(tenant, login))
+    }
+}
+
+/// The containers an open `repair` named: `params.containers`, or else its `step`.
+pub fn repair_names(op: &Operation) -> Vec<String> {
+    let listed: Vec<String> = op
+        .params
+        .get("containers")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if listed.is_empty() {
+        vec![op.step.clone()]
+    } else {
+        listed
     }
 }
 

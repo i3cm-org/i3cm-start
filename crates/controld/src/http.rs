@@ -352,9 +352,15 @@ mod tests {
         let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let t = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
+            // Head and body may come in separate writes: read the whole request.
+            let mut got = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = c.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            while !got.ends_with(b"\r\n\r\n{}") {
+                let n = c.read(&mut buf).unwrap();
+                assert!(n > 0, "request ended early");
+                got.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&got).to_string();
             c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
                 .unwrap();
             req

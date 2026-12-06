@@ -296,6 +296,8 @@ pub struct World {
     /// `GET /v1/me` says `syncing` this many more times; `GET /v1/tokens` answers 503
     /// meanwhile.
     pub syncing: u32,
+    /// Creating a container of this name fails once (500).
+    pub fail_create: BTreeSet<String>,
     /// One-shot exit codes by first argument (default 0).
     pub exit_by_cmd: BTreeMap<String, i64>,
     /// Names that are taken by objects of another instance.
@@ -543,6 +545,9 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
         }
         ("POST", ["containers", "create"]) => {
             let name = q["name"].clone();
+            if w.fail_create.remove(&name) {
+                return (500, br#"{"message":"storage full"}"#.to_vec());
+            }
             if w.view.container(&name).is_some() || w.foreign_names.contains(&name) {
                 return (409, br#"{"message":"name in use"}"#.to_vec());
             }
@@ -1018,6 +1023,7 @@ impl Fakes {
             tenants: BTreeSet::new(),
             tokens: vec![],
             syncing: 0,
+            fail_create: BTreeSet::new(),
             installed: vec![],
             invites: 0,
             kernel_cli: vec![],

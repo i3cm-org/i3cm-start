@@ -202,6 +202,74 @@ fn repair_shows_drift_and_recreates_only_with_confirm() {
 }
 
 #[test]
+fn a_failed_repair_is_continued_by_the_same_command_and_by_a_restart() {
+    let f = Fakes::new("cmd-repair2");
+    let s = shared(&f, true);
+    let spoil = |f: &Fakes| {
+        let mut w = f.w();
+        let k = w
+            .view
+            .containers
+            .iter_mut()
+            .find(|c| c.name == "i3cm-basis-kernel")
+            .unwrap();
+        k.labels.insert("i3cm.spec".into(), "0".repeat(64));
+    };
+    spoil(&f);
+    // The new container cannot be created: the old one is gone, op.json stays open and
+    // names the container.
+    f.w().fail_create.insert("i3cm-basis-kernel".into());
+    let a = run(&s, "repair", &[], &[("--confirm", "")]);
+    assert_ne!(a.code, 0, "{a:?}");
+    assert!(f.w().container("i3cm-basis-kernel").is_none());
+    let op: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.ctl("op.json")).unwrap()).unwrap();
+    assert_eq!(
+        (op["op"].as_str(), op["step"].as_str(), op["state"].as_str()),
+        (Some("repair"), Some("i3cm-basis-kernel"), Some("running"))
+    );
+    // The reconcile leaves the base set alone and says so once.
+    {
+        let mut c = s.ctl.lock().unwrap();
+        assert_eq!(c.reconcile().unwrap().skipped, Some("operation"));
+        assert_eq!(c.reconcile().unwrap().skipped, Some("operation"));
+    }
+    let skipped: Vec<_> = f
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("notice reconcile.skipped"))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    // No drift is left to see, but the same command continues.
+    let a = run(&s, "repair", &[], &[]);
+    assert_eq!(a.code, 8, "{a:?}");
+    assert!(a.text.contains("open repair of i3cm-basis-kernel"));
+    let a = run(&s, "repair", &[], &[("--confirm", "")]);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        f.w().status("i3cm-basis-kernel").as_deref(),
+        Some("running")
+    );
+    assert!(!f.ctl("op.json").exists());
+    // A restart of the controller in an open repair finishes it as well.
+    spoil(&f);
+    f.w().fail_create.insert("i3cm-basis-kernel".into());
+    assert_ne!(run(&s, "repair", &[], &[("--confirm", "")]).code, 0);
+    drop(s);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert_eq!(
+        f.w().status("i3cm-basis-kernel").as_deref(),
+        Some("running")
+    );
+    assert!(!f.ctl("op.json").exists());
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.contains("notice repair.continued")));
+}
+
+#[test]
 fn changing_commands_wait_for_the_start_and_unknown_ones_are_not_implemented() {
     let f = Fakes::new("cmd-stage");
     let s = shared(&f, false);
