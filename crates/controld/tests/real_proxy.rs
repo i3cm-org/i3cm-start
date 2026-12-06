@@ -406,13 +406,17 @@ fn an_open_backup_never_blocks_the_start() {
     // (c) The open volume cannot be deleted: op.json still goes, the volume is a leftover.
     // Every closed name is lower: a closed backup is never opened again.
     let open = format!("i3cm-backup-{}", controld::backup::stamp(now() + 3600));
+    f.proxy_ahead
+        .store(3600, std::sync::atomic::Ordering::SeqCst);
     c.proxy
         .volume_create(&open, &controld::runtime::basis_labels("i3cm", ""))
         .unwrap();
     op_backup(&f, &open);
     f.w().volume_in_use = true;
     drop(c);
-    // From here on the controller's clock is two hours later.
+    // From here on the controller's clock, and the proxy's, are two hours later.
+    f.proxy_ahead
+        .store(7200, std::sync::atomic::Ordering::SeqCst);
     let mut later = f.config();
     later.now = std::sync::Arc::new(|| now() + 7200);
     let mut c = Ctl::new(later);

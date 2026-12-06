@@ -1323,6 +1323,20 @@ impl Proxy {
             }
             Err(e) => return Err(Answer::runtime(&e)),
         }
+        // ASSUMPTION: the time in the name may lie at most 60 s ahead of the clock (the same
+        // allowance as for approvals); a name far in the future would close every later
+        // backup for good, since backupClosedUpTo never falls.
+        let stamp = name
+            .rsplit_once("-backup-")
+            .and_then(|(_, t)| policy::names::backup_stamp_rfc3339(t))
+            .and_then(|t| trustcheck::time::parse(&t));
+        if stamp.is_none_or(|t| t > (self.cfg.clock)() + 60) {
+            return Err(Answer::deny(
+                403,
+                "backup.name_invalid",
+                "the time in the name of the backup lies in the future",
+            ));
+        }
         let mut inner = self.lock();
         if name <= inner.latch.backup_closed_up_to.as_str() {
             return Err(exists());

@@ -312,6 +312,21 @@ pub fn is_lower_hex(s: &str, n: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+/// The time of a backup stamp `<YYYYMMDD>T<hhmmss>Z` as RFC 3339, if it is one.
+pub fn backup_stamp_rfc3339(s: &str) -> Option<String> {
+    is_backup_stamp(s).then(|| {
+        format!(
+            "{}-{}-{}T{}:{}:{}Z",
+            &s[0..4],
+            &s[4..6],
+            &s[6..8],
+            &s[9..11],
+            &s[11..13],
+            &s[13..15]
+        )
+    })
+}
+
 /// `<YYYYMMDD>T<hhmmss>Z` with plausible ranges.
 pub fn is_backup_stamp(s: &str) -> bool {
     let b = s.as_bytes();
@@ -443,6 +458,16 @@ pub fn parse_block(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_stamp_as_time() {
+        assert_eq!(
+            backup_stamp_rfc3339("20261205T180101Z").as_deref(),
+            Some("2026-12-05T18:01:01Z")
+        );
+        assert_eq!(backup_stamp_rfc3339("20261305T180101Z"), None);
+        assert_eq!(backup_stamp_rfc3339("2026-12-05"), None);
+    }
 
     #[test]
     fn classify() {

@@ -948,7 +948,7 @@ fn backup_volume_opens_and_persists() {
     drop(p);
     // A second one while this is open: refused.
     created.store(false, Ordering::SeqCst);
-    let (s, b) = create("i3cm-backup-20261205T190000Z");
+    let (s, b) = create("i3cm-backup-20261205T180010Z");
     assert_eq!((s, b["code"].as_str()), (403, Some("backup.open")), "{b}");
     // Deleting the open volume the runtime does not know: 200 and the entry is cleared.
     let (s, b) = send(
@@ -959,15 +959,33 @@ fn backup_volume_opens_and_persists() {
     );
     assert_eq!(s, 200, "{b}");
     assert!(r.proxy.latch().backup_open.is_none());
+    // A time in the name more than 60 s ahead of the clock: refused, nothing opened.
+    for far in [
+        "i3cm-backup-20261205T180101Z",
+        "i3cm-backup-99991231T235959Z",
+    ] {
+        let (s, b) = create(far);
+        assert_eq!(
+            (s, b["code"].as_str()),
+            (403, Some("backup.name_invalid")),
+            "{far}: {b}"
+        );
+        assert!(r.proxy.latch().backup_open.is_none());
+    }
+    assert!(e
+        .runtime
+        .changes()
+        .iter()
+        .all(|c| !c.path().contains("T180101Z") && !c.path().contains("99991231")));
     // A name the runtime knows: 409 backup.exists, no entry.
     created.store(true, Ordering::SeqCst);
-    let (s, b) = create("i3cm-backup-20261205T200000Z");
+    let (s, b) = create("i3cm-backup-20261205T180020Z");
     assert_eq!((s, b["code"].as_str()), (409, Some("backup.exists")), "{b}");
     assert!(r.proxy.latch().backup_open.is_none());
     // A created volume without the role label: the entry is taken back.
     created.store(false, Ordering::SeqCst);
     foreign.store(true, Ordering::SeqCst);
-    let (s, b) = create("i3cm-backup-20261205T210000Z");
+    let (s, b) = create("i3cm-backup-20261205T180030Z");
     assert_eq!(
         (s, b["code"].as_str()),
         (409, Some("state.foreign_container")),
@@ -977,7 +995,7 @@ fn backup_volume_opens_and_persists() {
     // A label of another role is refused before the runtime.
     let mut labels = basis_labels();
     labels["i3cm.role"] = json!("db");
-    let v = serde_json::to_vec(&json!({"Name": "i3cm-backup-20261205T220000Z", "Labels": labels}))
+    let v = serde_json::to_vec(&json!({"Name": "i3cm-backup-20261205T180040Z", "Labels": labels}))
         .unwrap();
     assert_eq!(
         send(&r.controller_socket, "POST", "/v1.44/volumes/create", &v).0,

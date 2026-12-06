@@ -930,6 +930,8 @@ pub struct Fakes {
     pub out: Out,
     /// The real proxy, when the test runs against it.
     pub proxyd: Option<proxyd::Running>,
+    /// Seconds the real proxy's clock runs ahead of `now()`.
+    pub proxy_ahead: Arc<std::sync::atomic::AtomicI64>,
 }
 
 /// The id of the container of i3cm-start in the fake runtime.
@@ -1192,6 +1194,7 @@ impl Fakes {
     }
 
     fn build(tag: &str, files: BTreeMap<String, Vec<u8>>, real: bool) -> Fakes {
+        let proxy_ahead = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let dir = temp_dir(tag);
         for d in ["run", "state", "trust"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -1314,7 +1317,10 @@ impl Fakes {
                 socket_mount: "/run/i3cm/runtime.sock".into(),
                 avoid_subnets: vec![],
                 block_limit: Some(16),
-                clock: Arc::new(now),
+                clock: {
+                    let ahead = proxy_ahead.clone();
+                    Arc::new(move || now() + ahead.load(std::sync::atomic::Ordering::SeqCst))
+                },
                 highest_time_interval: Duration::from_secs(3600),
                 request_deadline: Duration::from_secs(10),
                 max_ctl_connections: 64,
@@ -1344,6 +1350,7 @@ impl Fakes {
             own: Mutex::new(BTreeMap::new()),
         });
         let f = Fakes {
+            proxy_ahead,
             world,
             dir,
             repo,
