@@ -308,6 +308,8 @@ pub struct World {
     pub kernel_cli: Vec<Vec<String>>,
     /// Commands of db-cli one-shots (but checksums).
     pub db_cli: Vec<Vec<String>>,
+    /// The runtime refuses to delete volumes (in use).
+    pub volume_in_use: bool,
     pub trust_updates: u32,
     pub release: Option<String>,
     /// `listed` of `GET /i3cm/self`.
@@ -784,6 +786,9 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             .filter(|n| w.state.owns(&n.labels))
             .map(|n| json!({"Name": n.name, "Labels": n.labels}))
             .collect::<Vec<_>>()})),
+        ("DELETE", ["volumes", _]) if w.volume_in_use => {
+            (409, br#"{"message":"volume is in use"}"#.to_vec())
+        }
         ("DELETE", ["volumes", name]) => {
             let before = w.view.volumes.len();
             w.view.volumes.retain(|v| v.name != *name);
@@ -1242,6 +1247,7 @@ impl Fakes {
             invites: 0,
             kernel_cli: vec![],
             db_cli: vec![],
+            volume_in_use: false,
             trust_updates: 0,
             release: None,
             listed: "unverifiable".into(),

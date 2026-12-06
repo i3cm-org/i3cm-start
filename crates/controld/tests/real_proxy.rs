@@ -280,7 +280,10 @@ fn a_backup_is_written_checked_and_closed() {
     }
     // A closed backup cannot be deleted through the proxy.
     let c = s.ctl.lock().unwrap();
-    assert!(c.proxy.volume_remove(&volume).is_err());
+    assert!(matches!(
+        c.proxy.volume_remove(&volume),
+        Ok(controld::runtime::VolumeRemoval::Protected)
+    ));
     drop(c);
     let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
     assert!(log.contains("\"backup\""));
@@ -318,4 +321,106 @@ fn an_interrupted_backup_is_deleted_by_the_next_run() {
         .is_none());
     assert!(!f.ctl("op.json").exists());
     assert!(f.lines().iter().any(|l| l.contains("backup.abandoned")));
+}
+
+fn op_backup(f: &Fakes, volume: &str) {
+    std::fs::write(
+        f.ctl("op.json"),
+        serde_json::json!({"format": 1, "op": "backup", "step": "verify", "state": "running",
+            "started": tuf::format_time(now()), "params": {"volume": volume}})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn command(name: &str) -> controld::ctlsock::CommandRequest {
+    controld::ctlsock::CommandRequest {
+        command: name.into(),
+        positional: vec![],
+        options: Default::default(),
+    }
+}
+
+fn shared_of(f: &Fakes, c: Ctl) -> controld::commands::Shared {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    controld::commands::Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(true)),
+    )
+}
+
+#[test]
+fn an_open_backup_never_blocks_the_start() {
+    let f = Fakes::with_real_proxy("backup-unblock");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let s = shared_of(&f, c);
+    // (a) A finished backup whose end was not recorded: it stays, op.json goes.
+    let a = s.handle(command("backup"));
+    assert_eq!(a.code, 0, "{a:?}");
+    let done = a.data["volume"].as_str().unwrap().to_string();
+    op_backup(&f, &done);
+    drop(s);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(!f.ctl("op.json").exists());
+    assert!(f.w().view.volumes.iter().any(|v| v.name == done));
+    assert!(
+        f.lines().iter().any(|l| l.contains("backup.completed")),
+        "{:#?}",
+        f.lines()
+    );
+    // (b) A volume that was never created, and a name that is no backup volume.
+    for v in ["i3cm-backup-20200101T000000Z", "i3cm_pgdata"] {
+        op_backup(&f, v);
+        drop(c);
+        c = Ctl::new(f.config());
+        c.run()
+            .unwrap_or_else(|e| panic!("{v}: {e}\n{:#?}", f.lines()));
+        assert!(!f.ctl("op.json").exists(), "{v}");
+    }
+    assert!(f.w().view.volumes.iter().any(|v| v.name == "i3cm_pgdata"));
+    // (c) The open volume cannot be deleted: op.json still goes, the volume is a leftover.
+    let open = format!("i3cm-backup-{}", controld::backup::stamp(now() - 7200));
+    c.proxy
+        .volume_create(&open, &controld::runtime::basis_labels("i3cm", ""))
+        .unwrap();
+    op_backup(&f, &open);
+    f.w().volume_in_use = true;
+    drop(c);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(!f.ctl("op.json").exists());
+    assert!(f.lines().iter().any(|l| l.contains("backup.leftover")));
+    let s = shared_of(&f, c);
+    let a = s.handle(command("check"));
+    let item = a.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "backup.leftover")
+        .cloned()
+        .unwrap();
+    assert_eq!(item["volume"], open.as_str(), "{item}");
+    // Other changing commands are not blocked.
+    assert_eq!(s.handle(command("stop-all")).code, 0);
+    assert_eq!(s.handle(command("start-all")).code, 0);
+    // The next backup tries the leftover first; it still stays.
+    let a = s.handle(command("backup"));
+    assert_eq!(a.id.as_deref(), Some("backup.leftover"), "{a:?}");
+    // Once the runtime lets it go, the next backup deletes it and runs (the clock of the
+    // test stands still: the earlier backup of the same second goes first).
+    f.w().volume_in_use = false;
+    f.w().view.volumes.retain(|v| v.name != done);
+    let a = s.handle(command("backup"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(f.w().view.volumes.iter().all(|v| v.name != open));
+    let a = s.handle(command("check"));
+    assert!(a.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "backup.leftover" && i["state"] == "ok"));
 }

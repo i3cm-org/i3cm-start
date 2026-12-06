@@ -198,6 +198,19 @@ pub fn object_name(name: &str) -> Result<&str, Stop> {
     }
 }
 
+/// What became of a volume the controller asked to remove.
+#[derive(Debug)]
+pub enum VolumeRemoval {
+    /// Removed, or not there.
+    Removed,
+    /// The proxy never deletes it (data, or a closed backup).
+    Protected,
+    /// Not a volume of this instance.
+    NotOwn,
+    /// The proxy or the runtime refused otherwise (in use, runtime error).
+    Refused(Stop),
+}
+
 /// Percent-encodes a query value.
 pub fn encode(s: &str) -> String {
     let mut out = String::new();
@@ -413,16 +426,20 @@ impl Proxy {
         }
     }
 
-    /// `DELETE /volumes/{name}`; "not there" counts as done. The proxy lets the controller
-    /// delete only volumes it may (of the backups only the open one).
-    pub fn volume_remove(&self, name: &str) -> Result<(), Stop> {
+    /// `DELETE /volumes/{name}`. The proxy lets the controller delete only volumes it may
+    /// (of the backups only the open one).
+    pub fn volume_remove(&self, name: &str) -> Result<VolumeRemoval, Stop> {
         object_name(name)?;
         let r = self.call("DELETE", &format!("{API}/volumes/{name}"), &[])?;
-        if r.ok() || r.status == 404 {
-            Ok(())
+        Ok(if r.ok() || r.status == 404 {
+            VolumeRemoval::Removed
         } else {
-            Err(Proxy::refused(&format!("remove volume {name}"), &r))
-        }
+            match r.code().as_deref() {
+                Some("volume.protected") => VolumeRemoval::Protected,
+                Some("volume.foreign") => VolumeRemoval::NotOwn,
+                _ => VolumeRemoval::Refused(Proxy::refused(&format!("remove volume {name}"), &r)),
+            }
+        })
     }
 
     /// The standard output of a container, at most `tail` lines, without following.

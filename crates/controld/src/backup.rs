@@ -25,6 +25,24 @@ pub struct Backup {
     pub manifest: Value,
 }
 
+/// What became of the volume of an unfinished backup.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cleanup {
+    /// Deleted.
+    Deleted(String),
+    /// Closed with its manifest: a finished backup, it stays.
+    Complete(String),
+    /// Not a volume of this instance (never created, or not a backup name).
+    NotOwn(String),
+    /// Could not be deleted; recorded as left over.
+    Left(String, String),
+}
+
+/// `ctl/backup-leftover.json`.
+// ASSUMPTION: a backup volume that could not be deleted is recorded in this file (not named
+// in the list of state files) so that `op.json` never stays and `check` can show it.
+pub const LEFTOVER_FILE: &str = "backup-leftover.json";
+
 /// Exit code of a missing prerequisite.
 const EXIT_PREREQUISITE: i32 = 3;
 
@@ -64,9 +82,11 @@ fn postgres_major(version: &str) -> Option<u64> {
 }
 
 impl Ctl {
-    /// Deletes the volume of a backup that `op.json` names as open (it has no `complete`) and
-    /// clears `op.json`. Returns the name of the deleted volume.
-    pub fn abandon_backup(&mut self) -> Result<Option<String>, Stop> {
+    /// Ends a backup that `op.json` names as open (it has no `complete`): its volume is
+    /// deleted and `op.json` cleared. `op.json` is cleared in every case, so an open backup
+    /// never blocks the start or other commands; a volume that could not be deleted is
+    /// recorded in `ctl/backup-leftover.json` and shown by `check`.
+    pub fn abandon_backup(&mut self) -> Result<Option<Cleanup>, Stop> {
         let op_path = self.cfg.paths.ctl_file("op.json");
         let Some(op) = Operation::read(&op_path)?.filter(|o| o.op == "backup") else {
             return Ok(None);
@@ -76,14 +96,90 @@ impl Ctl {
             .get("volume")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        if let Some(v) = &volume {
-            self.proxy.volume_remove(v)?;
-        }
+        let outcome = match volume {
+            Some(v) => self.remove_backup_volume(&v)?,
+            None => Cleanup::NotOwn(String::new()),
+        };
         Operation::clear(&op_path)?;
         if self.open_op.as_ref().is_some_and(|o| o.op == "backup") {
             self.open_op = None;
         }
-        Ok(volume)
+        Ok(Some(outcome))
+    }
+
+    /// The instance prefix, also before `start.yaml` is read (from `start-args.json`).
+    fn instance_prefix(&self) -> Result<String, Stop> {
+        if self.yaml.is_some() {
+            return Ok(self.prefix());
+        }
+        let paths = &self.cfg.paths;
+        let args = crate::state::StartArgs::read(&paths.start_args())?;
+        policy::names::InstanceName::new(&args.instance)
+            .map(|n| n.prefix())
+            .map_err(|_| files::unknown_format(&paths.start_args(), "invalid instance name"))
+    }
+
+    /// Tries to delete the volume of an unfinished backup and records the outcome.
+    fn remove_backup_volume(&self, v: &str) -> Result<Cleanup, Stop> {
+        let leftover = self.cfg.paths.ctl_file(LEFTOVER_FILE);
+        let own = matches!(
+            policy::names::classify_volume(&self.instance_prefix()?, v),
+            Some(policy::names::VolumeKind::Backup(_))
+        );
+        let outcome = if !own {
+            Cleanup::NotOwn(v.to_string())
+        } else {
+            use crate::runtime::VolumeRemoval as R;
+            match self.proxy.volume_remove(v) {
+                Ok(R::Removed) => Cleanup::Deleted(v.to_string()),
+                // A closed backup may never be deleted: its manifest was written.
+                Ok(R::Protected) => Cleanup::Complete(v.to_string()),
+                // No volume of this instance by that name (it was never created).
+                Ok(R::NotOwn) => Cleanup::NotOwn(v.to_string()),
+                Ok(R::Refused(e)) | Err(e) => Cleanup::Left(v.to_string(), e.detail().to_string()),
+            }
+        };
+        match &outcome {
+            Cleanup::Left(v, detail) => {
+                let body = json!({"format": 1, "volume": v, "since": files::format_time(self.cfg.now()),
+                                  "detail": detail});
+                files::write_state(&leftover, body.to_string().as_bytes(), 0o600)?;
+            }
+            _ => {
+                if leftover.exists() {
+                    std::fs::remove_file(&leftover)
+                        .map_err(|e| files::write_failed(&leftover, e))?;
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Reports what became of an unfinished backup on the fixed output lines.
+    pub fn report_cleanup(&self, c: &Cleanup) {
+        let out = &self.cfg.out;
+        match c {
+            Cleanup::Deleted(v) => out.notice(
+                "backup.abandoned",
+                &format!("{v} had no complete mark and is deleted"),
+            ),
+            Cleanup::Complete(v) => out.notice(
+                "backup.completed",
+                &format!("{v} was closed with its manifest before the end was recorded; it stays"),
+            ),
+            Cleanup::NotOwn(_) => {}
+            Cleanup::Left(v, d) => out.notice(
+                "backup.leftover",
+                &format!("{v} could not be deleted ({d}); i3cm-start check shows it"),
+            ),
+        }
+    }
+
+    /// The volume recorded as left over by an unfinished backup, if any.
+    pub fn backup_leftover(paths: &crate::config::Paths) -> Option<Value> {
+        files::read_json::<Value>(&paths.ctl_file(LEFTOVER_FILE))
+            .ok()
+            .flatten()
     }
 
     /// Runs a whole backup.
@@ -95,11 +191,21 @@ impl Ctl {
                 EXIT_PREREQUISITE,
             ));
         }
-        if let Some(v) = self.abandon_backup()? {
-            self.cfg.out.notice(
-                "backup.abandoned",
-                &format!("{v} had no complete mark and is deleted"),
-            );
+        if let Some(c) = self.abandon_backup()? {
+            self.report_cleanup(&c);
+        }
+        // A volume left over by an earlier backup is tried again first: while it stays open,
+        // the proxy takes no new backup volume.
+        if let Some(l) = Ctl::backup_leftover(&self.cfg.paths) {
+            let v = l["volume"].as_str().unwrap_or_default().to_string();
+            let c = self.remove_backup_volume(&v)?;
+            self.report_cleanup(&c);
+            if let Cleanup::Left(v, d) = c {
+                return Err(Stop::failed(
+                    "backup.leftover",
+                    format!("the volume {v} of an earlier backup could not be deleted: {d}"),
+                ));
+            }
         }
         // ASSUMPTION: the free space of the host is not visible through the proxy; the rule
         // "below 20 % free space: exit 3" is not applied in this build.
@@ -211,8 +317,10 @@ impl Ctl {
             }
             Err(e) => {
                 // Nothing of a failed backup stays: its volume goes, op.json is cleared.
-                if let Err(e2) = self.abandon_backup() {
-                    eprintln!("controller: backup cleanup: {}", e2.detail());
+                match self.abandon_backup() {
+                    Ok(Some(c @ Cleanup::Left(..))) => self.report_cleanup(&c),
+                    Ok(_) => {}
+                    Err(e2) => eprintln!("controller: backup cleanup: {}", e2.detail()),
                 }
                 Err(e)
             }

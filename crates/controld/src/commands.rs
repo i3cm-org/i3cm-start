@@ -455,6 +455,16 @@ impl Shared {
             };
             items.push(item);
         }
+        // A volume an unfinished backup left behind.
+        items.push(match Ctl::backup_leftover(&self.cfg.paths) {
+            Some(l) => {
+                json!({"id": "backup.leftover", "state": "notice", "code": "backup.leftover",
+                "volume": l["volume"], "since": l["since"],
+                "next": format!("{} could not be deleted ({}); the next backup tries again",
+                    l["volume"].as_str().unwrap_or(""), l["detail"].as_str().unwrap_or(""))})
+            }
+            None => json!({"id": "backup.leftover", "state": "ok", "next": ""}),
+        });
         // ASSUMPTION: autostart, the separation of UID blocks, cgroup limits and the port at
         // 127.0.0.1 cannot be read through the proxy in this build; `check` lists them open.
         for id in [
