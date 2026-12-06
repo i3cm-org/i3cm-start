@@ -35,6 +35,9 @@ pub enum ApiError {
     },
     /// The answer did not have the documented form (`desired.invalid` and the like).
     Invalid(String),
+    /// The desired state has a `format` this build does not know (`state.unknown_format`:
+    /// a named case).
+    UnknownFormat(u64),
 }
 
 impl ApiError {
@@ -53,6 +56,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Transport(s) => write!(f, "{s}"),
             ApiError::Refused { status, id, .. } => write!(f, "{id} ({status})"),
             ApiError::Invalid(d) => write!(f, "invalid answer: {d}"),
+            ApiError::UnknownFormat(n) => write!(f, "state.unknown_format: format {n}"),
         }
     }
 }
@@ -174,13 +178,17 @@ pub struct DesiredInstall {
     pub confirm_restart: bool,
 }
 
-/// `GET /v1/operator/hosts/me/desired`.
-// ASSUMPTION: the field names follow the listing of the specification (host, deployments with
-// `tokenId`, `tokenDue`, `recoverAllowed`, the booked move, `formTrusted`, installations in
-// work); unknown fields make the answer invalid (`desired.invalid`), as the specification asks.
+/// `GET /v1/operator/hosts/me/desired`, format 1: field names and limits are read strictly
+/// (an unknown field is invalid under this format; the kernel raises `format` when it adds
+/// fields), enumerations stay open (an entry in a state this build does not know is skipped
+/// and reported once, `desired.unknown_state`).
+// ASSUMPTION: the field names are the proposal of the specification; they are not settled
+// with the kernel yet.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Desired {
+    /// Always 1.
+    pub format: u64,
     /// Generation; never falls.
     pub generation: u64,
     /// The host.
@@ -191,6 +199,91 @@ pub struct Desired {
     /// Installations in work.
     #[serde(default)]
     pub installs: Vec<DesiredInstall>,
+}
+
+/// Most deployments and installations in one desired state.
+pub const MAX_ENTRIES: usize = 256;
+/// Most egress targets of a deployment.
+pub const MAX_EGRESS: usize = 30;
+/// Longest egress target.
+pub const MAX_EGRESS_NAME: usize = 253;
+/// Largest `config` of a deployment (as JSON).
+pub const MAX_CONFIG: usize = 64 * 1024;
+
+/// States of a deployment this build acts on.
+pub const DEPLOYMENT_STATES: [&str; 3] = ["approved", "running", "stopped"];
+/// States of an installation in work.
+pub const INSTALL_STATES: [&str; 4] = ["requested", "fetching", "waiting_restart", "syncing"];
+
+/// An id of the host, a deployment or an installation: `[A-Za-z0-9_-]`, 1 to 64 characters.
+pub fn valid_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+impl Desired {
+    /// The limits of the fields (they go into names of containers and volumes, and to the
+    /// drones).
+    pub fn check(&self) -> Result<(), String> {
+        if !valid_id(&self.host.id) {
+            return Err("host.id".into());
+        }
+        if self.deployments.len() > MAX_ENTRIES || self.installs.len() > MAX_ENTRIES {
+            return Err("more than 256 entries".into());
+        }
+        for d in &self.deployments {
+            if !valid_id(&d.id) || !policy::names::is_simple_name(&d.tenant) {
+                return Err(format!("deployment {:?}: id or tenant", d.id));
+            }
+            if d.egress.len() > MAX_EGRESS || d.egress.iter().any(|e| e.len() > MAX_EGRESS_NAME) {
+                return Err(format!("deployment {}: egress", d.id));
+            }
+            if let Some(c) = &d.config {
+                if !c.is_object() || c.to_string().len() > MAX_CONFIG {
+                    return Err(format!("deployment {}: config", d.id));
+                }
+            }
+        }
+        for i in &self.installs {
+            if !valid_id(&i.id) || !policy::names::is_simple_name(&i.tenant) {
+                return Err(format!("install {:?}: id or tenant", i.id));
+            }
+        }
+        Ok(())
+    }
+
+    /// The deployments this build acts on (`requested` is not approved yet and skipped).
+    pub fn active_deployments(&self) -> impl Iterator<Item = &DesiredDeployment> {
+        self.deployments
+            .iter()
+            .filter(|d| DEPLOYMENT_STATES.contains(&d.state.as_str()))
+    }
+
+    /// The installations in work (`active` and `failed` are finished and skipped).
+    pub fn open_installs(&self) -> impl Iterator<Item = &DesiredInstall> {
+        self.installs
+            .iter()
+            .filter(|i| INSTALL_STATES.contains(&i.state.as_str()))
+    }
+
+    /// Entries in a state this build does not know: kind, id and state, to be skipped and
+    /// reported once (`desired.unknown_state`).
+    pub fn unknown_states(&self) -> Vec<(&'static str, String, String)> {
+        let mut out = Vec::new();
+        for d in &self.deployments {
+            if d.state != "requested" && !DEPLOYMENT_STATES.contains(&d.state.as_str()) {
+                out.push(("deployment", d.id.clone(), d.state.clone()));
+            }
+        }
+        for i in &self.installs {
+            let s = i.state.as_str();
+            if !INSTALL_STATES.contains(&s) && s != "active" && s != "failed" {
+                out.push(("install", i.id.clone(), i.state.clone()));
+            }
+        }
+        out
+    }
 }
 
 /// What to do with the generation of a desired state, given the highest one seen.
@@ -277,10 +370,13 @@ pub struct Catalog {
 }
 
 /// The catalog of a verified list: every image and package target, withdrawn ones included.
-pub fn catalog_from_view(view: &tuf::TrustedView, source: &str) -> Catalog {
+pub fn catalog_from_view(view: &tuf::TrustedView, source: &str) -> Result<Catalog, String> {
     use trustcheck::files::{parse_target_file, TargetFile};
     let mut entries = Vec::new();
     for (path, b) in &view.files {
+        let entry_path = ["images/", "modules/", "workers/"]
+            .iter()
+            .any(|p| path.starts_with(p));
         match parse_target_file(path, b) {
             Ok(TargetFile::Image(t)) => entries.push(RegistryEntry {
                 kind: "image".into(),
@@ -304,13 +400,16 @@ pub fn catalog_from_view(view: &tuf::TrustedView, source: &str) -> Catalog {
                 source: source.to_string(),
                 withdrawn: t.withdrawn,
             }),
+            // A target of the catalog that cannot be read: no catalog is written (the kernel
+            // would take the missing entry as withdrawn).
+            _ if entry_path => return Err(format!("{path} cannot be read")),
             _ => {}
         }
     }
-    Catalog {
+    Ok(Catalog {
         list_version: view.targets.0,
         entries,
-    }
+    })
 }
 
 // ------------------------------------------------------------------ installations
@@ -438,11 +537,19 @@ pub enum BridgeReason {
 }
 
 impl BridgeReason {
-    /// The occasion the desired state gives for a deployment, if any. Never guessed.
-    pub fn for_deployment(d: &DesiredDeployment) -> Option<BridgeReason> {
+    /// The occasion the desired state gives for a deployment, if any, checked in the order
+    /// `recover`, `replace`, `start`, `due`. Never guessed. `replace` holds only while the
+    /// booked move is newer than the last token acknowledged for the deployment (`acked`,
+    /// seconds since the epoch), so an acknowledged replacement is not asked for again.
+    pub fn for_deployment(d: &DesiredDeployment, acked: Option<i64>) -> Option<BridgeReason> {
+        let moved = d
+            .host_change
+            .as_deref()
+            .and_then(crate::kernel::kernel_time)
+            .is_some_and(|(t, _)| acked.is_none_or(|a| t > a));
         if d.recover_allowed {
             Some(BridgeReason::Recover)
-        } else if d.host_change.is_some() {
+        } else if moved {
             Some(BridgeReason::Replace)
         } else if d.token_id.is_none() {
             Some(BridgeReason::Start)
@@ -562,7 +669,18 @@ impl Operator {
     /// `GET /v1/operator/hosts/me/desired`, read strictly.
     pub fn desired(&self) -> Result<Desired, ApiError> {
         let r = self.send("GET", "/v1/operator/hosts/me/desired", b"", None)?;
-        Operator::parse(&r).map_err(|e| ApiError::Invalid(format!("desired.invalid: {e}")))
+        let v: Value = serde_json::from_slice(&r.body)
+            .map_err(|e| ApiError::Invalid(format!("desired.invalid: {e}")))?;
+        match v.get("format").and_then(Value::as_u64) {
+            Some(1) => {}
+            Some(n) => return Err(ApiError::UnknownFormat(n)),
+            None => return Err(ApiError::Invalid("desired.invalid: no format".into())),
+        }
+        let d: Desired =
+            Operator::parse(&r).map_err(|e| ApiError::Invalid(format!("desired.invalid: {e}")))?;
+        d.check()
+            .map_err(|e| ApiError::Invalid(format!("desired.invalid: {e}")))?;
+        Ok(d)
     }
 
     /// `PUT /v1/operator/registry/{source}`. `registry.stale_list` (409) when the list
@@ -714,7 +832,7 @@ mod tests {
 
     #[test]
     fn desired_state_is_read_strictly() {
-        let body = r#"{"generation": 412,
+        let body = r#"{"format": 1, "generation": 412,
             "host": {"id": "h1", "restartWindow": "always"},
             "deployments": [{"id": "d1", "tenant": "acme", "state": "approved", "formTrusted": true,
                              "tokenId": null, "egress": ["imap.example.org:993"]}],
@@ -722,12 +840,27 @@ mod tests {
                           "state": "requested"}]}"#;
         let (addr, seen) = mock(vec![
             (200, body),
-            (200, r#"{"generation":1,"host":{"id":"h"},"x":1}"#),
+            (
+                200,
+                r#"{"format":1,"generation":1,"host":{"id":"h"},"x":1}"#,
+            ),
+            (200, r#"{"format":2,"generation":1,"host":{"id":"h"}}"#),
+            (200, r#"{"format":1,"generation":1,"host":{"id":"../h"}}"#),
+            (
+                200,
+                r#"{"format":1,"generation":1,"host":{"id":"h"},
+                "deployments":[{"id":"d1","tenant":"acme","state":"approved"},
+                               {"id":"d2","tenant":"acme","state":"requested"},
+                               {"id":"d3","tenant":"acme","state":"paused"}],
+                "installs":[{"id":"i1","tenant":"acme","name":"m","version":"1","state":"active"},
+                            {"id":"i2","tenant":"acme","name":"m","version":"1","state":"fetching"},
+                            {"id":"i3","tenant":"acme","name":"m","version":"1","state":"later"}]}"#,
+            ),
         ]);
         let d = op(&addr).desired().unwrap();
         assert_eq!(d.generation, 412);
         assert_eq!(
-            BridgeReason::for_deployment(&d.deployments[0]),
+            BridgeReason::for_deployment(&d.deployments[0], None),
             Some(BridgeReason::Start)
         );
         assert_eq!(d.check_generation(Some(500)), GenerationCheck::Stale);
@@ -745,6 +878,23 @@ mod tests {
             Err(ApiError::Invalid(d)) => assert!(d.starts_with("desired.invalid")),
             other => panic!("{other:?}"),
         }
+        assert!(matches!(
+            op(&addr).desired(),
+            Err(ApiError::UnknownFormat(2))
+        ));
+        assert!(matches!(op(&addr).desired(), Err(ApiError::Invalid(_))));
+        // Unknown states are skipped and named; the rest holds.
+        let d = op(&addr).desired().unwrap();
+        let ids: Vec<&str> = d.active_deployments().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["d1"]);
+        let ids: Vec<&str> = d.open_installs().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["i2"]);
+        let unknown: Vec<String> = d
+            .unknown_states()
+            .into_iter()
+            .map(|(k, id, st)| format!("{k} {id} {st}"))
+            .collect();
+        assert_eq!(unknown, ["deployment d3 paused", "install i3 later"]);
     }
 
     #[test]
@@ -907,17 +1057,26 @@ mod tests {
             egress: vec![],
             config: None,
         };
-        assert_eq!(BridgeReason::for_deployment(&d), None);
+        assert_eq!(BridgeReason::for_deployment(&d, None), None);
         d.token_due = Some("2026-12-07T00:00:00Z".into());
-        assert_eq!(BridgeReason::for_deployment(&d), Some(BridgeReason::Due));
+        assert_eq!(
+            BridgeReason::for_deployment(&d, None),
+            Some(BridgeReason::Due)
+        );
         d.host_change = Some("2026-12-06T00:00:00Z".into());
         assert_eq!(
-            BridgeReason::for_deployment(&d),
+            BridgeReason::for_deployment(&d, None),
             Some(BridgeReason::Replace)
+        );
+        // Acknowledged after the move: the replacement is done.
+        let after = trustcheck::time::parse("2026-12-06T01:00:00Z");
+        assert_eq!(
+            BridgeReason::for_deployment(&d, after),
+            Some(BridgeReason::Due)
         );
         d.recover_allowed = true;
         assert_eq!(
-            BridgeReason::for_deployment(&d),
+            BridgeReason::for_deployment(&d, after),
             Some(BridgeReason::Recover)
         );
     }
@@ -947,7 +1106,12 @@ mod tests {
             delegated: BTreeMap::new(),
             files,
         };
-        let c = catalog_from_view(&view, "org");
+        let c = catalog_from_view(&view, "org").unwrap();
+        let mut broken = view.clone();
+        broken
+            .files
+            .insert("images/ghcr.io/x/1.0.json".into(), b"{}".to_vec());
+        assert!(catalog_from_view(&broken, "org").is_err());
         assert_eq!(c.list_version, 88);
         assert_eq!(c.entries.len(), 2);
         assert!(c.entries.iter().all(|e| e.check().is_ok()));
