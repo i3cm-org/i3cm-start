@@ -37,10 +37,7 @@ fn main() {
             }
             exit::OK
         }
-        Invocation::Version { json } => {
-            println!("{}", output::version(json));
-            exit::OK
-        }
+        Invocation::Version { json } => i3cm_start::commands::version(json),
         Invocation::Start(start) => {
             if !pid1 {
                 output::fail(

@@ -91,6 +91,10 @@ impl Shared {
     /// Handles one command.
     pub fn handle(&self, req: CommandRequest) -> Answer {
         let name = req.command.as_str();
+        // `version` always answers: in a halt, during the start, during an operation.
+        if name == "version" {
+            return self.version();
+        }
         if !SERVED.contains(&name) {
             return Answer::fail(
                 1,
@@ -673,6 +677,52 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         a.secret = Some(link);
     }
     Ok(a)
+}
+
+impl Shared {
+    /// `version` with the controller's data: the chosen release and what it names, from the
+    /// verified list (only when the controller is not busy with a stage; otherwise the release
+    /// from `start.yaml`), and the images this instance pulled.
+    pub fn version(&self) -> Answer {
+        let mut data = json!({"version": self.cfg.version});
+        let release = self.ctl.try_lock().ok().and_then(|c| c.release.clone());
+        match release {
+            Some(r) => {
+                let images: serde_json::Map<String, Value> = r
+                    .images
+                    .iter()
+                    .map(|(role, i)| (role.clone(), json!({"name": i.name, "version": i.version})))
+                    .collect();
+                data["release"] = json!({
+                    "set": r.set, "serial": r.serial, "verified": true,
+                    "images": images, "features": r.kernel.features,
+                    "modules": r.modules, "workers": r.workers,
+                });
+            }
+            None => {
+                let set = crate::state::StartYaml::read(&self.cfg.paths.ctl_file("start.yaml"))
+                    .ok()
+                    .flatten()
+                    .and_then(|y| y.release);
+                data["release"] = json!({"set": set, "verified": false});
+            }
+        }
+        let pulled: Vec<String> = files::read_optional(&self.cfg.paths.ctl_file("images.json"))
+            .ok()
+            .flatten()
+            .and_then(|b| tuf::images::ImagesFile::parse(&b).ok())
+            .map(|f| f.images.into_iter().map(|i| i.reference).collect())
+            .unwrap_or_default();
+        data["images"] = json!(pulled);
+        let set = data["release"]["set"]
+            .as_str()
+            .unwrap_or("none")
+            .to_string();
+        Answer::ok(
+            format!("i3cm-start {}\nrelease {set}\n", self.cfg.version),
+            data,
+        )
+    }
 }
 
 /// The members of the base set whose hash differs from the container.

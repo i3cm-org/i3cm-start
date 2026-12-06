@@ -414,3 +414,26 @@ fn commands_travel_over_the_socket() {
     assert_eq!(a.code, 0);
     assert_eq!(a.data["instance"], "i3cm");
 }
+
+#[test]
+fn version_names_the_release_and_answers_always() {
+    let f = Fakes::new("cmd-version");
+    // Before the start: only the own version.
+    let s = shared(&f, false);
+    let a = run(&s, "version", &[], &[]);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["release"]["verified"], false);
+    // After the start: the verified release and the pulled images.
+    let s = shared(&f, true);
+    let a = run(&s, "version", &[], &[]);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["release"]["verified"], true);
+    assert!(a.data["release"]["set"].is_string());
+    assert!(a.data["release"]["images"]["kernel"]["version"].is_string());
+    assert!(!a.data["images"].as_array().unwrap().is_empty());
+    assert!(a.text.contains("release "));
+    // In a halt as well.
+    *s.halted.lock().unwrap() = Some(controld::stop::Stop::halt("clock.backwards", "x", "y"));
+    assert_eq!(run(&s, "status", &[], &[]).code, 4);
+    assert_eq!(run(&s, "version", &[], &[]).code, 0);
+}

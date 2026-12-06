@@ -79,6 +79,29 @@ pub fn print(c: &Command, a: &Answer, terminal: bool) -> i32 {
     a.code
 }
 
+/// `version`: always answers. Inside the container the controller adds the release and the
+/// images (`--json`); without an answer only the own version is printed.
+pub fn version(json: bool) -> i32 {
+    let req = CommandRequest {
+        command: "version".into(),
+        positional: vec![],
+        options: Default::default(),
+    };
+    let sock = ctl_socket();
+    let answer = if sock.exists() {
+        become_controller();
+        controld::ctlsock::call(&sock, &req, Duration::from_secs(5)).ok()
+    } else {
+        None
+    };
+    match answer.filter(|a| a.code == 0) {
+        Some(a) if json => println!("{}", output::ok_json(a.data)),
+        Some(a) => print!("{}", a.text),
+        None => println!("{}", output::version(json)),
+    }
+    crate::exit::OK
+}
+
 /// Runs a served command against the controller.
 pub fn run(c: &Command, terminal: bool) -> i32 {
     become_controller();
