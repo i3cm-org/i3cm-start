@@ -1,15 +1,15 @@
 //! `proxy-admin.sock`: commands over `exec` as UID 0. Every change writes `latch.json` (and
 //! `trust.json` where trust changes) and a line `proxy: admin <call>`.
 
-use crate::ctl::{parse_strict, valid_persons, PersonsBody, MAX_PERSONS};
+use crate::ctl::{parse_strict, valid_persons};
 use crate::http::{content_length, read_body, Head};
 use crate::store::{
     format_time, DevOnceDoc, DevPackageDoc, InviteOnceDoc, ModuleKeyDoc, PersonDoc, RegistryDoc,
     TrustListDoc,
 };
-use crate::{bounded, certs, parse_mode, Answer, CertDoc, Proxy};
+use crate::{bounded, certs, Answer, CertDoc, Proxy};
 use policy::names::split_package_file;
-use policy::state::{ListTrust, Mode, ORG_LIST};
+use policy::state::{ListTrust, ORG_LIST};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -21,17 +21,6 @@ use trustcheck::TrustedRoot;
 pub const MAX_ADMIN_BODY: u64 = 1024 * 1024;
 /// The prefix no list of one's own may touch.
 const ORG_REGISTRY: &str = "ghcr.io/i3cm-org/";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ModeBody {
-    mode: Vec<String>,
-    public_name: Option<String>,
-    behind_proxy: bool,
-    port: u16,
-    http_port: u16,
-    https_port: u16,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -64,6 +53,8 @@ pub const MAX_APPROVALS: usize = 8;
 
 /// Whether an approval given at `at` is still open at `now`.
 pub fn approval_live(at: &str, now: i64) -> bool {
+    // ASSUMPTION: an approval time up to 60 s ahead of the clock still counts (clock skew
+    // between the moments of writing and reading).
     trustcheck::time::parse(at).is_some_and(|t| t <= now + 60 && now - t < APPROVAL_TTL)
 }
 
@@ -118,50 +109,13 @@ impl Proxy {
             "dev-install" => self.dev_install(&body),
             "invite" => self.invite_once(&body),
             "revoke-once" => self.revoke_once(&body),
-            "persons" => self.change_latch(&body, |latch, b: PersonsBody| {
-                if !valid_persons(&b.persons) || b.persons.len() > MAX_PERSONS {
-                    return Err(invalid("invalid tenant or login"));
-                }
-                latch.persons = b.persons;
-                Ok(())
-            }),
-            "mode" => self.change_latch(&body, |latch, b: ModeBody| {
-                let set: BTreeSet<&String> = b.mode.iter().collect();
-                if b.mode.is_empty()
-                    || set.len() != b.mode.len()
-                    || b.mode.iter().any(|m| parse_mode(m).is_none())
-                {
-                    return Err(invalid("mode is solo and/or backend"));
-                }
-                let backend = b.mode.iter().any(|m| parse_mode(m) == Some(Mode::Backend));
-                if backend && latch.development {
-                    return Err(Answer::deny(
-                        403,
-                        "admin.development_backend",
-                        "a development instance never becomes a backend",
-                    ));
-                }
-                if let Some(n) = &b.public_name {
-                    if !policy::names::is_fqdn(n) {
-                        return Err(invalid("publicName is not a valid name"));
-                    }
-                }
-                // ASSUMPTION: a backend needs a public name (the start command requires
-                // `--name`); all ports must be set.
-                if backend && b.public_name.is_none() {
-                    return Err(invalid("a backend needs publicName"));
-                }
-                if b.port == 0 || b.http_port == 0 || b.https_port == 0 {
-                    return Err(invalid("ports must be set"));
-                }
-                latch.mode = b.mode;
-                latch.public_name = b.public_name;
-                latch.behind_proxy = b.behind_proxy;
-                latch.port = b.port;
-                latch.http_port = b.http_port;
-                latch.https_port = b.https_port;
-                Ok(())
-            }),
+            // Not built yet: the commands that would use them (`mode`, `adopt`, `rejoin`,
+            // `upgrade`) do not exist in this build.
+            "persons" | "mode" | "release-approve" | "rejoin" => Answer::deny(
+                403,
+                "admin.not_built",
+                "this admin call is blocked until the command that uses it is built",
+            ),
             "reset-state" => self.reset_state(&body),
             "cert-add" => self.cert_add(&body),
             "cert-confirm" => self.cert_confirm(&body),
@@ -172,27 +126,6 @@ impl Proxy {
             self.log_admin(call);
         }
         answer
-    }
-
-    /// Parses the body and changes a copy of the latch; writes it when the change is valid.
-    fn change_latch<T: for<'de> Deserialize<'de>>(
-        &self,
-        body: &[u8],
-        f: impl FnOnce(&mut crate::store::Latch, T) -> Result<(), Answer>,
-    ) -> Answer {
-        let b: T = match parse_strict(body) {
-            Ok(b) => b,
-            Err(a) => return a,
-        };
-        let mut inner = self.lock();
-        let mut latch = inner.latch.clone();
-        if let Err(a) = f(&mut latch, b) {
-            return a;
-        }
-        match self.persist(&mut inner, None, Some(latch), None) {
-            Ok(()) => Answer::json(200, json!({"ok": true})),
-            Err(a) => a,
-        }
     }
 
     /// A new id for a one-time approval: 128 random bits.

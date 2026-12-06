@@ -647,59 +647,20 @@ fn admin_socket_commands() {
         send(&r.admin_socket, "POST", "/admin/invite", invite).0,
         200
     );
-    let mode = |m: Value| {
-        serde_json::to_vec(&json!({
-            "mode": m, "publicName": null, "behindProxy": false,
-            "port": 8091, "httpPort": 80, "httpsPort": 443
-        }))
-        .unwrap()
-    };
-    assert_eq!(
-        send(
-            &r.admin_socket,
-            "POST",
-            "/admin/mode",
-            &mode(json!(["solo"]))
-        )
-        .0,
-        200
-    );
-    assert_eq!(r.proxy.latch().port, 8091);
-    // A development instance never becomes a backend; unknown modes and missing fields fail.
-    let (s, b) = send(
-        &r.admin_socket,
-        "POST",
-        "/admin/mode",
-        &mode(json!(["solo", "backend"])),
-    );
-    assert_eq!(
-        (s, b["code"].as_str()),
-        (403, Some("admin.development_backend"))
-    );
-    assert_eq!(
-        send(
-            &r.admin_socket,
-            "POST",
-            "/admin/mode",
-            &mode(json!(["root"]))
-        )
-        .0,
-        403
-    );
-    assert_eq!(
-        send(
-            &r.admin_socket,
-            "POST",
-            "/admin/mode",
-            br#"{"mode":["solo"]}"#
-        )
-        .0,
-        400
-    );
+    // Calls for commands not built yet are blocked, whatever the body.
+    for call in ["persons", "mode", "release-approve", "rejoin"] {
+        let (s, b) = send(&r.admin_socket, "POST", &format!("/admin/{call}"), b"{}");
+        assert_eq!(
+            (s, b["code"].as_str()),
+            (403, Some("admin.not_built")),
+            "{call}"
+        );
+    }
     assert_eq!(send(&r.admin_socket, "POST", "/admin/unknown", b"").0, 403);
     let (s, state) = send(&r.admin_socket, "GET", "/admin/state", b"");
     assert_eq!(s, 200);
     assert_eq!(state["mode"], json!(["solo"]));
+    assert_eq!(state["port"], 8090);
     assert!(state.get("sha256").is_none());
     // reset-state empties the approvals.
     assert_eq!(
@@ -712,33 +673,6 @@ fn admin_socket_commands() {
     let admin_lines = String::from_utf8(e.log.lock().unwrap().clone()).unwrap();
     assert!(admin_lines.contains("proxy: admin dev-install"));
     assert!(admin_lines.contains("proxy: admin reset-state"));
-}
-
-#[test]
-fn backend_mode_with_public_name() {
-    let e = env("backend");
-    let r = proxyd::start(e.config(false)).unwrap();
-    let body = |name: Value| {
-        serde_json::to_vec(&json!({
-            "mode": ["solo", "backend"], "publicName": name, "behindProxy": false,
-            "port": 8090, "httpPort": 8080, "httpsPort": 8443
-        }))
-        .unwrap()
-    };
-    assert_eq!(
-        send(&r.admin_socket, "POST", "/admin/mode", &body(json!(null))).0,
-        403
-    );
-    let (s, b) = send(
-        &r.admin_socket,
-        "POST",
-        "/admin/mode",
-        &body(json!("i3cm.example.org")),
-    );
-    assert_eq!(s, 200, "{b}");
-    let l = r.proxy.latch();
-    assert_eq!(l.public_name.as_deref(), Some("i3cm.example.org"));
-    assert_eq!((l.http_port, l.https_port), (8080, 8443));
 }
 
 #[test]
