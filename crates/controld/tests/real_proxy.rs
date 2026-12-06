@@ -1391,3 +1391,32 @@ fn x26_15_a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
         assert_eq!(a.data["drift"], serde_json::json!([]), "{case}");
     }
 }
+
+#[test]
+fn x26_15_repair_replaces_database_kernel_and_ui_without_role_exists() {
+    let f = Fakes::with_real_proxy("x26-15-all");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let names = ["i3cm-basis-db", "i3cm-basis-kernel", "i3cm-basis-ui"];
+    let ids = |f: &Fakes| -> Vec<Option<String>> {
+        names
+            .iter()
+            .map(|n| f.w().container(n).map(|c| c.id.clone()))
+            .collect()
+    };
+    for n in names {
+        let mut w = f.w();
+        let k = w.view.containers.iter_mut().find(|c| c.name == n).unwrap();
+        k.labels.insert("i3cm.spec".into(), "0".repeat(64));
+    }
+    let before = ids(&f);
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    let s = shared_of(&f, c);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    let after = ids(&f);
+    for (b, a) in before.iter().zip(&after) {
+        assert!(a.is_some() && a != b, "{before:?} {after:?}");
+    }
+    assert!(!f.lines().iter().any(|l| l.contains("role.exists")));
+}
