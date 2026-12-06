@@ -1217,3 +1217,29 @@ fn after_a_writer_gave_up_the_gate_runs_empty_and_reset_calls_still_wait() {
     let (s, v) = send(&sock, "POST", "/i3cm/host", br#"{"host":"h1"}"#);
     assert_eq!(s, 200, "{v}");
 }
+
+#[test]
+fn an_answer_nobody_takes_does_not_hold_the_gate() {
+    use std::io::Write;
+    let e = env("gate-untaken");
+    let mut cfg = e.config(true);
+    cfg.gate_wait = Duration::from_millis(300);
+    let r = proxyd::start(cfg).unwrap();
+    // A changing call whose answer is never read; the connection stays open.
+    let mut s = std::os::unix::net::UnixStream::connect(&r.controller_socket).unwrap();
+    s.write_all(
+        b"POST /v1.44/containers/abc/stop HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    let (st, v) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/reset-state",
+        br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
+    );
+    assert_eq!(st, 200, "{v}");
+    assert!(t.elapsed() < Duration::from_millis(250));
+    drop(s);
+}
