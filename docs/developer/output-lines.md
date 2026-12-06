@@ -1,0 +1,84 @@
+# Output lines and command answers
+
+`i3cm-start` reports to people and programs in two fixed forms. The first is the lines on the
+container's stdout, which you see with `podman logs -f i3cm-start`. The second is the answer of
+a command with `--json`. Launchers, the start prompts and scripts read these forms. Secrets
+never appear in either; the one exception is the link that `invite --print` prints to a terminal.
+
+## Lines on stdout
+
+```
+i3cm-start: <event> <code>[ <rest>]
+```
+
+- `<event>` is one of five words.
+- `<code>` is a dotted id such as `state.bad_permissions`, or for `stage` the progress `<n>/10`,
+  or for `ready` the address.
+- `<rest>` is free text on the same line. Control characters are replaced by spaces, and the
+  code never contains a space.
+
+| Event | Code | Rest | Meaning |
+|---|---|---|---|
+| `stage` | `<n>/10` | name of the stage, sometimes with a detail (`Images: kernel`, `Packages: <name> <version>`) | progress of the start; stages are listed in [../architecture.md](../architecture.md#stages-of-the-start) |
+| `ready` | the address, e.g. `http://localhost:8090` | — | the instance runs; the proxy was told "ready" |
+| `halted` | id of a named case | the next step | a person has to decide; nothing goes on until then (exit 4 of commands) |
+| `waiting` | id of a missing prerequisite | the next step | the controller tries again every minute and goes on by itself once the prerequisite is there |
+| `notice` | id | text | a hint; the start goes on |
+
+Lines from the controller carry only the next step after the code; the detail goes to stderr,
+prefixed with `controller:`. Lines from PID 1 have the form
+`i3cm-start: <event> <code> <detail>; next: <next step>`.
+
+Codes you will meet most often:
+
+| Code | From | Event |
+|---|---|---|
+| `runtime.socket_missing` | PID 1 | `waiting`: no runtime socket at `/run/i3cm/runtime.sock`, `/run/podman.sock` or `/run/docker.sock` |
+| `state.bad_permissions` | PID 1 or controller | `halted` |
+| `child.crash_loop` | PID 1 | `halted`: a child ended three times in its first second, or its pause reached 60 s; tried again every 60 s |
+| `child.stopped` | PID 1 | `halted`: a child ended with exit 4; the line names its last code |
+| `start.self_unlisted`, `start.self_unverifiable` | controller | `notice`: the running image is not in the signed list, or could not be compared |
+| `release.newer` | controller | `notice`: the list offers a newer release than the choice; nothing changes |
+| `repair.incomplete` | controller | `waiting`: a container could not be created anew; tried again in every pass |
+
+All named cases with their way out are in [../operator/halts.md](../operator/halts.md).
+
+## Answers of commands
+
+Commands write text for people to stdout and errors to stderr:
+
+```
+i3cm-start: <detail> (<id>); next: <next step>
+```
+
+With `--json`, every command writes exactly one JSON object to stdout:
+
+```json
+{"ok": true, "code": 0, "error": null, "data": { … }}
+{"ok": false, "code": 3, "error": {"id": "instance.stopped", "detail": "…", "next": "…"}, "data": null}
+```
+
+- `code` is the exit code of the command ([../operator/commands.md](../operator/commands.md#exit-codes)).
+- `error.id` is the id, `error.detail` the text, and `error.next` only the next step.
+- `status --json` ends with 0 even when a named case is open; the case is in `data`.
+- `invite --print` and `--json` together are refused (exit 2 `call.invalid`).
+- A command this build does not have answers with exit 1 and `command.not_implemented`.
+
+When the controller does not answer, commands read `/run/i3cm/state.json`, the state PID 1
+writes, and answer from it: exit 4 when PID 1 records a halt (with the child's last code as
+`reason`), exit 3 when it records `waiting`, otherwise exit 1 `ctl.unavailable`. `status --json`
+then shows the content of that file as `data`.
+
+## `/run/i3cm/state.json`
+
+Written by PID 1 before it starts its children and after every change, always by writing a file
+beside it and renaming it. It never holds a secret.
+
+```json
+{"format": 1, "halted": null, "waiting": null,
+ "children": {"proxyd": "running", "controld": "restarting"}}
+```
+
+`halted` and `waiting` hold a code or `null`. With `halted: "child.stopped"` the file also
+names `child` (`proxyd` or `controld`) and `reason`, the code of that child's last `halted` line
+(only `[a-z0-9._]`, at most 64 characters).

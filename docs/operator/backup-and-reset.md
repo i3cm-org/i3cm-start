@@ -1,0 +1,111 @@
+# Backup, reset and trust reset
+
+## `backup`
+
+```sh
+podman exec i3cm-start i3cm-start backup
+```
+
+`backup` writes the whole instance into a new volume `P-backup-<UTC time>`, for example
+`i3cm-backup-20261206T101500Z`. Nothing is stopped while it runs.
+
+1. A dump of the database (`pg_dump -Fc`) as `db.dump`, then the files (`blobs.tar`), then the
+   modules (`modules.tar`). Each step runs in a `db-cli` one-shot.
+2. Read back: `pg_restore --list` and the checksums of the three files.
+3. `manifest.json` with `complete: true`. With this file the proxy closes the volume for good.
+
+`manifest.json` names the instance, the time, the profile, the version of `i3cm-start`, the
+chosen release with its `serial`, the kernel version and digest, the database digest and its
+major version (`postgresMajor`), and the files with their SHA-256. A volume without
+`complete: true` is never read.
+
+| Result | Exit |
+|---|---|
+| done; the answer names the volume and the checksums | 0 |
+| the run failed; the half-written volume is deleted at once | 1 `backup.failed` |
+| a backup with this name exists, or a closed one is later than the clock (two runs in one second, a clock set back) | 5 `backup.exists`; nothing changed |
+| a backup of an earlier run is still open and must be cleaned up first | 3 `backup.cleanup_pending` |
+
+- **Ending the `exec` does not abort the backup.** The controller finishes it. Only after a
+  crash does the next start find the open backup and delete its volume (it has no `complete`).
+- **Free space** is not checked in this build (`notice backup.space_unchecked`); make sure the
+  volume fits.
+- **Not included:** the state volume of `i3cm-start`, tokens, and the volumes of deployments.
+- **Not encrypted.** A backup is as sensitive as the database. Encrypt it when you copy it off the
+  machine.
+- **A closed backup is never opened again.** The proxy refuses to delete it, to write into it, or
+  to mount it writable. There is no automatic retention: remove old backups yourself with your
+  runtime, after `status --resources`.
+- **Restoring** (`restore <volume> --confirm`, `up --restore <volume>`) is *planned*.
+
+## `reset-state`
+
+`reset-state --confirm` sets the controller's state aside and lets the start begin again. It
+never touches data, and it works only where there is no data to lose:
+
+| Allowed when | Typical cause |
+|---|---|
+| halted with `state.state_without_data` | the data volumes were removed, the state remains |
+| halted with `state.reset_incomplete` | an earlier `reset-state` stopped halfway; this finishes it |
+| waiting with `release.withdrawn` or `release.gone`, before the instance was ready | the release of a first start is no longer offered |
+| waiting with `reset.finishing` | the state was set aside, the reset is not ended yet |
+
+In any other state it ends with exit 3 `reset.not_applicable`. If a data volume (`P_pgdata`,
+`P_modules`, `P_data`) exists, the proxy refuses on its own: exit 3 `reset.data_present`. In the
+waiting cases, first remove the containers and data volumes the line names. They hold only the
+initial state, or after `up --restore` the restored data, which is lost with them.
+
+What happens:
+
+1. The command takes `/run/i3cm/reset.lock`; a second `reset-state` at the same time gets exit 5
+   `reset.busy`. The controller stops its passes and rests under an id for this reset.
+2. The proxy records its state (`ready`, persons, host, release choice), sets "before ready" and
+   opens the reset window. In the window it takes no changing call of the controller except short
+   `stop` calls.
+3. The command renames `ctl/` to `ctl.discarded-<UTC time>-<id>/`, as user 0.
+4. The controller ends. PID 1 creates a new `ctl/` and starts it again; it waits with
+   `waiting reset.finishing`.
+5. The proxy checks the data volumes once more and closes the window. The controller begins
+   again at stage 0.
+
+Lists of your own and the versions of all lists stay with the proxy. The set-aside directory
+contains secrets (the database password, tokens, invitation links). Remove it yourself when you
+no longer need it.
+
+If the command is interrupted, run it again: it continues the same reset with the same id. If the
+proxy is busy with older calls for more than 30 s, the command ends with exit 5 `reset.busy` and
+nothing changes; run it again. If the controller does not end after the rename, the command ends
+with exit 1 `reset.controller_alive`; run it again or restart the container.
+
+### `reset-state --abort`
+
+`--abort` undoes a begun reset as long as the proxy still holds it. It needs no `--confirm` and
+touches no data. It works even when data volumes have appeared meanwhile, and then it is the only
+way out.
+
+- The proxy restores `ready`, persons, host and the release choice from its own record, and
+  closes the window.
+- A set-aside `ctl.discarded-…-<id>/` is moved back to `ctl/`. A newer `ctl/` created meanwhile
+  is moved to `ctl.unused-…/`, and the restored `ctl/` gets a note about it in
+  `host-actions.jsonl`.
+- The controller ends only if it rests, halts or waits. If it is running normally, the answer
+  says so (`lifted: false`) and the command ends with exit 3.
+
+## `trust-reset`
+
+```sh
+podman exec i3cm-start i3cm-start trust-reset --list <name> --confirm
+```
+
+The proxy remembers, for each list, the highest version of `targets` it accepted, and never goes
+back. If a list was rebuilt and now offers a lower version, every update is refused with
+`trust.stale`. `trust-reset` is the only way out: the proxy forgets the version of this one list
+(`org` for the list of i3cm-org, otherwise the short name of a list of your own).
+
+- After it, the proxy accepts any valid version of that list that has not expired, even an older
+  one. That is why it needs `--confirm`.
+- The chain of roots and the highest time seen stay. A version signed under an older root, or an
+  expired one, is still refused.
+- `ready`, persons and everything else stay; it works on a running instance with data.
+- For `org` an older version can undo withdrawals until the next fetch brings the newest one.
+- Twice: 0.
