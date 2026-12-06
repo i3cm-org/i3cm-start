@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/i3cm-org/i3cm-start"
 
 [profile.release]
-# A panic ends the process at once (also in a child between fork and exec); PID 1 restarts
-# the proxy and the controller.
-panic = "abort"
+# Panics unwind as in the tested profile: a panic in a connection thread of the proxy ends
+# only that connection, and PID 1 catches a panic in its loop. Nothing between fork and exec
+# can panic (only system calls).
 strip = "symbols"

@@ -289,12 +289,30 @@ fn unescape_mount(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The mount points listed in a `mountinfo` text.
-pub fn mount_points(mountinfo: &str) -> Vec<String> {
+/// One line of `mountinfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// Mount point.
+    pub point: String,
+    /// Mount options (`ro`, `rw`, …).
+    pub options: String,
+    /// File system type.
+    pub fstype: String,
+}
+
+/// The mounts listed in a `mountinfo` text, in order.
+pub fn mounts(mountinfo: &str) -> Vec<Mount> {
     mountinfo
         .lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .map(unescape_mount)
+        .filter_map(|l| {
+            let (head, tail) = l.split_once(" - ")?;
+            let f: Vec<&str> = head.split(' ').collect();
+            Some(Mount {
+                point: unescape_mount(f.get(4)?),
+                options: f.get(5)?.to_string(),
+                fstype: tail.split(' ').next()?.to_string(),
+            })
+        })
         .collect()
 }
 
@@ -304,14 +322,25 @@ pub fn mount_points(mountinfo: &str) -> Vec<String> {
 // `state.no_volume` is new.
 pub fn check_volume(root: &Path, mountinfo: &str) -> Result<(), Halt> {
     let want = root.to_string_lossy();
-    if mount_points(mountinfo).iter().any(|m| *m == want) {
-        return Ok(());
+    let next = "start the container with -v i3cm-start-state:/var/lib/i3cm-start";
+    match mounts(mountinfo)
+        .into_iter()
+        .rev()
+        .find(|m| m.point == want)
+    {
+        // A tmpfs would lose the state when the container stops.
+        Some(m) if m.fstype == "tmpfs" || m.fstype == "ramfs" => halt(
+            "state.no_volume",
+            format!("{} is a {}, not a volume", root.display(), m.fstype),
+            next,
+        ),
+        Some(_) => Ok(()),
+        None => halt(
+            "state.no_volume",
+            format!("{} is not a volume", root.display()),
+            next,
+        ),
     }
-    halt(
-        "state.no_volume",
-        format!("{} is not a volume", root.display()),
-        "start the container with -v i3cm-start-state:/var/lib/i3cm-start",
-    )
 }
 
 /// Finds the runtime socket: the first candidate that is a socket.
@@ -432,6 +461,13 @@ mod tests {
             );
         }
         assert!(check_volume(Path::new("/var/lib/i3cm-start"), "").is_err());
+        let tmp = "40 22 0:45 / /var/lib/i3cm-start rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            check_volume(Path::new("/var/lib/i3cm-start"), tmp)
+                .unwrap_err()
+                .code,
+            "state.no_volume"
+        );
         // This process: `/` is always a mount point, a fresh directory never.
         check_volume(Path::new("/"), &read_mountinfo()).unwrap();
         let base = temp_dir("vol");

@@ -51,14 +51,23 @@ pub fn action(signal: i32) -> Action {
     }
 }
 
+/// How often a halt is reported again.
+pub const REPEAT: Duration = Duration::from_secs(600);
+
+// PID 1 never panics on a closed log: write errors are dropped.
 fn say(line: &str) {
-    println!("i3cm-start: {line}");
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "i3cm-start: {line}");
 }
 
 fn report(h: &Halt) {
-    eprintln!(
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
         "i3cm-start: stopped: {}: {}; next: {}",
-        h.code, h.detail, h.next
+        h.code,
+        h.detail,
+        h.next
     );
 }
 
@@ -75,7 +84,8 @@ fn command(role: &str) -> Command {
 }
 
 /// The proxy: user 0, member of the controller's group (so that it can give `proxy.sock`
-/// that group), no capabilities, `no_new_privs`.
+/// that group), no capabilities, `no_new_privs`, forwarded signals it does not handle
+/// ignored from before `exec`.
 pub fn proxyd_command(settings: &std::path::Path) -> Command {
     let mut c = command("proxyd");
     c.arg(settings);
@@ -83,6 +93,7 @@ pub fn proxyd_command(settings: &std::path::Path) -> Command {
     unsafe {
         c.pre_exec(|| {
             sys::unblock_all()?;
+            sys::ignore_signals(crate::roles::IGNORED_SIGNALS);
             sys::set_identity(0, 0, &[CONTROLLER_GID])?;
             sys::drop_capabilities()?;
             sys::set_no_new_privs()
@@ -92,13 +103,14 @@ pub fn proxyd_command(settings: &std::path::Path) -> Command {
 }
 
 /// The controller: user and group 10001, no supplementary groups, no capabilities,
-/// `no_new_privs`.
+/// `no_new_privs`, forwarded signals it does not handle ignored from before `exec`.
 pub fn controld_command() -> Command {
     let mut c = command("controld");
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         c.pre_exec(|| {
             sys::unblock_all()?;
+            sys::ignore_signals(crate::roles::IGNORED_SIGNALS);
             sys::set_identity(CONTROLLER_UID, CONTROLLER_GID, &[])?;
             sys::drop_capabilities()?;
             sys::set_no_new_privs()
@@ -111,32 +123,68 @@ fn spawn(mut c: Command) -> std::io::Result<u32> {
     c.spawn().map(|child| child.id())
 }
 
-/// PID 1 keeps only `SETUID` and `SETGID`; a wider bounding set means the container was
-/// not started with the documented command, and the children would inherit it.
-// ASSUMPTION: the code `runtime.caps_too_wide` is new.
+const START_COMMAND: &str = "start the container with --cap-drop ALL --cap-add SETUID \
+                             --cap-add SETGID --security-opt no-new-privileges (documented command)";
+
+/// PID 1 needs `SETUID` and `SETGID` and nothing more: fewer and it cannot start the
+/// children, more and the children would inherit a wider bounding set.
+// ASSUMPTION: the codes `runtime.caps_missing`, `runtime.caps_too_wide` and
+// `runtime.ids_unmapped` are new.
 pub fn check_own_capabilities(status: &str) -> Result<(), Halt> {
-    let bnd = status
-        .lines()
-        .find_map(|l| l.strip_prefix("CapBnd:"))
-        .and_then(sys::parse_caps);
-    match bnd {
-        Some(b) if b & !sys::SETID_CAPS == 0 => Ok(()),
-        _ => Err(Halt {
+    let field = |n: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(n)?.strip_prefix(':'))
+            .and_then(sys::parse_caps)
+    };
+    let (bnd, eff) = (field("CapBnd"), field("CapEff"));
+    let shown = |v: Option<u64>| {
+        v.map(|b| format!("{b:016x}"))
+            .unwrap_or_else(|| "unknown".into())
+    };
+    match (bnd, eff) {
+        (Some(b), _) if b & !sys::SETID_CAPS != 0 => Err(Halt {
             code: "runtime.caps_too_wide",
             detail: format!(
                 "the container holds more capabilities than SETUID and SETGID (CapBnd {})",
-                bnd.map(|b| format!("{b:016x}"))
-                    .unwrap_or_else(|| "unknown".into())
+                shown(bnd)
             ),
-            next: "start the container with --cap-drop ALL --cap-add SETUID --cap-add SETGID \
-                   --security-opt no-new-privileges",
+            next: START_COMMAND,
         }),
+        (Some(_), Some(e)) if e & sys::SETID_CAPS == sys::SETID_CAPS => Ok(()),
+        _ => Err(Halt {
+            code: "runtime.caps_missing",
+            detail: format!(
+                "PID 1 needs the capabilities SETUID and SETGID (CapEff {})",
+                shown(eff)
+            ),
+            next: START_COMMAND,
+        }),
+    }
+}
+
+/// The root of the container must be read-only (`--read-only`): otherwise the proxy, as
+/// user 0, could replace the program or the trust anchors for the next start.
+// ASSUMPTION: a halt with the new code `runtime.not_read_only`.
+pub fn check_read_only_root(mountinfo: &str) -> Result<(), Halt> {
+    let ro = layout::mounts(mountinfo)
+        .iter()
+        .rev()
+        .find(|m| m.point == "/")
+        .is_some_and(|m| m.options.split(',').any(|o| o == "ro"));
+    if ro {
+        Ok(())
+    } else {
+        Err(Halt {
+            code: "runtime.not_read_only",
+            detail: "the root file system of the container is writable".into(),
+            next: "start the container with --read-only --tmpfs /run --tmpfs /tmp",
+        })
     }
 }
 
 /// Everything before the children start; returns notes for the log.
 pub fn prepare(start: &StartArgs, l: &Layout) -> Result<Vec<String>, Halt> {
-    check_own_capabilities(&std::fs::read_to_string("/proc/self/status").unwrap_or_default())?;
     let notes = layout::prepare_dirs(l, 0, (CONTROLLER_UID, CONTROLLER_GID))?;
     let socket = layout::find_runtime_socket(&l.runtime_sockets)?;
     crate::handover::write_settings(start, l, &socket, CONTROLLER_GID)?;
@@ -146,30 +194,35 @@ pub fn prepare(start: &StartArgs, l: &Layout) -> Result<Vec<String>, Halt> {
 
 /// Limits PID 1 itself: `no_new_privs`, membership in the controller's group (to hand it
 /// `start-args.json`), and only `SETUID` and `SETGID` left.
-fn limit_self() {
-    if let Err(e) = sys::set_no_new_privs() {
-        eprintln!("i3cm-start: cannot set no_new_privs: {e}");
-    }
-    if let Err(e) = sys::set_identity(0, 0, &[CONTROLLER_GID]) {
-        eprintln!("i3cm-start: cannot join the controller's group: {e}");
-    }
-    if let Err(e) = sys::restrict_capabilities(sys::SETID_CAPS) {
-        eprintln!("i3cm-start: cannot restrict capabilities: {e}");
-    }
+pub fn limit_self() -> Result<(), Halt> {
+    let fail = |what: &str, e: std::io::Error| Halt {
+        code: "runtime.caps_missing",
+        detail: format!("PID 1 cannot {what}: {e}"),
+        next: START_COMMAND,
+    };
+    sys::set_no_new_privs().map_err(|e| fail("set no_new_privs", e))?;
+    sys::set_identity(0, 0, &[CONTROLLER_GID]).map_err(|e| Halt {
+        code: "runtime.ids_unmapped",
+        detail: format!("PID 1 cannot join the group {CONTROLLER_GID}: {e}"),
+        next: "make sure user and group 10001 exist in the user namespace of the container \
+               (rootless: enough subordinate ids) and setgroups is allowed; then start it \
+               with the documented command",
+    })?;
+    sys::restrict_capabilities(sys::SETID_CAPS).map_err(|e| fail("restrict its capabilities", e))
 }
 
-/// Stays as PID 1 without starting anything, repeating `h` every minute, until `SIGTERM`.
-/// Used for a wrong start command: ending would make `--restart always` loop.
+/// Stays as PID 1 without starting anything, repeating `h` every ten minutes, until
+/// `SIGTERM`. Ending would make `--restart always` loop.
 pub fn halt_forever(h: Halt) -> ! {
     let _ = sys::block(SIGNALS);
     loop {
         report(&h);
-        let until = Instant::now() + RECHECK;
+        let until = Instant::now() + REPEAT;
         while Instant::now() < until {
             if let Some(Action::Shutdown) =
                 sys::wait_signal(SIGNALS, Duration::from_secs(1)).map(action)
             {
-                say("ending");
+                say(&format!("ending while stopped ({})", h.code));
                 std::process::exit(0);
             }
             sys::reap();
@@ -177,31 +230,31 @@ pub fn halt_forever(h: Halt) -> ! {
     }
 }
 
-/// Runs PID 1.
-pub fn run(start: StartArgs) -> ! {
-    sys::set_umask(0o022);
-    if let Err(e) = sys::block(SIGNALS) {
-        eprintln!("i3cm-start: cannot block signals: {e}");
-    }
-    limit_self();
-    say(&format!("{} as PID 1", crate::output::VERSION));
-    let l = Layout::container();
-    let mut sup: Option<Supervisor> = None;
-    let mut last_halt: Option<Halt> = None;
-    let mut next_check = Instant::now();
-    loop {
+/// The state of PID 1 between rounds of its loop.
+struct State {
+    start: StartArgs,
+    layout: Layout,
+    sup: Option<Supervisor>,
+    last_halt: Option<Halt>,
+    reported: Instant,
+    next_check: Instant,
+}
+
+impl State {
+    /// One round: check, start what is due, wait up to a second for a signal, reap.
+    fn round(&mut self) {
         let now = Instant::now();
-        if sup.is_none() && now >= next_check {
-            match prepare(&start, &l) {
+        if self.sup.is_none() && now >= self.next_check {
+            match prepare(&self.start, &self.layout) {
                 Ok(notes) => {
                     for n in notes {
                         say(&n);
                     }
-                    if last_halt.take().is_some() {
+                    if self.last_halt.take().is_some() {
                         say("prerequisites in order again");
                     }
-                    let settings = l.settings.clone();
-                    sup = Some(Supervisor::new(
+                    let settings = self.layout.settings.clone();
+                    self.sup = Some(Supervisor::new(
                         vec![
                             ChildSpec {
                                 name: "proxyd",
@@ -216,41 +269,83 @@ pub fn run(start: StartArgs) -> ! {
                     ));
                 }
                 Err(h) => {
-                    if last_halt.as_ref() != Some(&h) {
+                    if self.last_halt.as_ref() != Some(&h)
+                        || now.duration_since(self.reported) >= REPEAT
+                    {
                         report(&h);
+                        self.reported = now;
                     }
-                    last_halt = Some(h);
-                    next_check = now + RECHECK;
+                    self.last_halt = Some(h);
+                    self.next_check = now + RECHECK;
                 }
             }
         }
-        if let Some(s) = sup.as_mut() {
+        if let Some(s) = self.sup.as_mut() {
             s.start_due(now);
+            s.remind(now);
         }
         let signal = sys::wait_signal(SIGNALS, Duration::from_secs(1));
         match signal.map(action) {
             Some(Action::Shutdown) => {
-                match &last_halt {
+                match &self.last_halt {
                     Some(h) => say(&format!("ending while stopped ({})", h.code)),
                     None => say("ending"),
                 }
-                if let Some(s) = sup.as_mut() {
+                if let Some(s) = self.sup.as_mut() {
                     s.shutdown(&[("controld", CONTROLLER_GRACE), ("proxyd", PROXY_GRACE)]);
                 }
                 std::process::exit(0);
             }
             Some(Action::Forward(sig)) => {
-                if let Some(s) = sup.as_ref() {
+                if let Some(s) = self.sup.as_ref() {
                     s.forward(sig);
                 }
             }
             Some(Action::Reap) | None => {}
         }
-        match sup.as_mut() {
+        match self.sup.as_mut() {
             Some(s) => s.reap(Instant::now()),
             None => {
                 sys::reap();
             }
+        }
+    }
+}
+
+/// Runs PID 1. A panic in one round is logged and the next round follows: PID 1 never ends
+/// on its own.
+pub fn run(start: StartArgs) -> ! {
+    sys::set_umask(0o022);
+    if let Err(e) = sys::block(SIGNALS) {
+        report(&Halt {
+            code: "runtime.signals",
+            detail: format!("cannot block signals: {e}"),
+            next: "report this as a bug",
+        });
+    }
+    say(&format!("{} as PID 1", crate::output::VERSION));
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    if let Err(h) = check_own_capabilities(&status)
+        .and_then(|_| limit_self())
+        .and_then(|_| check_read_only_root(&layout::read_mountinfo()))
+    {
+        halt_forever(h);
+    }
+    let now = Instant::now();
+    let state = std::cell::RefCell::new(State {
+        start,
+        layout: Layout::container(),
+        sup: None,
+        last_halt: None,
+        reported: now,
+        next_check: now,
+    });
+    loop {
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.borrow_mut().round()));
+        if r.is_err() {
+            say("internal error in PID 1 (see the line above); going on");
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 }
@@ -261,11 +356,35 @@ mod tests {
 
     #[test]
     fn own_capabilities() {
-        check_own_capabilities("CapBnd:\t00000000000000c0\n").unwrap();
-        check_own_capabilities("CapBnd:\t0000000000000000\n").unwrap();
-        let h = check_own_capabilities("CapBnd:\t00000000a80425fb\n").unwrap_err();
+        let st = |bnd: &str, eff: &str| format!("CapEff:\t{eff}\nCapBnd:\t{bnd}\n");
+        check_own_capabilities(&st("00000000000000c0", "00000000000000c0")).unwrap();
+        let h = check_own_capabilities(&st("00000000a80425fb", "00000000a80425fb")).unwrap_err();
         assert_eq!(h.code, "runtime.caps_too_wide");
+        for (b, e) in [
+            ("0000000000000000", "0000000000000000"),
+            ("00000000000000c0", "0000000000000040"),
+            ("00000000000000c0", "0000000000000000"),
+        ] {
+            assert_eq!(
+                check_own_capabilities(&st(b, e)).unwrap_err().code,
+                "runtime.caps_missing"
+            );
+        }
         assert!(check_own_capabilities("").is_err());
+    }
+
+    #[test]
+    fn root_must_be_read_only() {
+        let info = |opts: &str| format!("22 1 0:21 / / {opts} - overlay overlay rw\n");
+        check_read_only_root(&info("ro,relatime")).unwrap();
+        assert_eq!(
+            check_read_only_root(&info("rw,relatime")).unwrap_err().code,
+            "runtime.not_read_only"
+        );
+        assert!(check_read_only_root("").is_err());
+        // The last mount on `/` counts.
+        let two = format!("{}{}", info("rw"), info("ro"));
+        check_read_only_root(&two).unwrap();
     }
 
     #[test]
@@ -275,6 +394,8 @@ mod tests {
         assert_eq!(action(libc::SIGCHLD), Action::Reap);
         assert_eq!(action(libc::SIGHUP), Action::Forward(libc::SIGHUP));
         assert_eq!(action(libc::SIGUSR1), Action::Forward(libc::SIGUSR1));
-        assert!(CONTROLLER_GRACE + PROXY_GRACE < Duration::from_secs(30));
+        // Worst case of the shutdown: both graces and both waits after SIGKILL.
+        let worst = CONTROLLER_GRACE + PROXY_GRACE + 2 * crate::supervisor::KILL_WAIT;
+        assert!(worst < Duration::from_secs(30));
     }
 }

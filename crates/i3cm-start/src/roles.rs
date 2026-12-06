@@ -12,7 +12,7 @@ pub fn started_by_pid1() -> Result<(), String> {
     match sys::parent_pid() {
         1 => Ok(()),
         p => Err(format!(
-            "this role is started by PID 1 only (parent is {p})"
+            "role.not_pid1: this role is started by PID 1 only (parent is {p})"
         )),
     }
 }
@@ -79,10 +79,12 @@ pub const IGNORED_SIGNALS: &[i32] = &[libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2
 
 /// Drops what is left and checks capabilities, `no_new_privs` and identity.
 pub fn drop_privileges(want: &Identity) -> Result<(), String> {
-    sys::drop_capabilities().map_err(|e| format!("cannot drop capabilities: {e}"))?;
-    sys::set_no_new_privs().map_err(|e| format!("cannot set no_new_privs: {e}"))?;
-    sys::privileges_dropped(sys::SETID_CAPS)?;
-    check_identity(want, sys::res_uid(), sys::res_gid(), &sys::groups())
+    let id = "runtime.privileges_not_dropped";
+    sys::drop_capabilities().map_err(|e| format!("{id}: cannot drop capabilities: {e}"))?;
+    sys::set_no_new_privs().map_err(|e| format!("{id}: cannot set no_new_privs: {e}"))?;
+    sys::privileges_dropped(sys::SETID_CAPS).map_err(|e| format!("{id}: {e}"))?;
+    let groups = sys::groups().map_err(|e| format!("{id}: groups: {e}"))?;
+    check_identity(want, sys::res_uid(), sys::res_gid(), &groups).map_err(|e| format!("{id}: {e}"))
 }
 
 /// Waits until `path` is a socket, checking every `every`.

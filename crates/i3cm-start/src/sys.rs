@@ -232,7 +232,7 @@ pub fn restrict_capabilities(keep: u64) -> io::Result<()> {
     let have = status_field("CapPrm")
         .as_deref()
         .and_then(parse_caps)
-        .unwrap_or(0);
+        .ok_or_else(|| io::Error::other("CapPrm is not readable"))?;
     let m = have & keep;
     let header = CapHeader {
         version: CAPABILITY_VERSION_3,
@@ -277,15 +277,19 @@ pub fn res_gid() -> (u32, u32, u32) {
 }
 
 /// Supplementary groups.
-pub fn groups() -> Vec<u32> {
+pub fn groups() -> io::Result<Vec<u32>> {
     let mut g = vec![0 as libc::gid_t; 256];
     // SAFETY: the buffer holds 256 entries.
     let n = unsafe { libc::getgroups(256, g.as_mut_ptr()) };
-    g.truncate(n.max(0) as usize);
-    g
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    g.truncate(n as usize);
+    Ok(g)
 }
 
-/// Sets `signals` to "ignore" (for roles that do not handle them yet).
+/// Sets `signals` to "ignore" (for roles that do not handle them yet). An ignored signal
+/// stays ignored across `exec`. Async-signal-safe.
 pub fn ignore_signals(signals: &[i32]) {
     for s in signals {
         // SAFETY: SIG_IGN is a valid disposition.

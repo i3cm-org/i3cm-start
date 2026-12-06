@@ -670,6 +670,15 @@ pub fn needs_terminal(c: &Command) -> bool {
     c.name == "confirm-cert" || (c.name == "invite" && c.options.contains_key("--print"))
 }
 
+/// Whether the arguments ask for the start of the container (a mode, a start option, or
+/// nothing), as opposed to a command.
+pub fn is_start_call(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        None | Some("solo") | Some("backend") => true,
+        Some(a) => a.starts_with("--") && a != "--help" && a != "--version",
+    }
+}
+
 /// The text of `help`.
 pub fn help_text(command: Option<&str>) -> String {
     if let Some(spec) = command.and_then(command_spec) {
@@ -861,6 +870,16 @@ mod tests {
         ] {
             assert!(parse(&a(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn start_calls() {
+        assert!(is_start_call(&[]));
+        assert!(is_start_call(&a("solo --developmnt")));
+        assert!(is_start_call(&a("--instance x")));
+        assert!(!is_start_call(&a("stauts")));
+        assert!(!is_start_call(&a("version --jsn")));
+        assert!(!is_start_call(&a("--help")));
     }
 
     #[test]
