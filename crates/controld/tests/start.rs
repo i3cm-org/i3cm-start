@@ -44,7 +44,15 @@ fn first_start_reaches_ready_and_a_rerun_changes_nothing() {
         assert!(w.state.ready);
         assert_eq!(w.release.as_deref(), Some("2026.12"));
         assert_eq!(w.installed, ["base-mail-1.4.0.tar.gz"]);
-        assert!(w.tokens.iter().all(|t| t.revoked), "start tokens revoked");
+        // The start token revoked itself; the newer token of another account in the tenant
+        // was left alone.
+        assert!(
+            w.tokens
+                .iter()
+                .all(|t| t.revoked == (t.account == common::admin_account("dev"))),
+            "{:?}",
+            w.tokens
+        );
         let names: Vec<_> = w.view.containers.iter().map(|c| c.name.clone()).collect();
         assert_eq!(
             names,

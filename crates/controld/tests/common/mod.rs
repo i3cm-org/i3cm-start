@@ -230,6 +230,36 @@ pub struct Token {
     pub id: String,
     pub tenant: String,
     pub revoked: bool,
+    /// The account (as the kernel's id).
+    pub account: String,
+    /// Creation time, as the kernel writes it.
+    pub created: String,
+}
+
+impl World {
+    /// A new token of `account` in `tenant`, created `n` seconds after the fixed time.
+    pub fn issue(&mut self, tenant: &str, account: &str) -> Token {
+        let n = self.tokens.len() + 1;
+        let t = Token {
+            token: format!("i3cm_start_token_{n}"),
+            id: format!("tok-{n}"),
+            tenant: tenant.to_string(),
+            revoked: false,
+            account: account.to_string(),
+            // With a fraction, as the kernel writes it.
+            created: format!(
+                "{}.{n:03}Z",
+                controld::files::format_time(now() + n as i64).trim_end_matches('Z')
+            ),
+        };
+        self.tokens.push(t.clone());
+        t
+    }
+}
+
+/// The account of the first person of a tenant in the fake kernel.
+pub fn admin_account(tenant: &str) -> String {
+    format!("acc-{tenant}-admin")
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +293,9 @@ pub struct World {
     pub version: Value,
     /// The kernel answers `/health` only while its container runs.
     pub kernel_up: bool,
+    /// `GET /v1/me` says `syncing` this many more times; `GET /v1/tokens` answers 503
+    /// meanwhile.
+    pub syncing: u32,
     /// One-shot exit codes by first argument (default 0).
     pub exit_by_cmd: BTreeMap<String, i64>,
     /// Names that are taken by objects of another instance.
@@ -437,14 +470,14 @@ fn run_one_shot(w: &mut World, role: Role, cmd: &[String], env: &[String]) -> (i
                     if !w.tenants.insert(m.to_string()) {
                         return (1, b"tenant exists\n".to_vec());
                     }
-                    let n = w.tokens.len() + 1;
-                    let t = Token {
-                        token: format!("i3cm_start_token_{n}"),
-                        id: format!("tok-{n}"),
-                        tenant: m.to_string(),
-                        revoked: false,
-                    };
-                    w.tokens.push(t.clone());
+                    let t = w.issue(m, &admin_account(m));
+                    // Another account of the tenant gets a newer token, and one is revoked:
+                    // the administrator sees both in the list.
+                    w.issue(m, "acc-other");
+                    let r = w.issue(m, &admin_account(m));
+                    for x in w.tokens.iter_mut().filter(|x| x.id == r.id) {
+                        x.revoked = true;
+                    }
                     let out = serde_json::to_string_pretty(&json!({
                         "tenant": m, "root_room": "r", "admin_account": "a",
                         "admin_group": "g", "token": t.token
@@ -456,14 +489,7 @@ fn run_one_shot(w: &mut World, role: Role, cmd: &[String], env: &[String]) -> (i
                     if !w.tenants.contains(*m) {
                         return (1, b"no tenant\n".to_vec());
                     }
-                    let n = w.tokens.len() + 1;
-                    let t = Token {
-                        token: format!("i3cm_start_token_{n}"),
-                        id: format!("tok-{n}"),
-                        tenant: m.to_string(),
-                        revoked: false,
-                    };
-                    w.tokens.push(t.clone());
+                    let t = w.issue(m, &admin_account(m));
                     (0, format!("{}\n", t.token).into_bytes())
                 }
                 ["module" | "worker", "install", path] => {
@@ -849,19 +875,46 @@ fn serve_kernel(world: Shared) -> String {
                     match (req.method.as_str(), req.target.as_str()) {
                         ("GET", "/health") => (200, b"ok".to_vec()),
                         ("GET", "/v1/me") => match live(&w) {
-                            Some(t) => ok(json!({"tenant": t.tenant, "login": "admin"})),
+                            Some(t) => {
+                                let syncing = w.syncing > 0;
+                                w.syncing = w.syncing.saturating_sub(1);
+                                ok(json!({"id": t.account, "_tenant":
+                                    {"id": "t", "name": t.tenant, "syncing": syncing}}))
+                            }
                             None => (401, br#"{"error_id":"auth.invalid"}"#.to_vec()),
                         },
+                        ("GET", "/v1/tokens") if w.syncing > 0 => {
+                            (503, br#"{"error_id":"tenant.syncing"}"#.to_vec())
+                        }
+                        // The first person is an administrator: the whole tenant, in the
+                        // kernel's form.
                         ("GET", "/v1/tokens") => match live(&w) {
-                            Some(t) => ok(json!([{"id": t.id, "account": "a", "label": null,
-                                "created_at": "2026-12-05T12:00:00Z", "expires_at": null,
-                                "revoked_at": null, "last_used": null, "kind": "session"}])),
+                            Some(me) => {
+                                let expires = controld::files::format_time(now() + 86_400);
+                                let list: Vec<Value> = w
+                                    .tokens
+                                    .iter()
+                                    .filter(|t| t.tenant == me.tenant)
+                                    .map(|t| {
+                                        json!({"id": t.id, "account": t.account, "label": null,
+                                        "createdAt": t.created, "expiresAt": expires,
+                                        "revokedAt": if t.revoked { json!(t.created) } else { Value::Null },
+                                        "lastUsed": null, "kind": "bearer"})
+                                    })
+                                    .collect();
+                                ok(Value::Array(list))
+                            }
                             None => (401, vec![]),
                         },
                         ("DELETE", p) if p.starts_with("/v1/tokens/") => {
                             let id = p.trim_start_matches("/v1/tokens/").to_string();
                             match live(&w) {
-                                Some(t) if t.id == id => {
+                                // An administrator may revoke any token of the tenant.
+                                Some(t)
+                                    if w.tokens
+                                        .iter()
+                                        .any(|x| x.id == id && x.tenant == t.tenant) =>
+                                {
                                     for x in w.tokens.iter_mut().filter(|x| x.id == id) {
                                         x.revoked = true;
                                     }
@@ -964,6 +1017,7 @@ impl Fakes {
             requests: vec![],
             tenants: BTreeSet::new(),
             tokens: vec![],
+            syncing: 0,
             installed: vec![],
             invites: 0,
             kernel_cli: vec![],

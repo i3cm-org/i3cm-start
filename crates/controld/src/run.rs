@@ -1210,13 +1210,13 @@ impl Ctl {
             }
         };
         let k = self.kernel();
-        if k.me(&token)? != TokenState::Valid {
+        if !k.me(&token)?.is_valid() {
             return Err(Stop::failed(
                 "tenant.token_refused",
                 "the kernel refuses the start token",
             ));
         }
-        let id = k.own_token_id(&token)?;
+        let id = k.own_token_id(&token, self.cfg.now())?;
         for t in issued.tokens.iter_mut().filter(|t| t.tenant == tenant) {
             t.token_id = id.clone();
         }
@@ -1234,18 +1234,34 @@ impl Ctl {
             let path = self.cfg.paths.secret(&t.file);
             if let Some(b) = read_optional(&path)? {
                 let token = String::from_utf8(b).unwrap_or_default();
-                if valid_token(&token) && k.me(&token)? == TokenState::Valid {
+                if valid_token(&token) && k.me(&token)?.is_valid() {
                     let id = if t.token_id.is_empty() {
-                        k.own_token_id(&token)?
+                        match k.own_token_id(&token, self.cfg.now()) {
+                            Ok(id) => Some(id),
+                            Err(e) if e.code() == "token.not_identified" => {
+                                // Nothing is revoked; the token expires within a day.
+                                self.cfg.out.notice(
+                                    "token.not_identified",
+                                    &format!(
+                                        "the start token of {} cannot be identified; it expires within a day",
+                                        t.tenant
+                                    ),
+                                );
+                                None
+                            }
+                            Err(e) => return Err(e),
+                        }
                     } else {
-                        t.token_id.clone()
+                        Some(t.token_id.clone())
                     };
-                    k.revoke_self(&token, &id)?;
-                    if k.me(&token)? != TokenState::Refused {
-                        return Err(Stop::failed(
-                            "token.not_revoked",
-                            format!("the start token of {} still works", t.tenant),
-                        ));
+                    if let Some(id) = id {
+                        k.revoke_self(&token, &id)?;
+                        if k.me(&token)? != TokenState::Refused {
+                            return Err(Stop::failed(
+                                "token.not_revoked",
+                                format!("the start token of {} still works", t.tenant),
+                            ));
+                        }
                     }
                 }
                 std::fs::remove_file(&path).map_err(|e| files::write_failed(&path, e))?;
