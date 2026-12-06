@@ -43,6 +43,9 @@ pub enum Cleanup {
 // in the list of state files) so that `op.json` never stays and `check` can show it.
 pub const LEFTOVER_FILE: &str = "backup-leftover.json";
 
+/// Exit code of an aborted backup.
+const EXIT_ABORTED: i32 = 10;
+
 /// Exit code of a missing prerequisite.
 const EXIT_PREREQUISITE: i32 = 3;
 
@@ -239,7 +242,7 @@ impl Ctl {
         write("dump", "running")?;
         let inputs = self.inputs();
         let labels = crate::runtime::basis_labels(&inputs.instance, &inputs.host);
-        let result = (|| {
+        let result: Result<Value, Stop> = (|| {
             self.proxy.volume_create(&volume, &labels)?;
             let backup_mount = vec![VolumeChoice {
                 source: volume.clone(),
@@ -322,7 +325,14 @@ impl Ctl {
                     Ok(_) => {}
                     Err(e2) => eprintln!("controller: backup cleanup: {}", e2.detail()),
                 }
-                Err(e)
+                // An aborted backup ends this call with 10, whatever stopped it.
+                // ASSUMPTION: the volume of an aborted backup is deleted at once (not by the
+                // next call): nothing without `complete` is left for a reader.
+                Err(Stop::failed_with(
+                    "backup.aborted",
+                    format!("{} ({})", e.detail(), e.code()),
+                    EXIT_ABORTED,
+                ))
             }
         }
     }

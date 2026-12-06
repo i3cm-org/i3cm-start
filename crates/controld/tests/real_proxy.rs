@@ -236,9 +236,10 @@ fn a_backup_is_written_checked_and_closed() {
     let a = backup();
     assert_eq!(
         (a.code, a.id.as_deref()),
-        (1, Some("backup.failed")),
+        (10, Some("backup.aborted")),
         "{a:?}"
     );
+    assert!(a.detail.contains("backup.failed"), "{a:?}");
     assert!(backups(&f).is_empty());
     assert!(proxy.latch().backup_open.is_none());
     assert!(!f.ctl("op.json").exists());
