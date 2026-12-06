@@ -753,19 +753,6 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         Ok(p) => p,
         Err(e) => return Ok(Answer::from_stop(&e)),
     };
-    // Another account than the person of the start needs the one-time approval at the admin
-    // socket of the proxy; the `exec` side gives it and calls again with `--approved` (the
-    // proxy checks the approval itself when the kernel-cli container is created).
-    if other && !req.has("--approved") {
-        let mut a = Answer::fail(
-            EXIT_PREREQUISITE,
-            "invite.not_allowed",
-            format!("{login} in {tenant} is not an account the proxy knows"),
-            "run the command with exec as the user of the container (0): it approves the account once",
-        );
-        a.data = json!({"tenant": tenant, "login": login, "approvable": true});
-        return Ok(a);
-    }
     let ttl = match req.value("--ttl") {
         None => None,
         Some(h) => match h.parse::<u32>() {
@@ -784,6 +771,30 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             }
         },
     };
+    // A stopped base set has no kernel to invite with.
+    if c.yaml().stopped {
+        return Ok(Answer::fail(
+            EXIT_PREREQUISITE,
+            "instance.stopped",
+            "the base set is stopped",
+            "i3cm-start start-all",
+        ));
+    }
+    // Every check above runs before an approval is asked for, so no approval is left behind
+    // by a call that fails anyway.
+    // Another account than the person of the start needs the one-time approval at the admin
+    // socket of the proxy; the `exec` side gives it and calls again with `--approved` (the
+    // proxy checks the approval itself when the kernel-cli container is created).
+    if other && !req.has("--approved") {
+        let mut a = Answer::fail(
+            EXIT_PREREQUISITE,
+            "invite.not_allowed",
+            format!("{login} in {tenant} is not an account the proxy knows"),
+            "run the command with exec as the user of the container (0): it approves the account once",
+        );
+        a.data = json!({"tenant": tenant, "login": login, "approvable": true});
+        return Ok(a);
+    }
     // An older invitation can only exist if its file was there; its latest expiry is the
     // time of that file plus the longest validity.
     // ASSUMPTION: the validity of the older invitation is not recorded; the longest one
@@ -1042,6 +1053,17 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             "sign the package and publish it in a list of one's own (add-cert, confirm-cert)",
         ));
     }
+    // ASSUMPTION: a development package is installed only while the base set runs (after
+    // stop-all the kernel is not restarted by this command).
+    if c.yaml().stopped {
+        drop_incoming(c);
+        return Ok(Answer::fail(
+            EXIT_PREREQUISITE,
+            "instance.stopped",
+            "the base set is stopped",
+            "i3cm-start start-all, then dev-install again",
+        ));
+    }
     let path = c.cfg.paths.ctl_file("dev-installed.json");
     let installed = crate::certs::DevInstalled::read(&path)?;
     let data = |size: Value, unchanged: bool| {
@@ -1063,17 +1085,6 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     }
     if req.has("--check") {
         return Ok(Answer::ok("", data(Value::Null, false)));
-    }
-    // ASSUMPTION: a development package is installed only while the base set runs (after
-    // stop-all the kernel is not restarted by this command).
-    if c.yaml().stopped {
-        drop_incoming(c);
-        return Ok(Answer::fail(
-            EXIT_PREREQUISITE,
-            "instance.stopped",
-            "the base set is stopped",
-            "i3cm-start start-all, then dev-install again",
-        ));
     }
     let content =
         crate::certs::take_incoming(&c.cfg.paths, &incoming, policy::archive::MAX_PACKAGE_FILE)?;

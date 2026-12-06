@@ -386,7 +386,11 @@ fn a_development_package_is_installed_once() {
     let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
     let line = log
         .lines()
-        .find(|l| l.contains("\"dev-install\"") && l.contains("\"size\""))
+        .find(|l| {
+            l.contains("\"dev-install\"")
+                && l.contains("\"size\"")
+                && l.contains(&controld::files::sha256_hex(DEV_PKG))
+        })
         .unwrap_or_else(|| panic!("{log}"));
     assert!(line.contains("acme-tool") && line.contains(&controld::files::sha256_hex(DEV_PKG)));
 }
@@ -599,4 +603,49 @@ fn reset_state_changes_nothing_when_ctl_cannot_be_renamed() {
     assert!(proxy.latch().ready);
     assert!(f.ctl("start.yaml").exists());
     assert!(shared.halt().is_none());
+}
+
+#[test]
+fn a_call_that_fails_anyway_leaves_no_approval() {
+    let (f, shared, _) = started("no-approval-left");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, DEV_PKG);
+    // invite for another account with an invalid --ttl: refused before the approval.
+    for ttl in ["999", "0", "x"] {
+        let mut r = req("invite", &[("--tenant", "dev"), ("--ttl", ttl)]);
+        r.positional = vec!["bob".into()];
+        let a = controld::hostcmd::run(&h, &r);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (2, Some("call.invalid")),
+            "{ttl}: {a:?}"
+        );
+    }
+    let mut r = req(
+        "invite",
+        &[("--tenant", "dev"), ("--print", ""), ("--json", "")],
+    );
+    r.positional = vec!["bob".into()];
+    assert_eq!(controld::hostcmd::run(&h, &r).code, 2);
+    assert!(h.admin_calls.borrow().is_empty());
+    assert!(proxy.latch().invite_once.is_empty());
+    // A stopped base set: neither invite nor dev-install asks for an approval.
+    assert_eq!(shared.handle(req("stop-all", &[])).code, 0);
+    let mut r = req("invite", &[("--tenant", "dev")]);
+    r.positional = vec!["bob".into()];
+    let a = controld::hostcmd::run(&h, &r);
+    assert_eq!(a.id.as_deref(), Some("instance.stopped"), "{a:?}");
+    let a = controld::hostcmd::run(&h, &dev("acme-tool-1.0.0.tar.gz"));
+    assert_eq!(a.id.as_deref(), Some("instance.stopped"), "{a:?}");
+    assert!(!h
+        .admin_calls
+        .borrow()
+        .iter()
+        .any(|c| c == "/admin/invite" || c == "/admin/dev-install"));
+    assert!(proxy.latch().invite_once.is_empty());
+    assert!(proxy.latch().dev_packages.is_empty());
+    // stdin was not read: nothing was handed over.
+    assert!(std::fs::read_dir(f.ctl("incoming"))
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true));
 }

@@ -298,7 +298,13 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
             "choose a name outside the prefixes of i3cm-org and of the own lists",
         );
     }
-    // 2. The package, from stdin.
+    // 2. The controller's own checks (development, base set running) before stdin is read
+    //    and before anything is approved.
+    let a = host.controller(&with_option(req, "--check", ""));
+    if a.code != 0 {
+        return a;
+    }
+    // 3. The package, from stdin.
     let (incoming, sha) = match host.stdin_to_incoming(&file, policy::archive::MAX_PACKAGE_FILE) {
         Ok(f) => f,
         Err(a) => return *a,
@@ -306,12 +312,12 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
     let mut ctl = req.clone();
     ctl.options.insert("--sha256".into(), vec![sha.clone()]);
     ctl.options.insert("--package-file".into(), vec![incoming]);
-    // 3. The same package again changes nothing.
+    // 4. The same package again changes nothing.
     let a = host.controller(&with_option(&ctl, "--check", ""));
     if a.code != 0 || a.data["unchanged"] == true {
         return a;
     }
-    // 4. The proxy approves exactly this file once.
+    // 5. The proxy approves exactly this file once.
     let body = serde_json::to_vec(&json!({ "file": file, "sha256": sha })).expect("JSON");
     match host.admin("POST", "/admin/dev-install", &body) {
         Ok((200, _)) => host.controller(&ctl),
