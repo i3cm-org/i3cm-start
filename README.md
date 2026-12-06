@@ -181,8 +181,11 @@ P-256), an OpenSSL signature and a signature object written by the real `cosign`
 The image is built from `Containerfile` (`FROM scratch`, one static musl binary for
 `linux/amd64` and `linux/arm64`; the build command is at its top). The trust anchors
 `root.json`, `registries` and `wasm-keys` live in `trust/` and are pinned in
-`trust/SHA256SUMS`; until a real root is pinned there, the image build stops on purpose. A
-local `cargo build` needs no musl target.
+`trust/SHA256SUMS`; until a real root is pinned there, the image build stops on purpose.
+`tools/check-anchors.sh` checks each anchor against its line and against a build argument
+that a release takes from a second source, and `tools/test-check-anchors.sh` holds its cases.
+The CI job `image-test` builds the image twice with throwaway test anchors in a copy of the
+context and never publishes it. A local `cargo build` needs no musl target.
 
 ## License
 
