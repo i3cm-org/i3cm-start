@@ -1,10 +1,13 @@
 //! The commands the controller serves on the command socket.
 //!
-//! Reading commands (`status`, `check`, `catalog`, `list-certs`) read the state files and ask
-//! the proxy; they never wait for the start. Changing commands (`stop-all`, `start-all`,
-//! `invite`, `repair`) take the operation lock of the controller: while the start or another
-//! operation runs they end with exit 10 (start) or 5 (busy), and each writes one line to
-//! `ctl/log/host-actions.jsonl`.
+//! The order of the checks for every command: a named case (the controller rests after a
+//! halt) answers exit 4 with its code, except `status --json` (0, the case is in the
+//! data); while the start runs, `status` answers 10 with its full output and every other
+//! command 5 (`start.in_stage`); while a multi-step operation runs, `status` answers 10,
+//! the same command continues it and other changing commands answer 5. Reading commands
+//! (`status`, `check`, `catalog`, `list-certs`) read the state files and ask the proxy.
+//! Changing commands (`stop-all`, `start-all`, `invite`, `repair`) take the operation lock
+//! of the controller and write one line to `ctl/log/host-actions.jsonl`.
 
 use crate::basis::Member;
 use crate::config::Config;
@@ -31,12 +34,13 @@ pub const SERVED: [&str; 8] = [
     "repair",
 ];
 
-/// Exit code of a busy controller.
+/// The commands that change something.
+pub const CHANGING: [&str; 4] = ["stop-all", "start-all", "invite", "repair"];
+
+/// Exit code of a busy controller (also while the start runs).
 pub const EXIT_BUSY: i32 = 5;
 /// Exit code while the start is still running.
 pub const EXIT_IN_STAGE: i32 = 10;
-/// Exit code of a refusal.
-pub const EXIT_REFUSED: i32 = 7;
 /// Exit code of a missing confirmation.
 pub const EXIT_CONFIRMATION: i32 = 8;
 /// Exit code of a missing prerequisite.
@@ -55,6 +59,8 @@ pub struct Shared {
     pub ctl: Arc<Mutex<Ctl>>,
     /// The start reached "ready" in this process.
     pub ready: Arc<AtomicBool>,
+    /// The named case the controller rests in, if any.
+    pub halted: Arc<Mutex<Option<Stop>>>,
 }
 
 fn data_err(e: Stop) -> Answer {
@@ -62,9 +68,111 @@ fn data_err(e: Stop) -> Answer {
 }
 
 impl Shared {
+    /// What the handler shares with a controller that has not reached "ready" yet.
+    pub fn new(cfg: Config, ctl: Arc<Mutex<Ctl>>, ready: Arc<AtomicBool>) -> Shared {
+        Shared {
+            cfg,
+            ctl,
+            ready,
+            halted: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The named case the controller rests in.
+    pub fn halt(&self) -> Option<Stop> {
+        self.halted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Handles one command.
     pub fn handle(&self, req: CommandRequest) -> Answer {
-        let r = match req.command.as_str() {
+        let name = req.command.as_str();
+        if !SERVED.contains(&name) {
+            return Answer::fail(
+                1,
+                "command.not_implemented",
+                format!("{name}: not implemented yet"),
+                "use a later release of i3cm-start",
+            );
+        }
+        let status = name == "status";
+        // 1. A named case.
+        if let Some(h) = self.halt() {
+            if status {
+                let mut a = self.status(&req).unwrap_or_else(data_err);
+                a.data["halted"] =
+                    json!({"code": h.code(), "detail": h.detail(), "next": h.next()});
+                a.text.push_str(&format!(
+                    "{:<12} {}: {}; next: {}\n",
+                    "halted",
+                    h.code(),
+                    h.detail(),
+                    h.next()
+                ));
+                if !req.has("--json") {
+                    a.code = crate::stop::EXIT_STOPPED;
+                    a.id = Some(h.code().into());
+                    a.detail = h.detail().into();
+                    a.next = h.next().into();
+                }
+                return a;
+            }
+            return self.refused(&req, Answer::from_stop(&h));
+        }
+        // 2. The start still runs.
+        if !self.ready.load(Ordering::SeqCst) {
+            let (detail, next) = (
+                "the start of the instance is still running",
+                "wait for `i3cm-start: ready` in the log, then try again",
+            );
+            if status {
+                let mut a = self.status(&req).unwrap_or_else(data_err);
+                if a.code == 0 {
+                    a.code = EXIT_IN_STAGE;
+                    a.id = Some("start.in_stage".into());
+                    a.detail = detail.into();
+                    a.next = next.into();
+                }
+                return a;
+            }
+            return self.refused(
+                &req,
+                Answer::fail(EXIT_BUSY, "start.in_stage", detail, next),
+            );
+        }
+        // 3. A multi-step operation.
+        let op = Operation::read(&self.cfg.paths.ctl_file("op.json"));
+        let op = match op {
+            Ok(op) => op,
+            Err(e) => return data_err(e),
+        };
+        if let Some(op) = &op {
+            if status {
+                let mut a = self.status(&req).unwrap_or_else(data_err);
+                if a.code == 0 {
+                    a.code = EXIT_IN_STAGE;
+                    a.id = Some("operation.running".into());
+                    a.detail = format!("the operation {} is open at {}", op.op, op.step);
+                    a.next = format!("run the same command again to continue {}", op.op);
+                }
+                return a;
+            }
+            let same = op.op == name;
+            if CHANGING.contains(&name) && !same {
+                return self.refused(
+                    &req,
+                    Answer::fail(
+                        EXIT_BUSY,
+                        "ctl.busy",
+                        format!("the operation {} is open", op.op),
+                        format!("finish it with i3cm-start {}", op.op),
+                    ),
+                );
+            }
+        }
+        let r = match name {
             "status" => self.status(&req),
             "check" => self.check(),
             "catalog" => self.catalog(),
@@ -73,14 +181,17 @@ impl Shared {
             "start-all" => self.changing(&req, |c, _| start_all(c)),
             "invite" => self.changing(&req, invite),
             "repair" => self.changing(&req, repair),
-            other => Ok(Answer::fail(
-                1,
-                "command.not_implemented",
-                format!("{other}: not implemented yet"),
-                "use a later release of i3cm-start",
-            )),
+            _ => unreachable!("served"),
         };
         r.unwrap_or_else(data_err)
+    }
+
+    /// A changing command that was refused before it ran: logged, then answered.
+    fn refused(&self, req: &CommandRequest, a: Answer) -> Answer {
+        if CHANGING.contains(&req.command.as_str()) {
+            log_action(&self.cfg, req, &a);
+        }
+        a
     }
 
     fn changing(
@@ -90,32 +201,20 @@ impl Shared {
     ) -> Result<Answer, Stop> {
         let mut guard = match self.ctl.try_lock() {
             Ok(g) => g,
-            Err(_) => {
-                return Ok(if self.ready.load(Ordering::SeqCst) {
+            // A panic in an earlier holder leaves the state as files; the lock is taken.
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Ok(self.refused(
+                    req,
                     Answer::fail(
                         EXIT_BUSY,
                         "ctl.busy",
                         "another operation runs",
                         "try again in a moment",
-                    )
-                } else {
-                    Answer::fail(
-                        EXIT_IN_STAGE,
-                        "start.in_stage",
-                        "the start of the instance is still running",
-                        "wait for `i3cm-start: ready` in the log, then try again",
-                    )
-                })
+                    ),
+                ))
             }
         };
-        if !self.ready.load(Ordering::SeqCst) {
-            return Ok(Answer::fail(
-                EXIT_IN_STAGE,
-                "start.in_stage",
-                "the instance is not ready yet",
-                "wait for `i3cm-start: ready` in the log, then try again",
-            ));
-        }
         let a = f(&mut guard, req).unwrap_or_else(|e| Answer::from_stop(&e));
         log_action(&self.cfg, req, &a);
         Ok(a)
@@ -517,6 +616,14 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             format!("invite into the working tenant: i3cm-start invite --tenant {start_tenant}"),
         ));
     }
+    if req.has("--print") && req.has("--json") {
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "--print gives the link as text only, not with --json",
+            "i3cm-start invite --print",
+        ));
+    }
     let tenant = req.value("--tenant").unwrap_or(&start_tenant).to_string();
     let login = req
         .positional
@@ -527,7 +634,7 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         // ASSUMPTION: other accounts need the one-time approval at the admin socket of the
         // proxy, which this build does not use; the command refuses them.
         return Ok(Answer::fail(
-            EXIT_REFUSED,
+            EXIT_PREREQUISITE,
             "invite.not_allowed",
             format!("this build invites only {start_login} in {start_tenant}"),
             format!("i3cm-start invite --tenant {start_tenant}"),

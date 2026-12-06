@@ -16,11 +16,11 @@ fn shared(f: &Fakes, start: bool) -> Shared {
     if start {
         c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     }
-    Shared {
-        cfg: f.config(),
-        ctl: Arc::new(Mutex::new(c)),
-        ready: Arc::new(AtomicBool::new(ready)),
-    }
+    Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(ready)),
+    )
 }
 
 fn cmd(name: &str, positional: &[&str], options: &[(&str, &str)]) -> CommandRequest {
@@ -163,7 +163,10 @@ fn invite_issues_a_new_link_and_prints_it_only_on_request() {
         .last()
         .unwrap()
         .ends_with(&["--ttl".to_string(), "24".to_string()]));
-    assert_eq!(run(&s, "invite", &["someone"], &[]).code, 7);
+    let a = run(&s, "invite", &["someone"], &[]);
+    assert_eq!((a.code, a.id.as_deref()), (3, Some("invite.not_allowed")));
+    let a = run(&s, "invite", &[], &[("--print", ""), ("--json", "")]);
+    assert_eq!((a.code, a.id.as_deref()), (2, Some("call.invalid")));
     assert_eq!(run(&s, "invite", &[], &[("--ttl", "73")]).code, 2);
     assert_eq!(run(&s, "invite", &[], &[("--operator", "")]).code, 3);
 }
@@ -270,18 +273,43 @@ fn a_failed_repair_is_continued_by_the_same_command_and_by_a_restart() {
 }
 
 #[test]
-fn changing_commands_wait_for_the_start_and_unknown_ones_are_not_implemented() {
+fn exit_codes_while_the_start_runs_and_unknown_ones_are_not_implemented() {
     let f = Fakes::new("cmd-stage");
     let s = shared(&f, false);
-    assert_eq!(run(&s, "stop-all", &[], &[]).code, 10);
-    // While the start holds the operation lock.
-    let guard = s.ctl.lock().unwrap();
-    assert_eq!(run(&s, "repair", &[], &[]).code, 10);
+    // While the start runs: status 10 with its output, every other command 5.
+    let a = run(&s, "status", &[], &[("--json", "")]);
+    assert_eq!((a.code, a.id.as_deref()), (10, Some("start.in_stage")));
+    assert!(a.data.get("stage").is_some(), "{a:?}");
+    for c in [
+        "stop-all",
+        "repair",
+        "check",
+        "catalog",
+        "list-certs",
+        "invite",
+    ] {
+        let a = run(&s, c, &[], &[]);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (5, Some("start.in_stage")),
+            "{c}"
+        );
+    }
+    // After ready, while another holder has the operation lock.
     s.ready.store(true, Ordering::SeqCst);
-    assert_eq!(run(&s, "repair", &[], &[]).code, 5);
+    let guard = s.ctl.lock().unwrap();
+    assert_eq!(run(&s, "repair", &[], &[]).id.as_deref(), Some("ctl.busy"));
     drop(guard);
-    // Reading commands do not need the start.
-    assert_eq!(run(&s, "status", &[], &[]).code, 0);
+    // An open operation: status 10, other changing commands 5.
+    std::fs::create_dir_all(f.dir.join("state/ctl")).unwrap();
+    std::fs::write(
+        f.ctl("op.json"),
+        r#"{"format":1,"op":"repair","step":"i3cm-basis-ui","state":"running","started":"t","params":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(run(&s, "status", &[], &[]).code, 10);
+    assert_eq!(run(&s, "stop-all", &[], &[]).code, 5);
+    std::fs::remove_file(f.ctl("op.json")).unwrap();
     let a = run(&s, "backup", &[], &[]);
     assert_eq!(
         (a.code, a.id.as_deref()),

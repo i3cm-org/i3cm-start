@@ -734,8 +734,10 @@ impl Ctl {
                     ))
                 }
             },
+            // Nothing was changed, and the remedy can come from outside (a new release in the
+            // list): a missing prerequisite, checked again with the next fetch of the list.
             None => choose_release(&view, &self.cfg.version).ok_or_else(|| {
-                Stop::halt(
+                Stop::waiting(
                     "start.no_release",
                     format!(
                         "the list names no release for i3cm-start {}",

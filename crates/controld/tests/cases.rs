@@ -16,6 +16,18 @@ fn ready(f: &Fakes) {
 }
 
 #[test]
+fn a_command_socket_that_cannot_be_bound_ends_the_controller() {
+    let f = Fakes::new("ctlsock");
+    let dir = f.config().paths.ctl_socket_dir();
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(controld::main(f.config()), 4);
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.starts_with("i3cm-start: halted ctl.socket ")));
+}
+
+#[test]
 fn changed_arguments_halt_and_the_controller_ends_with_exit_4() {
     let f = Fakes::new("differ");
     ready(&f);
@@ -25,11 +37,40 @@ fn changed_arguments_halt_and_the_controller_ends_with_exit_4() {
     let e = run(&f).unwrap_err();
     assert_eq!(e.code(), "start.args_differ");
     assert!(e.detail().contains("port"), "{e}");
-    assert_eq!(controld::main(f.config()), 4);
+    // The controller does not end: it rests and keeps serving the command socket.
+    let shared = controld::drive(&f.config()).unwrap_or_else(|c| panic!("ended with {c}"));
     assert!(f
         .lines()
         .iter()
         .any(|l| l.starts_with("i3cm-start: halted start.args_differ ")));
+    let sock = f.config().paths.ctl_socket();
+    let call = |name: &str, json: bool| {
+        let mut options = std::collections::BTreeMap::new();
+        if json {
+            options.insert("--json".to_string(), vec![String::new()]);
+        }
+        let req = controld::ctlsock::CommandRequest {
+            command: name.into(),
+            positional: vec![],
+            options,
+        };
+        controld::ctlsock::call(&sock, &req, std::time::Duration::from_secs(10)).unwrap()
+    };
+    let a = call("status", false);
+    assert_eq!((a.code, a.id.as_deref()), (4, Some("start.args_differ")));
+    assert!(a.text.contains("halted"), "{}", a.text);
+    let a = call("status", true);
+    assert_eq!(a.code, 0);
+    assert_eq!(a.data["halted"]["code"], "start.args_differ");
+    for c in ["stop-all", "check", "invite"] {
+        let a = call(c, false);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (4, Some("start.args_differ")),
+            "{c}"
+        );
+    }
+    shared.ctl.lock().unwrap().release_lock();
     // --avoid-subnet does not count, and a start without a profile continues.
     let mut a = start_args(Some("solo"));
     a["avoidSubnets"] = serde_json::json!(["10.10.0.0/16"]);
@@ -144,7 +185,7 @@ fn an_old_runtime_is_a_missing_prerequisite() {
 }
 
 #[test]
-fn no_admissible_release_halts() {
+fn no_admissible_release_is_a_missing_prerequisite() {
     let mut files = org_files();
     files.insert(
         "releases/2026.12.json".into(),
@@ -153,6 +194,7 @@ fn no_admissible_release_halts() {
     let f = Fakes::with_files("norelease", files);
     let e = run(&f).unwrap_err();
     assert_eq!(e.code(), "start.no_release");
+    assert_eq!(e.exit_code(), 3, "waiting, not a halt");
     let log = StageLog::read(&f.ctl("stage.json")).unwrap();
     assert!(log.done("S0") && !log.done("S1"));
     assert_eq!(
@@ -162,7 +204,7 @@ fn no_admissible_release_halts() {
             .unwrap()
             .result
             .as_deref(),
-        Some("halted")
+        Some("failed")
     );
 }
 

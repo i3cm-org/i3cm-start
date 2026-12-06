@@ -1,5 +1,5 @@
-//! Why a run does not go on: a named case (the controller ends with exit 4 and PID 1 stops
-//! it until a person decides), a missing prerequisite (retried every 60 seconds), or a
+//! Why a run does not go on: a named case (the controller rests and commands answer exit 4
+//! until a person decides), a missing prerequisite (retried every 60 seconds), or a
 //! failure of a stage (retried later; the same run continues where it stood).
 
 /// Exit code of a named case.

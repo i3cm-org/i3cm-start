@@ -51,27 +51,39 @@ pub fn report(out: &out::Out, e: &Stop) -> bool {
 
 /// The controller process: serves the command socket, runs the start until "ready"
 /// (retrying missing prerequisites and failed stages every minute), then reconciles the base
-/// set every five minutes. A named case ends it with exit 4. Returns the exit code.
+/// set every five minutes. A named case makes it rest while it keeps serving the command
+/// socket; only a command socket that cannot be bound ends it, with exit 4.
 pub fn main(cfg: Config) -> i32 {
+    match drive(&cfg) {
+        Ok(_) => loop {
+            // After a named case the controller does not end: it rests (no stage, no
+            // reconcile) until the container is restarted.
+            std::thread::park();
+        },
+        Err(code) => code,
+    }
+}
+
+/// Serves the command socket and runs the controller until a named case: then the case is
+/// stored where the command handler finds it and the handler is returned (the socket keeps
+/// being served). `Err(4)` if the command socket cannot be bound.
+pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     let out = cfg.out.clone();
     let times = cfg.times.clone();
     let ctl = Arc::new(Mutex::new(run::Ctl::new(cfg.clone())));
     let ready = Arc::new(AtomicBool::new(false));
-    let shared = commands::Shared {
-        cfg: cfg.clone(),
-        ctl: ctl.clone(),
-        ready: ready.clone(),
-    };
+    let shared = commands::Shared::new(cfg.clone(), ctl.clone(), ready.clone());
+    let served = shared.clone();
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
     // Only the controller's own user: the `exec` side takes it before it connects.
-    if let Err(e) = ctlsock::serve(&cfg.paths.ctl_socket(), vec![me], move |r| shared.handle(r)) {
-        // Without the command socket no person could reach the controller: the directory
-        // PID 1 prepares for it does not have the documented owner or mode.
+    if let Err(e) = ctlsock::serve(&cfg.paths.ctl_socket(), vec![me], move |r| served.handle(r)) {
+        // Without the command socket no person could reach the controller: the one named
+        // case in which it ends (PID 1 records it).
         let stop = Stop::halt(
-            "state.bad_permissions",
+            "ctl.socket",
             format!(
                 "cannot bind the command socket {}: {e}",
                 cfg.paths.ctl_socket().display()
@@ -79,16 +91,19 @@ pub fn main(cfg: Config) -> i32 {
             "restore owner 10001 and mode 0700 of the directory of the command socket",
         );
         report(&out, &stop);
-        return stop::EXIT_STOPPED;
+        return Err(stop::EXIT_STOPPED);
     }
+    let rest = |e: Stop| {
+        *shared.halted.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+        Ok(shared.clone())
+    };
     loop {
         let r = lock(&ctl).run();
         match r {
             Ok(_) => break,
             Err(e) => {
                 if report(&out, &e) {
-                    lock(&ctl).release_lock();
-                    return stop::EXIT_STOPPED;
+                    return rest(e);
                 }
                 std::thread::sleep(times.retry);
             }
@@ -100,8 +115,7 @@ pub fn main(cfg: Config) -> i32 {
         let r = lock(&ctl).reconcile();
         if let Err(e) = r {
             if report(&out, &e) {
-                lock(&ctl).release_lock();
-                return stop::EXIT_STOPPED;
+                return rest(e);
             }
         }
     }
