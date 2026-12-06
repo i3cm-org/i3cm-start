@@ -18,6 +18,8 @@
 
 **This repository** is how you start i3cm: the i3cm-start container, the signed list it trusts, and the start prompts for agents.
 
+**Documentation** for operators and developers of `i3cm-start` is in [docs/](docs/README.md): architecture, commands, named cases, the proxy interface, the format of the signed list, and the decisions behind them.
+
 > **Not yet:** the one-line command above comes with a later release. Today an instance is
 > started with the command under "Quickstart" below, with `--development`.
 
@@ -216,20 +218,23 @@ available. Until then, go by the table above.
 
 All as `podman exec i3cm-start i3cm-start <command>` (or `docker exec …`). Every command
 takes `--json`, except together with `--print`. `help` also lists commands this release
-does not have yet; they answer `command.not_implemented`.
+does not have yet; they answer `command.not_implemented`. All commands, their switches and
+the named cases are in [docs/operator/](docs/operator/README.md).
 
 | Command | What it does |
 |---|---|
-| `status`, `check`, `version` | state, what is missing on the host, versions of the release of the running instance |
+| `status`, `check`, `version` | state (with the chosen release), what is missing on the host, the version of this program |
 | `catalog` | what can be had from the signed list: name, version and short text of each entry, whether it is part of the release, and the size of images |
-| `invite --print [--tenant <name>]` (with `exec -it`) | a new sign-in link for the first person, on your terminal; without `--print` only the path of its file. For other accounts: not yet available |
+| `invite --print [--tenant <name>]` (with `exec -it`) | a new sign-in link for the first person, on your terminal; without `--print` only the path of its file. For another account: `invite <login> --tenant <name>` |
 | `stop-all`, `start-all` | stop and start the whole instance; data stays |
-| `repair [--confirm]` | show what differs from the release in the base containers; with `--confirm` create them anew |
-| `list-certs` | the signed lists this instance trusts |
-| `backup` (not yet available) | a checked backup into a new volume; it holds the instance's secrets |
+| `repair [--confirm]` | show what differs from the release in the base containers; with `--confirm` create them anew, after checking all of them first |
+| `list-certs` | the signed lists this instance trusts or has noted |
+| `backup` | a checked backup into a new volume; it holds all data of the instance, unencrypted. Restoring it is not yet available |
 | `upgrade <release> --confirm` (not yet available) | move kernel and database to another release of the list, after a backup, by a person at the machine |
-| `dev-install <name>-<version>.tar.gz` (not yet available) | development instance only: install a module package you built; the package comes on stdin |
-| `add-cert`, `confirm-cert`, `remove-cert` (not yet available) | trust a signed list of your own, or stop trusting it |
+| `dev-install <name>-<version>.tar.gz` | development instance only: install a module package you built; the package comes on stdin |
+| `add-cert`, `confirm-cert`, `remove-cert` | trust a signed list of your own, or stop trusting it |
+| `reset-state --confirm`, `reset-state --abort` | begin again without data, in the cases that name it; or undo a begun reset |
+| `trust-reset --list <name> --confirm` | let the proxy forget the version of one list (the way out of `trust.stale`) |
 
 Exit codes are the same for all commands:
 
@@ -287,15 +292,15 @@ an object with a type and a history from the first line.
 ## Building
 
 The source is a Cargo workspace with seven crates so far: `i3cm-start` (`crates/i3cm-start`), the
-one program of the image (PID 1, the starter, the roles `proxyd` and `controld`, and the
-commands); `controld` (`crates/controld`), the controller that brings the instance up in
+one program of the image (PID 1, the roles `proxyd` and `controld`, and the commands; the
+starter is not yet available); `controld` (`crates/controld`), the controller that brings the instance up in
 stages and serves the commands; `policy`
 (`crates/policy`), the rules the socket proxy applies to every runtime call; `trustcheck`
 (`crates/trustcheck`), the offline verification of signed lists (no network, no TLS); `proxyd`
-(`crates/proxyd`), the socket proxy itself (standard library only, Unix sockets); `tuf`
+(`crates/proxyd`), the socket proxy itself (Unix sockets and threads, no async runtime, no TLS); `tuf`
 (`crates/tuf`), the controller's TUF client; and `cosign` (`crates/cosign`), the check of image
 signatures made with a fixed key. The HTTPS transports of the last two sit behind the feature
-`https`. With a current Rust toolchain: `cargo build`, `cargo test --all-features`, `cargo
+`https`. With Rust 1.99 or newer: `cargo build`, `cargo test --all-features`, `cargo
 clippy --all-features -- -D warnings` and `cargo fmt --check`. Besides their own signing
 helpers, the tests check against independent vectors: RFC 8032 and Wycheproof (ed25519, ECDSA
 P-256), an OpenSSL signature and a signature object written by the real `cosign` tool.
