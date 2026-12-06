@@ -2,9 +2,12 @@
 //! desired state of the own host, the catalog of a source with the version of its list, the
 //! state of installations, the report, and the bridge for drone tokens.
 //!
-//! Every writing call carries an `Idempotency-Key`, except the bridge: its answer is a
-//! secret that the kernel keeps in no store, and a repeated call is the documented retry
-//! (the kernel replaces the provisional token).
+//! Writing calls carry an `Idempotency-Key` that belongs to the intent, not to the content:
+//! the caller creates an [`Intent`] once (random), keeps it with the intent (in `op.json` or
+//! for the pass) and passes it again only when it repeats the same intent after an answer
+//! that did not arrive. A new intent gets a new key, even with the same body. The lock, the
+//! bridge and its acknowledgement carry no key: the lock is extended by repeating it, and
+//! the bridge's answer is a secret that the kernel keeps in no store.
 //!
 //! This build stage does not call these routes yet (the kernel of the development instance
 //! does not have them); they are here, with their types, for the next one.
@@ -54,19 +57,24 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-/// The idempotency key of a writing call: derived from method, path and body, so that a
-/// repetition of the same call carries the same key and a changed call a new one.
-// ASSUMPTION: a content-derived key (32 hex digits of SHA-256 over method, path and body);
-// the specification asks for a key on every writing call but does not say how it is formed.
-pub fn idempotency_key(method: &str, path: &str, body: &[u8]) -> String {
-    let mut b = Vec::with_capacity(body.len() + path.len() + 16);
-    b.extend_from_slice(b"i3cm-start\n");
-    b.extend_from_slice(method.as_bytes());
-    b.push(b'\n');
-    b.extend_from_slice(path.as_bytes());
-    b.push(b'\n');
-    b.extend_from_slice(body);
-    crate::files::sha256_hex(&b)[..32].to_string()
+/// The idempotency key of one intent: 32 random hex digits, created once and reused only for
+/// a retry of the same intent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Intent(String);
+
+impl Intent {
+    /// A new intent.
+    pub fn new() -> Result<Intent, ApiError> {
+        crate::files::random_hex(32)
+            .map(Intent)
+            .map_err(|e| ApiError::Transport(Stop::failed("random.unavailable", e.to_string())))
+    }
+
+    /// The key as it goes into the header.
+    pub fn key(&self) -> &str {
+        &self.0
+    }
 }
 
 fn refused(r: &Response) -> ApiError {
@@ -519,11 +527,11 @@ impl Operator {
         method: &str,
         path: &str,
         body: &[u8],
-        idempotent: bool,
+        intent: Option<&Intent>,
     ) -> Result<Response, ApiError> {
         let mut headers = Vec::new();
-        if idempotent {
-            headers.push(("Idempotency-Key", idempotency_key(method, path, body)));
+        if let Some(i) = intent {
+            headers.push(("Idempotency-Key", i.key().to_string()));
         }
         let r = self
             .kernel
@@ -540,10 +548,11 @@ impl Operator {
         trustcheck::strict::from_slice(&r.body).map_err(ApiError::Invalid)
     }
 
-    /// `PUT /v1/operator/hosts/me/lock`: take or extend the lock (5 minutes).
-    /// `host.locked` (409) names the holder in `params.holder`.
+    /// `PUT /v1/operator/hosts/me/lock`: take or extend the lock (5 minutes), without a key
+    /// (a stored answer would extend nothing). `host.locked` (409) names the holder in
+    /// `params.holder`.
     pub fn lock(&self) -> Result<LockHeld, ApiError> {
-        let r = self.send("PUT", "/v1/operator/hosts/me/lock", b"", true)?;
+        let r = self.send("PUT", "/v1/operator/hosts/me/lock", b"", None)?;
         if r.body.is_empty() {
             return Ok(LockHeld { expires: None });
         }
@@ -552,13 +561,13 @@ impl Operator {
 
     /// `GET /v1/operator/hosts/me/desired`, read strictly.
     pub fn desired(&self) -> Result<Desired, ApiError> {
-        let r = self.send("GET", "/v1/operator/hosts/me/desired", b"", false)?;
+        let r = self.send("GET", "/v1/operator/hosts/me/desired", b"", None)?;
         Operator::parse(&r).map_err(|e| ApiError::Invalid(format!("desired.invalid: {e}")))
     }
 
     /// `PUT /v1/operator/registry/{source}`. `registry.stale_list` (409) when the list
     /// version is older than the stored one.
-    pub fn put_catalog(&self, source: &str, c: &Catalog) -> Result<(), ApiError> {
+    pub fn put_catalog(&self, source: &str, c: &Catalog, intent: &Intent) -> Result<(), ApiError> {
         for e in &c.entries {
             e.check().map_err(ApiError::Invalid)?;
         }
@@ -567,28 +576,33 @@ impl Operator {
             "PUT",
             &format!("/v1/operator/registry/{}", path_id(source)?),
             &body,
-            true,
+            Some(intent),
         )
         .map(|_| ())
     }
 
     /// `PATCH /v1/operator/installs/{id}`. `install.window_closed` (409) for
     /// `waiting_restart` outside the window.
-    pub fn patch_install(&self, id: &str, p: &InstallPatch) -> Result<(), ApiError> {
+    pub fn patch_install(
+        &self,
+        id: &str,
+        p: &InstallPatch,
+        intent: &Intent,
+    ) -> Result<(), ApiError> {
         let body = serde_json::to_vec(p).expect("JSON");
         self.send(
             "PATCH",
             &format!("/v1/operator/installs/{}", path_id(id)?),
             &body,
-            true,
+            Some(intent),
         )
         .map(|_| ())
     }
 
     /// `POST /v1/operator/hosts/me/report`.
-    pub fn report(&self, r: &Report) -> Result<(), ApiError> {
+    pub fn report(&self, r: &Report, intent: &Intent) -> Result<(), ApiError> {
         let body = serde_json::to_vec(r).expect("JSON");
-        self.send("POST", "/v1/operator/hosts/me/report", &body, true)
+        self.send("POST", "/v1/operator/hosts/me/report", &body, Some(intent))
             .map(|_| ())
     }
 
@@ -609,7 +623,7 @@ impl Operator {
             "/v1/operator/hosts/me/deployments/{}/token",
             path_id(deployment)?
         );
-        let r = self.send("POST", &path, body.to_string().as_bytes(), false)?;
+        let r = self.send("POST", &path, body.to_string().as_bytes(), None)?;
         let t: BridgeToken = Operator::parse(&r)?;
         if !crate::token::valid_content(t.token.as_bytes()) || !t.provisional {
             return Err(ApiError::Invalid(
@@ -629,7 +643,7 @@ impl Operator {
             path_id(deployment)?
         );
         let body = serde_json::json!({ "tokenId": token_id }).to_string();
-        self.send("POST", &path, body.as_bytes(), false).map(|_| ())
+        self.send("POST", &path, body.as_bytes(), None).map(|_| ())
     }
 }
 
@@ -734,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn writing_calls_carry_a_stable_key_and_errors_carry_their_id() {
+    fn keys_belong_to_the_intent_and_errors_carry_their_id() {
         let (addr, seen) = mock(vec![
             (200, ""),
             (200, ""),
@@ -754,8 +768,10 @@ mod tests {
             error: None,
             next: None,
         };
-        o.patch_install("i1", &p).unwrap();
-        o.patch_install("i1", &p).unwrap();
+        // A retry of the same intent repeats its key.
+        let first = Intent::new().unwrap();
+        o.patch_install("i1", &p, &first).unwrap();
+        o.patch_install("i1", &p, &first).unwrap();
         let c = Catalog {
             list_version: 88,
             entries: vec![RegistryEntry {
@@ -771,7 +787,9 @@ mod tests {
             }],
         };
         assert_eq!(
-            o.put_catalog("org", &c).unwrap_err().id(),
+            o.put_catalog("org", &c, &Intent::new().unwrap())
+                .unwrap_err()
+                .id(),
             Some("registry.stale_list")
         );
         match o.lock().unwrap_err() {
@@ -788,11 +806,14 @@ mod tests {
             host: BTreeMap::new(),
             deployments: vec![],
         };
-        o.report(&r).unwrap();
+        // The same body as a new intent: a new key.
+        let p2 = Intent::new().unwrap();
+        o.report(&r, &p2).unwrap();
         let s = seen.lock().unwrap().clone();
         let k0 = header(&s[0].2, "idempotency-key").unwrap().to_string();
         let k1 = header(&s[1].2, "idempotency-key").unwrap().to_string();
         assert_eq!(k0, k1);
+        assert_eq!(k0, first.key());
         assert_eq!(k0.len(), 32);
         assert_eq!(
             String::from_utf8_lossy(&s[0].3),
@@ -806,12 +827,19 @@ mod tests {
             (s[3].0.as_str(), s[3].1.as_str()),
             ("PUT", "/v1/operator/hosts/me/lock")
         );
+        assert_eq!(
+            header(&s[3].2, "idempotency-key"),
+            None,
+            "the lock has no key"
+        );
         assert_eq!(s[4].1, "/v1/operator/hosts/me/report");
+        assert_eq!(header(&s[4].2, "idempotency-key"), Some(p2.key()));
+        assert_ne!(p2, Intent::new().unwrap());
         // A wrong check value never leaves the controller.
         let mut bad = c.clone();
         bad.entries[0].digest = Some("sha256:00".into());
         assert!(matches!(
-            o.put_catalog("org", &bad),
+            o.put_catalog("org", &bad, &Intent::new().unwrap()),
             Err(ApiError::Invalid(_))
         ));
     }
