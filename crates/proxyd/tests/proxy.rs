@@ -975,7 +975,7 @@ fn helper(id: &str, name: &str, deployment: &str, role: &str, block: u32) -> Val
     })
 }
 
-/// `trusted-keys` arrives empty; the proxy writes its content (X5: own content is refused).
+/// `trusted-keys` arrives empty; the proxy writes its content (own content is refused).
 #[test]
 fn trusted_keys_are_written_by_the_proxy() {
     use policy::archive::build_archive;

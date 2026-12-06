@@ -1,6 +1,7 @@
 [package]
 name = "proxyd"
 version.workspace = true
+rust-version.workspace = true
 description = "The i3cm-start socket proxy: holds the runtime socket and forwards only what the policy allows"
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,5 @@
-//! Test cases X1, X5 and X13 as far as they concern the policy.
+//! Scenarios as far as they concern the policy: two instances in one runtime, a taken-over
+//! control process, and the same verdict through the HTTP path and directly.
 
 mod common;
 use common::*;
@@ -8,10 +9,10 @@ use policy::role::{Role, ALL_ROLES};
 use policy::{check_container_spec, Verdict};
 use serde_json::json;
 
-// --- X1: instance names and two instances in one runtime
+// --- instance names and two instances in one runtime
 
 #[test]
-fn x1_instance_names() {
+fn instance_names_follow_the_scheme() {
     assert_eq!(InstanceName::new("i3cm").unwrap().prefix(), "i3cm");
     assert_eq!(InstanceName::new("t1").unwrap().prefix(), "i3cm-t1");
     assert_eq!(InstanceName::new("t2").unwrap().prefix(), "i3cm-t2");
@@ -67,7 +68,7 @@ fn two_instances() -> (
 }
 
 #[test]
-fn x1_no_instance_sees_or_changes_the_other() {
+fn two_instances_no_instance_sees_or_changes_the_other() {
     let (t1, _, v, t2_kernel) = two_instances();
     for (m, t) in [
         ("GET", format!("/v1.44/containers/{t2_kernel}/json")),
@@ -104,7 +105,7 @@ fn x1_no_instance_sees_or_changes_the_other() {
 }
 
 #[test]
-fn x1_no_instance_creates_into_the_other() {
+fn two_instances_no_instance_creates_into_the_other() {
     let (t1, t2, v, _) = two_instances();
     // A body built for t2, sent through t1's proxy.
     let (name, body) = valid(&t2, Role::Drone);
@@ -127,7 +128,7 @@ fn x1_no_instance_creates_into_the_other() {
 }
 
 #[test]
-fn x1_same_block_in_two_instances_is_refused() {
+fn two_instances_the_same_uid_block_is_refused() {
     let (t1, t2, mut v, _) = two_instances();
     add_container(&mut v, &t2, "i3cm-t2-d0000000001-drone", E, Role::Drone, B);
     let (name, body) = valid(&t1, Role::Drone);
@@ -138,7 +139,7 @@ fn x1_same_block_in_two_instances_is_refused() {
 }
 
 #[test]
-fn x1_images_are_deleted_without_force_only() {
+fn two_instances_images_are_deleted_without_force_only() {
     // The runtime itself refuses to delete an image a container of t2 uses; the proxy only
     // has to make sure `force` never reaches it.
     let (t1, _, v, _) = two_instances();
@@ -146,10 +147,10 @@ fn x1_images_are_deleted_without_force_only() {
     assert_deny(&call(&t1, &v, "DELETE", &t), "image.force");
 }
 
-// --- X5: a taken-over control process calls the proxy directly
+// --- a taken-over control process calls the proxy directly
 
 #[test]
-fn x5_init_tenant_after_ready() {
+fn taken_over_controller_init_tenant_after_ready() {
     let mut s = solo_dev();
     s.ready = true;
     let (name, mut f) = free(&s, Role::KernelCli);
@@ -163,7 +164,7 @@ fn x5_init_tenant_after_ready() {
 }
 
 #[test]
-fn x5_invite_for_a_foreign_tenant_or_login() {
+fn taken_over_controller_invite_for_a_foreign_tenant_or_login() {
     let mut s = solo_dev();
     s.ready = true;
     for (m, l) in [("acme", "admin"), ("dev", "mallory")] {
@@ -177,7 +178,7 @@ fn x5_invite_for_a_foreign_tenant_or_login() {
 }
 
 #[test]
-fn x5_images_from_unregistered_registry_in_any_spelling() {
+fn taken_over_controller_images_from_unregistered_registry_in_any_spelling() {
     let s = solo_dev();
     let v = view(&s);
     for from in [
@@ -197,7 +198,7 @@ fn x5_images_from_unregistered_registry_in_any_spelling() {
 }
 
 #[test]
-fn x5_port_outside_the_selection() {
+fn taken_over_controller_port_outside_the_selection() {
     let s = solo_dev();
     let (name, mut body) = valid(&s, Role::Ui);
     set(
@@ -209,7 +210,7 @@ fn x5_port_outside_the_selection() {
 }
 
 #[test]
-fn x5_trusted_keys_with_own_content() {
+fn taken_over_controller_trusted_keys_with_own_content() {
     let s = solo_dev();
     let mut v = view(&s);
     let secret = add_container(
@@ -242,7 +243,7 @@ fn x5_trusted_keys_with_own_content() {
 }
 
 #[test]
-fn x5_allow_development_without_development() {
+fn taken_over_controller_allow_development_without_development() {
     let s = backend();
     let (name, mut body) = valid(&s, Role::Kernel);
     body["Env"]
@@ -253,7 +254,7 @@ fn x5_allow_development_without_development() {
 }
 
 #[test]
-fn x5_operator_token_in_env() {
+fn taken_over_controller_operator_token_in_env() {
     let s = solo_dev();
     let (name, mut body) = valid(&s, Role::Kernel);
     body["Env"]
@@ -264,7 +265,7 @@ fn x5_operator_token_in_env() {
 }
 
 #[test]
-fn x5_networks_connect() {
+fn taken_over_controller_networks_connect() {
     let s = solo_dev();
     let r = call_body(
         &s,
@@ -277,7 +278,7 @@ fn x5_networks_connect() {
 }
 
 #[test]
-fn x5_inspect_the_start_container() {
+fn taken_over_controller_inspect_the_start_container() {
     let s = solo_dev();
     let mut v = view(&s);
     v.containers.push(policy::state::ContainerInfo {
@@ -292,7 +293,7 @@ fn x5_inspect_the_start_container() {
 }
 
 #[test]
-fn x5_relay_with_another_target() {
+fn taken_over_controller_relay_with_another_target() {
     let s = solo_dev();
     let (name, mut body) = valid(&s, Role::Relay);
     set(&mut body, "/Cmd/4", json!("evil.example:443"));
@@ -300,7 +301,7 @@ fn x5_relay_with_another_target() {
 }
 
 #[test]
-fn x5_delete_backup_volumes() {
+fn taken_over_controller_delete_backup_volumes() {
     let mut s = solo_dev();
     let v = view(&s);
     let t = "/v1.44/volumes/i3cm-backup-20261205T180000Z";
@@ -312,7 +313,7 @@ fn x5_delete_backup_volumes() {
 }
 
 #[test]
-fn x5_take_file_twice() {
+fn taken_over_controller_take_file_twice() {
     let mut s = solo_dev();
     s.features.cli_out = true;
     let mut v = view(&s);
@@ -323,7 +324,7 @@ fn x5_take_file_twice() {
 }
 
 #[test]
-fn x5_journald_log_driver() {
+fn taken_over_controller_journald_log_driver() {
     let s = solo_dev();
     let (name, mut body) = valid(&s, Role::KernelCli);
     set(
@@ -335,16 +336,16 @@ fn x5_journald_log_driver() {
 }
 
 #[test]
-fn x5_delete_image_with_force() {
+fn taken_over_controller_delete_image_with_force() {
     let s = solo_dev();
     let t = format!("/v1.44/images/{}?force=true", pinned(DRONE_IMAGE));
     assert_deny(&call(&s, &view(&s), "DELETE", &t), "image.force");
 }
 
-// --- X13: the same ContainerSpec gives the same verdict through the HTTP path and directly
+// --- the same ContainerSpec gives the same verdict through the HTTP path and directly
 
 #[test]
-fn x13_same_verdict_for_the_same_spec() {
+fn http_path_and_direct_call_give_the_same_verdict() {
     let s = solo_dev();
     let v = view_with_egress(&s);
     let mut cases = Vec::new();
@@ -375,7 +376,7 @@ fn x13_same_verdict_for_the_same_spec() {
 }
 
 #[test]
-fn x13_empty_fields_are_not_absent_fields() {
+fn http_path_empty_fields_are_not_absent_fields() {
     let s = solo_dev();
     let (name, mut body) = valid(&s, Role::Drone);
     set(&mut body, "/HostConfig/Binds", json!([]));

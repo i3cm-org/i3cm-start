@@ -22,7 +22,7 @@ fn deny_after(role: Role, code: &str, f: impl FnOnce(&mut Value)) {
     assert_deny(&create(&s, &v, &name, &body), code);
 }
 
-// --- C.20: privileged, host directory, host network, device, capability, port, limits, label
+// --- privileged, host directory, host network, device, capability, port, limits, label
 
 #[test]
 fn privileged() {
@@ -330,7 +330,7 @@ fn deployment_role_in_the_base_set() {
     });
 }
 
-// --- C.21: template
+// --- template
 
 #[test]
 fn other_entrypoint() {
@@ -515,7 +515,7 @@ fn body_too_large() {
     });
 }
 
-// --- C.28 and the remaining rules
+// --- the remaining rules
 
 #[test]
 fn writable_root_file_system() {
@@ -717,7 +717,7 @@ fn base_set_with_block_one() {
     });
 }
 
-// --- images (C.22, C.26)
+// --- images
 
 #[test]
 fn image_without_digest() {
@@ -1143,7 +1143,7 @@ fn egress_with_31_targets() {
     });
 }
 
-// --- binding (C.23, C.27)
+// --- binding
 
 #[test]
 fn secret_volume_of_another_deployment() {

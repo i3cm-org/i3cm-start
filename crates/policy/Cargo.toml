@@ -1,6 +1,7 @@
 [package]
 name = "policy"
 version.workspace = true
+rust-version.workspace = true
 description = "Rules of the i3cm-start socket proxy: which runtime calls are allowed, per role template"
 edition.workspace = true
 license.workspace = true

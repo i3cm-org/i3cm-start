@@ -1293,7 +1293,7 @@ fn new_controller_on_new_ctl(f: &Fakes) -> (Shared, controld::stop::Stop) {
 }
 
 #[test]
-fn x26_a_whole_reset_leaves_a_proxy_before_ready_and_a_new_start() {
+fn reset_state_whole_run_leaves_a_proxy_before_ready_and_a_new_start() {
     let (f, shared, _) = started("x26-whole");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     halt_without_data(&f, &shared);
@@ -1316,7 +1316,7 @@ fn x26_a_whole_reset_leaves_a_proxy_before_ready_and_a_new_start() {
 }
 
 #[test]
-fn x26_abort_after_the_state_was_set_aside_puts_it_back() {
+fn reset_abort_after_the_state_was_set_aside_puts_it_back() {
     let (f, shared, _) = started("x26-abort-r3");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     let before = proxy.latch();
@@ -1381,7 +1381,7 @@ fn x26_abort_after_the_state_was_set_aside_puts_it_back() {
 }
 
 #[test]
-fn x26_crashes_during_abort_and_abort_on_a_healthy_instance() {
+fn reset_abort_survives_crashes_and_refuses_a_healthy_instance() {
     let (f, shared, _) = started("x26-abort-crash");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     // On a healthy instance: exit 3, the controller keeps running.
@@ -1432,7 +1432,7 @@ fn x26_crashes_during_abort_and_abort_on_a_healthy_instance() {
 }
 
 #[test]
-fn x26_a_second_reset_at_once_is_busy() {
+fn reset_state_a_second_call_at_once_is_busy() {
     let (f, shared, _) = started("x26-busy");
     halt_without_data(&f, &shared);
     let h = host(&f, &shared, b"");
@@ -1448,7 +1448,7 @@ fn x26_a_second_reset_at_once_is_busy() {
 }
 
 #[test]
-fn x26_data_restored_before_r6_keep_the_window_closed() {
+fn reset_state_data_restored_before_the_last_step_keep_the_window_closed() {
     let (f, shared, _) = started("x26-r6-data");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     halt_without_data(&f, &shared);
@@ -1499,7 +1499,7 @@ fn handover_takes_only_the_keys_of_its_command() {
 }
 
 #[test]
-fn x24_commits_straight_at_the_command_socket_change_nothing() {
+fn commits_straight_at_the_command_socket_change_nothing() {
     let (f, shared, repo) = started("x24-commits");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     // reset-state: no rest, no reset at the proxy.
@@ -1635,7 +1635,7 @@ fn fresh_ctl(f: &Fakes) {
 }
 
 #[test]
-fn x26_18_a_first_start_that_broke_off_never_becomes_ready_with_a_mixed_state() {
+fn a_first_start_that_broke_off_never_becomes_ready_with_a_mixed_state() {
     for (abort, change) in [
         ("S5", "raised"),
         ("S5", "struck"),
@@ -1731,7 +1731,7 @@ fn x26_18_a_first_start_that_broke_off_never_becomes_ready_with_a_mixed_state() 
 }
 
 #[test]
-fn x26_18_a_package_of_the_same_version_with_another_checksum_is_put_anew() {
+fn a_package_of_the_same_version_with_another_checksum_is_put_anew() {
     let f = Fakes::with_real_proxy("x26-18-sha");
     f.w().kernel_start_fails = true;
     let mut c = Ctl::new(f.config());

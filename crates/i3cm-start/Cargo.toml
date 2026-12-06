@@ -1,6 +1,7 @@
 [package]
 name = "i3cm-start"
 version.workspace = true
+rust-version.workspace = true
 description = "i3cm-start: one static program for PID 1, the socket proxy, the controller and the commands"
 edition.workspace = true
 license.workspace = true

@@ -1,4 +1,4 @@
-//! C.25 and X10: archives into `secret` and `pkg`.
+//! Archives into `secret` and `pkg`.
 
 mod common;
 use common::*;

@@ -737,7 +737,7 @@ fn closing_a_backup_and_starting_a_writer_exclude_each_other() {
 }
 
 #[test]
-fn x26_a_newer_release_after_ready_is_told_and_a_foreign_kernel_image_is_refused() {
+fn a_newer_release_after_ready_is_told_and_a_foreign_kernel_image_is_refused() {
     let mut f = Fakes::with_real_proxy("release-newer");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
@@ -1103,7 +1103,7 @@ fn raise_serial(f: &mut Fakes, serial: u64) {
 }
 
 #[test]
-fn x26_15_a_restart_after_a_higher_serial_renders_from_the_choice() {
+fn a_restart_after_a_higher_serial_renders_from_the_choice() {
     let mut f = Fakes::with_real_proxy("x26-15-restart");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
@@ -1183,7 +1183,7 @@ fn s2_takes_the_chosen_image_from_the_list_from_the_host_or_by_its_digest() {
 }
 
 #[test]
-fn x26_15_images_of_the_choice_hold_without_the_list_and_check_create_has_no_effect() {
+fn images_of_the_choice_hold_without_the_list_and_check_create_has_no_effect() {
     let mut f = Fakes::with_real_proxy("x26-15-choice");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
@@ -1287,7 +1287,7 @@ fn confirm(name: &str) -> controld::ctlsock::CommandRequest {
 }
 
 #[test]
-fn x26_15_repair_checks_before_it_deletes_and_renders_from_the_choice() {
+fn repair_checks_before_it_deletes_and_renders_from_the_choice() {
     let mut f = Fakes::with_real_proxy("x26-15-repair");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
@@ -1386,7 +1386,7 @@ fn x26_15_repair_checks_before_it_deletes_and_renders_from_the_choice() {
 }
 
 #[test]
-fn x26_15_a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
+fn a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
     for case in ["struck", "withdrawn"] {
         let mut f = Fakes::with_real_proxy(&format!("x26-15-{case}"));
         let mut c = Ctl::new(f.config());
@@ -1434,7 +1434,7 @@ fn x26_15_a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
 }
 
 #[test]
-fn x26_15_repair_replaces_database_kernel_and_ui_without_role_exists() {
+fn repair_replaces_database_kernel_and_ui_without_role_exists() {
     let f = Fakes::with_real_proxy("x26-15-all");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));

@@ -1,4 +1,4 @@
-//! What the proxy forwards, and the review findings: empty fields, digests, image deletion,
+//! What the proxy forwards, and edge cases: empty fields, digests, image deletion,
 //! subnets, list filters, own operations, assets, package prefixes, registry precedence.
 
 mod common;
@@ -358,7 +358,7 @@ fn list_calls_get_the_instance_filter() {
     }
 }
 
-// --- N4: own operations never reach the runtime
+// --- own operations never reach the runtime
 
 #[test]
 fn own_operations_are_not_forwarded() {
@@ -416,7 +416,7 @@ fn module_prefix_at_a_boundary() {
     );
 }
 
-// --- N1: registry precedence
+// --- registry precedence
 
 #[test]
 fn own_prefix_under_the_org_prefix_is_ignored() {
@@ -436,7 +436,7 @@ fn own_prefix_under_the_org_prefix_is_ignored() {
     assert!(s.registry_for("ghcr.io/someone/x").is_none());
 }
 
-// --- N3: path characters
+// --- path characters
 
 #[test]
 fn path_characters_outside_the_allowlist() {

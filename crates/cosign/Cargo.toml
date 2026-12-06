@@ -1,6 +1,7 @@
 [package]
 name = "cosign"
 version.workspace = true
+rust-version.workspace = true
 description = "Verification of cosign simple-signing signatures with a fixed ECDSA P-256 key"
 edition.workspace = true
 license.workspace = true

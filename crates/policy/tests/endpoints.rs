@@ -11,7 +11,7 @@ fn get(target: &str) -> policy::Verdict {
     call(&s, &view(&s), "GET", target)
 }
 
-// --- C.24: paths
+// --- paths
 
 #[test]
 fn info_endpoints() {
@@ -121,7 +121,7 @@ fn body_on_a_get() {
     );
 }
 
-// --- C.27: never allowed
+// --- never allowed
 
 #[test]
 fn never_allowed_calls() {
@@ -369,7 +369,7 @@ fn reading_an_archive_is_closed() {
     assert_deny(&call(&s, &v, "HEAD", &t), "archive.read");
 }
 
-// --- C.26: images
+// --- images
 
 fn pull(state: &policy::ProxyState, from: &str) -> policy::Verdict {
     call(
@@ -709,7 +709,7 @@ fn create_volumes() {
 fn create_volume_denials() {
     let s = solo_dev();
     let l = net_labels(&s, "basis");
-    // C.20: volume with driver options (a host directory in disguise).
+    // Volume with driver options (a host directory in disguise).
     assert_deny(
         &vol_create(
             &s,

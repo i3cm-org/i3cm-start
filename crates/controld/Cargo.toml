@@ -1,6 +1,7 @@
 [package]
 name = "controld"
 version.workspace = true
+rust-version.workspace = true
 description = "The controller of i3cm-start: start stages, reconcile of the base set, kernel API, commands"
 edition.workspace = true
 license.workspace = true

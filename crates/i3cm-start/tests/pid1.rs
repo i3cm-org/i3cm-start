@@ -252,7 +252,7 @@ fn pid1_behaviour() {
 
 /// The two counters, with process ids that are only numbers (no process runs).
 #[test]
-fn x26_19_pauses_after_crashes_and_ends_with_zero() {
+fn supervisor_pauses_after_crashes_and_ends_with_zero() {
     let s = Duration::from_secs;
     let fake = |pid: u32| -> i3cm_start::supervisor::Spawn { Box::new(move || Ok(pid)) };
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
