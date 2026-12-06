@@ -36,9 +36,19 @@ pub enum Mode {
 
 impl Mode {
     /// The name in the state files.
+    // ASSUMPTION: the state files keep `solo` until the name of the profile is decided; the
+    // command line already says `up single` (with `solo` as an alias).
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Solo => "solo",
+            Mode::Backend => "backend",
+        }
+    }
+
+    /// The word of the profile on the command line and in messages.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Solo => "single",
             Mode::Backend => "backend",
         }
     }
@@ -47,13 +57,14 @@ impl Mode {
 /// The arguments of the start command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartArgs {
-    /// `solo`, `backend`, or none (continue in the saved mode).
+    /// `up single`, `up backend`, or none (continue in the saved profile).
     pub mode: Option<Mode>,
-    /// `--development` (only `solo`).
+    /// `--development` (only `single`).
     pub development: bool,
-    /// `--tenant` (only `solo`).
-    pub tenant: String,
-    /// `--login` (only `solo`).
+    /// `--tenant`: the working tenant the start creates (`single`: `main`, with
+    /// `--development` `dev`; `backend`: none).
+    pub tenant: Option<String>,
+    /// The login of the first person (`--login`; in `backend` the same as `--operator`).
     pub login: String,
     /// `--port`.
     pub port: u16,
@@ -75,6 +86,8 @@ pub struct StartArgs {
     pub avoid_subnets: Vec<String>,
     /// `--restore <volume>`.
     pub restore: Option<String>,
+    /// `--replace` (only for the launcher).
+    pub replace: bool,
 }
 
 /// What a call asks for.
@@ -211,7 +224,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             ("--confirm", Flag),
         ],
         required: &[],
-        usage: "mode backend --name <n> [--operator <l>] [--behind-proxy] | mode solo --confirm",
+        usage: "mode backend --name <n> [--operator <l>] [--behind-proxy] | mode single --confirm",
         summary: "move between single workstation and backend",
     },
     CommandSpec {
@@ -425,8 +438,10 @@ fn check_forms(c: &Command) -> Result<(), UsageError> {
             "backend" => {
                 usage("usage: i3cm-start mode backend --name <n> [--operator <l>] [--behind-proxy]")
             }
-            "solo" if !has("--name") && !has("--operator") && !has("--behind-proxy") => Ok(()),
-            _ => usage("usage: i3cm-start mode backend --name <n> … | mode solo --confirm"),
+            "single" | "solo" if !has("--name") && !has("--operator") && !has("--behind-proxy") => {
+                Ok(())
+            }
+            _ => usage("usage: i3cm-start mode backend --name <n> … | mode single --confirm"),
         },
         "secret" => match (c.positional.len(), c.options.get("--basis")) {
             (2, None) => Ok(()),
@@ -444,10 +459,15 @@ fn port(v: &str) -> Result<u16, UsageError> {
     }
 }
 
-/// Parses the start command (`solo …`, `backend …`, or options without a mode).
+/// Parses the start command: `up single …`, `up backend …`, `up` with options only, the
+/// aliases `solo …` and `backend …` (without `up`), or options without a profile.
 pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
+    let args = match args.first().map(String::as_str) {
+        Some("up") => &args[1..],
+        _ => args,
+    };
     let (mode, rest) = match args.first().map(String::as_str) {
-        Some("solo") => (Some(Mode::Solo), &args[1..]),
+        Some("single") | Some("solo") => (Some(Mode::Solo), &args[1..]),
         Some("backend") => (Some(Mode::Backend), &args[1..]),
         _ => (None, args),
     };
@@ -455,7 +475,7 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
     let mut s = StartArgs {
         mode,
         development: false,
-        tenant: String::new(),
+        tenant: None,
         login: "admin".into(),
         port: DEFAULT_PORT,
         public_name: None,
@@ -467,6 +487,7 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
         instance: DEFAULT_INSTANCE.into(),
         avoid_subnets: Vec::new(),
         restore: None,
+        replace: false,
     };
     let mut tenant = None;
     let mut it = rest.iter();
@@ -479,10 +500,10 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
             if mode == Some(m) {
                 Ok(())
             } else {
-                usage(format!("{key} is only for {}", m.as_str()))
+                usage(format!("{key} is only for up {}", m.word()))
             }
         };
-        let flags = ["--development", "--behind-proxy", "--tls-cert"];
+        let flags = ["--development", "--behind-proxy", "--tls-cert", "--replace"];
         if flags.contains(&key) && inline.is_some() {
             return usage(format!("{key} takes no value"));
         }
@@ -501,8 +522,16 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
                 s.development = true;
             }
             "--tenant" => {
-                only(Mode::Solo)?;
+                if mode.is_none() {
+                    return usage("--tenant needs a profile");
+                }
                 tenant = Some(simple(&value()?)?);
+            }
+            "--login" | "--operator" if mode == Some(Mode::Backend) => {
+                if seen.contains(&"--login") || seen.contains(&"--operator") {
+                    return usage("--login and --operator mean the same in backend; give one");
+                }
+                s.operator = Some(simple(&value()?)?);
             }
             "--login" => {
                 only(Mode::Solo)?;
@@ -524,8 +553,8 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
             }
             "--operator" => {
                 only(Mode::Backend)?;
-                s.operator = Some(simple(&value()?)?);
             }
+            "--replace" => s.replace = true,
             "--behind-proxy" => {
                 only(Mode::Backend)?;
                 s.behind_proxy = true;
@@ -575,10 +604,10 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
         // ASSUMPTION: until the kernel supports TLS sign-in for a single workstation,
         // `solo` without `--development` is a wrong call, not a missing prerequisite.
         Some(Mode::Solo) if !s.development => {
-            return usage("solo needs --development for now");
+            return usage("up single needs --development for now");
         }
         Some(Mode::Backend) if s.public_name.is_none() || s.operator.is_none() => {
-            return usage("backend needs --name and --operator");
+            return usage("up backend needs --name and --operator");
         }
         // ASSUMPTION: `--behind-proxy` publishes only the local port; the ports of the
         // reverse proxy make no sense with it.
@@ -594,7 +623,14 @@ pub fn parse_start(args: &[String]) -> Result<StartArgs, UsageError> {
         }
         _ => {}
     }
-    s.tenant = tenant.unwrap_or_else(|| if s.development { "dev" } else { "main" }.into());
+    s.tenant = match (mode, tenant) {
+        (_, Some(t)) => Some(t),
+        (Some(Mode::Solo), None) => Some(if s.development { "dev" } else { "main" }.into()),
+        _ => None,
+    };
+    if let Some(op) = &s.operator {
+        s.login = op.clone();
+    }
     Ok(s)
 }
 
@@ -614,7 +650,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
         return parse_start(args).map(Invocation::Start);
     };
     match first.as_str() {
-        "solo" | "backend" => parse_start(args).map(Invocation::Start),
+        "up" | "solo" | "backend" => parse_start(args).map(Invocation::Start),
         a if a.starts_with("--") && a != "--help" && a != "--version" => {
             parse_start(args).map(Invocation::Start)
         }
@@ -659,7 +695,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
 pub fn confirm_missing(c: &Command) -> bool {
     let needs = match c.name {
         "restore" | "upgrade" | "reset-state" => true,
-        "mode" => c.positional[0] == "solo",
+        "mode" => c.positional[0] == "single" || c.positional[0] == "solo",
         _ => false,
     };
     needs && !c.options.contains_key("--confirm")
@@ -674,7 +710,7 @@ pub fn needs_terminal(c: &Command) -> bool {
 /// nothing), as opposed to a command.
 pub fn is_start_call(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        None | Some("solo") | Some("backend") => true,
+        None | Some("up") | Some("solo") | Some("backend") => true,
         Some(a) => a.starts_with("--") && a != "--help" && a != "--version",
     }
 }
@@ -687,11 +723,12 @@ pub fn help_text(command: Option<&str>) -> String {
     let mut out = String::from(
         "i3cm-start: starts and keeps an i3cm instance.\n\n\
          Start of the container (entry point):\n  \
-         solo --development [--tenant <t>] [--login <l>] [--port <n>]\n  \
-         backend --name <public name> --operator <login> [--behind-proxy [--port <n>]]\n          \
-         [--http-port <n> --https-port <m>] [--tls-cert]\n  \
+         up single --development [--tenant <t>] [--login <l>] [--port <n>]\n  \
+         up backend --name <public name> --operator <login> [--tenant <t>]\n             \
+         [--behind-proxy [--port <n>]] [--http-port <n> --https-port <m>] [--tls-cert]\n  \
          common: [--instance <name>] [--avoid-subnet <CIDR>]... [--restore <volume>]\n  \
-         without a mode: continue in the saved mode\n\n\
+         up without a profile: continue in the saved profile\n  \
+         deprecated aliases: `solo` for `up single`, `backend` for `up backend`\n\n\
          Commands (through `exec`):\n",
     );
     for c in COMMANDS {
@@ -719,20 +756,47 @@ mod tests {
 
     #[test]
     fn the_documented_start_line() {
-        let s = start("solo --development --tenant dev --login admin --port 8090").unwrap();
+        let s = start("up single --development --tenant dev --login admin --port 8090").unwrap();
         assert_eq!(s.mode, Some(Mode::Solo));
         assert!(s.development);
         assert_eq!(
-            (s.tenant.as_str(), s.login.as_str(), s.port),
-            ("dev", "admin", 8090)
+            (s.tenant.as_deref(), s.login.as_str(), s.port),
+            (Some("dev"), "admin", 8090)
         );
         assert_eq!(s.instance, "i3cm");
+        // The deprecated alias gives the same.
+        assert_eq!(
+            start("solo --development --tenant dev --login admin --port 8090").unwrap(),
+            s
+        );
+    }
+
+    #[test]
+    fn profiles_and_up() {
+        assert_eq!(start("up").unwrap().mode, None);
+        assert_eq!(start("up --instance prod").unwrap().instance, "prod");
+        let b = start("up backend --name i3cm.example.org --login ops").unwrap();
+        assert_eq!(
+            (b.operator.as_deref(), b.login.as_str()),
+            (Some("ops"), "ops")
+        );
+        assert_eq!(b.tenant, None);
+        let b = start("up backend --name i3cm.example.org --operator ops --tenant acme").unwrap();
+        assert_eq!(b.tenant.as_deref(), Some("acme"));
+        assert!(start("up backend --name i3cm.example.org --operator a --login b").is_err());
+        assert!(start("up single --development --replace").unwrap().replace);
+        assert!(start("up single --development --replace=yes").is_err());
+        assert!(start("up --tenant x").is_err());
+        assert!(start("up up single --development").is_err());
+        let e = start("up single").unwrap_err();
+        assert!(e.0.contains("up single"), "{}", e.0);
+        assert!(is_start_call(&a("up single")));
     }
 
     #[test]
     fn defaults_and_backend() {
         let s = start("solo --development").unwrap();
-        assert_eq!(s.tenant, "dev");
+        assert_eq!(s.tenant.as_deref(), Some("dev"));
         let b = start("backend --name i3cm.example.org --operator ops --instance prod").unwrap();
         assert_eq!(b.mode, Some(Mode::Backend));
         assert_eq!(b.public_name.as_deref(), Some("i3cm.example.org"));
@@ -866,7 +930,6 @@ mod tests {
             "secret E1 x --basis tls",
             "dev-install",
             "down",
-            "up",
         ] {
             assert!(parse(&a(bad)).is_err(), "{bad}");
         }

@@ -46,7 +46,7 @@ impl Layout {
             run_dir: "/run/i3cm".into(),
             settings: proxyd::settings::SETTINGS_PATH.into(),
             trust_dir: "/i3cm/trust".into(),
-            runtime_sockets: vec![RUNTIME_SOCKET.into()],
+            runtime_sockets: RUNTIME_SOCKETS.iter().map(PathBuf::from).collect(),
             require_volume: true,
         }
     }
@@ -322,7 +322,7 @@ pub fn mounts(mountinfo: &str) -> Vec<Mount> {
 // `state.no_volume` is new.
 pub fn check_volume(root: &Path, mountinfo: &str) -> Result<(), Halt> {
     let want = root.to_string_lossy();
-    let next = "start the container with -v i3cm-start-state:/var/lib/i3cm-start";
+    let next = "create the volume with volume create --label i3cm.start=<instance> i3cm-start-state and mount it with -v i3cm-start-state:/var/lib/i3cm-start";
     match mounts(mountinfo)
         .into_iter()
         .rev()
@@ -343,26 +343,48 @@ pub fn check_volume(root: &Path, mountinfo: &str) -> Result<(), Halt> {
     }
 }
 
-/// Finds the runtime socket: the first candidate that is a socket.
-// ASSUMPTION: the code `runtime.socket_missing` is new.
+/// The paths where the runtime socket may be mounted, in the order they are searched.
+pub const RUNTIME_SOCKETS: [&str; 3] = [RUNTIME_SOCKET, "/run/podman.sock", "/run/docker.sock"];
+
+/// Finds the runtime socket: exactly one of the candidates must be a socket.
 pub fn find_runtime_socket(candidates: &[PathBuf]) -> Result<PathBuf, Halt> {
-    let mut found = Vec::new();
+    let mut sockets = Vec::new();
+    let mut notes = Vec::new();
     for c in candidates {
         match fs::metadata(c) {
-            Ok(m) if m.file_type().is_socket() => return Ok(c.clone()),
-            Ok(m) if m.is_dir() => found.push(format!(
+            Ok(m) if m.file_type().is_socket() => sockets.push(c.clone()),
+            Ok(m) if m.is_dir() => notes.push(format!(
                 "{} is a directory (the host path given to -v did not exist)",
                 c.display()
             )),
-            Ok(_) => found.push(format!("{} is not a socket", c.display())),
-            Err(_) => found.push(format!("{} is missing", c.display())),
+            Ok(_) => notes.push(format!("{} is not a socket", c.display())),
+            Err(_) => {}
         }
     }
-    halt(
-        "runtime.socket_missing",
-        found.join("; "),
-        "mount the socket of the runtime with -v <socket>:/run/i3cm/runtime.sock",
-    )
+    match sockets.len() {
+        1 => Ok(sockets.remove(0)),
+        0 => {
+            let searched: Vec<String> =
+                candidates.iter().map(|c| c.display().to_string()).collect();
+            let mut detail = format!("no runtime socket at {}", searched.join(", "));
+            if !notes.is_empty() {
+                detail = format!("{detail}; {}", notes.join("; "));
+            }
+            halt(
+                "runtime.socket_missing",
+                detail,
+                "mount the socket of the runtime with -v <socket>:/run/i3cm/runtime.sock",
+            )
+        }
+        _ => {
+            let found: Vec<String> = sockets.iter().map(|c| c.display().to_string()).collect();
+            halt(
+                "start.socket_ambiguous",
+                format!("more than one runtime socket: {}", found.join(", ")),
+                "mount exactly one runtime socket",
+            )
+        }
+    }
 }
 
 /// Writes `bytes` to `path` under a temporary name with mode 0600, `fsync`, and renames it.
@@ -563,11 +585,18 @@ mod tests {
         fs::write(&file, b"").unwrap();
         let h = find_runtime_socket(&[missing.clone(), dir.clone(), file.clone()]).unwrap_err();
         assert_eq!(h.code, "runtime.socket_missing");
-        assert!(h.detail.contains("is a directory") && h.detail.contains("is missing"));
+        assert!(h.detail.contains("is a directory") && h.detail.contains("no runtime socket"));
         let _l = UnixListener::bind(&sock).unwrap();
         assert_eq!(
             find_runtime_socket(&[missing, dir, file, sock.clone()]).unwrap(),
             sock
+        );
+        // Two sockets: ambiguous.
+        let other = base.join("podman.sock");
+        let _m = UnixListener::bind(&other).unwrap();
+        assert_eq!(
+            find_runtime_socket(&[sock, other]).unwrap_err().code,
+            "start.socket_ambiguous"
         );
         fs::remove_dir_all(&base).unwrap();
     }

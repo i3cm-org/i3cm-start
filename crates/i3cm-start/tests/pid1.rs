@@ -175,11 +175,15 @@ fn pid1_behaviour() {
     round(&mut sup, t + Duration::from_secs(61));
     let log = log.lock().unwrap();
     assert_eq!(
-        log.iter().filter(|l| l.starts_with("case started")).count(),
+        log.iter()
+            .filter(|l| l.starts_with("notice child.started case "))
+            .count(),
         1
     );
     assert_eq!(
-        log.iter().filter(|l| l.starts_with("loop started")).count(),
+        log.iter()
+            .filter(|l| l.starts_with("notice child.started loop "))
+            .count(),
         4
     );
 }

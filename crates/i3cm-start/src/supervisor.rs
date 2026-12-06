@@ -105,7 +105,7 @@ impl Supervisor {
                 Ok(pid) => {
                     s.pid = Some(pid as i32);
                     s.started = Some(now);
-                    (self.log)(format!("{} started (pid {pid})", s.spec.name));
+                    (self.log)(format!("notice child.started {} pid {pid}", s.spec.name));
                 }
                 Err(e) => {
                     s.failures += 1;
@@ -117,13 +117,13 @@ impl Supervisor {
                     };
                     s.next_start = now + pause;
                     let what = if s.quick >= MAX_QUICK {
-                        "stopped: child.crash_loop: "
+                        "child.crash_loop"
                     } else {
-                        ""
+                        "child.start_failed"
                     };
                     (self.log)(format!(
-                        "{what}{} could not be started: {e}; next try in {} s; next: check the \
-                         start command of the container",
+                        "notice {what} {} could not be started: {e}; next try in {} s; next: \
+                         check the start command of the container",
                         s.spec.name,
                         pause.as_secs()
                     ));
@@ -142,8 +142,8 @@ impl Supervisor {
         if exit == Exit::Code(EXIT_STOPPED) {
             s.stopped = true;
             (self.log)(format!(
-                "stopped: {} reported a case a person has to decide (see its last line); \
-                 not restarted until the container restarts",
+                "halted child.stopped {} reported a case a person has to decide (see its last \
+                 line); next: resolve it, then restart the container",
                 s.spec.name
             ));
             return true;
@@ -152,7 +152,7 @@ impl Supervisor {
         if s.quick >= MAX_QUICK {
             s.next_start = now + SLOW_RETRY;
             (self.log)(format!(
-                "stopped: child.crash_loop: {} ended {} times right after its start ({exit:?}); \
+                "notice child.crash_loop {} ended {} times right after its start ({exit:?}); \
                  next try in {} s; next: read its last lines and fix the cause",
                 s.spec.name,
                 s.quick,
@@ -166,7 +166,7 @@ impl Supervisor {
         s.failures += 1;
         s.next_start = now + backoff(s.failures);
         (self.log)(format!(
-            "{} ended ({exit:?}); next start in {} s",
+            "notice child.ended {} ({exit:?}); next start in {} s",
             s.spec.name,
             backoff(s.failures).as_secs()
         ));
@@ -179,8 +179,8 @@ impl Supervisor {
             if s.stopped && s.reminded.is_none_or(|t| now.duration_since(t) >= REMIND) {
                 if s.reminded.is_some() {
                     (self.log)(format!(
-                        "stopped: {} is still stopped after reporting a case (exit 4); \
-                         see its last line; restart the container when it is resolved",
+                        "halted child.stopped {} is still stopped after reporting a case \
+                         (exit 4); next: resolve it, then restart the container",
                         s.spec.name
                     ));
                 }
@@ -235,7 +235,7 @@ impl Supervisor {
             }
             if self.slots[i].pid.is_some() {
                 (self.log)(format!(
-                    "{name} did not end within {} s; killed",
+                    "notice child.killed {name} did not end within {} s",
                     grace.as_secs()
                 ));
                 let _ = sys::send(pid, libc::SIGKILL);
@@ -245,7 +245,9 @@ impl Supervisor {
                     self.reap_quietly();
                 }
                 if self.slots[i].pid.is_some() {
-                    (self.log)(format!("{name} did not end after SIGKILL; left behind"));
+                    (self.log)(format!(
+                        "notice child.left {name} did not end after SIGKILL"
+                    ));
                     self.slots[i].pid = None;
                 }
             }

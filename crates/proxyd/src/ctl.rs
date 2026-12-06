@@ -33,6 +33,9 @@ pub const TRUST_PATH: &str = "/i3cm/trust";
 pub const HOST_PATH: &str = "/i3cm/host";
 /// Own operation of the controller: choose the release whose kernel features apply.
 pub const RELEASE_PATH: &str = "/i3cm/release";
+/// Own operation of the controller: the id and repo digests of the own image, compared with
+/// the verified list of i3cm-org.
+pub const SELF_PATH: &str = "/i3cm/self";
 /// Largest number of persons.
 pub const MAX_PERSONS: usize = 8;
 /// Mount point of the result volume in the proxy's own helper.
@@ -224,6 +227,36 @@ fn is_checked_answer(method: &str, path: &str) -> bool {
         && (path.ends_with("/json") || path.ends_with("/info") || path.ends_with("/top"))
 }
 
+/// Whether one of the repo digests of the own image is an image of `i3cm-start` in the
+/// verified list of i3cm-org: `yes`, `no`, or `unverifiable` (no repo digests, or no list
+/// verified yet).
+// ASSUMPTION: an entry counts only if its canonical name ends in `/i3cm-start` and its source
+// is the list of i3cm-org.
+pub(crate) fn listed(repo_digests: &[String], images: &[ImageDoc], verified: bool) -> &'static str {
+    if repo_digests.is_empty() || !verified {
+        return "unverifiable";
+    }
+    let hit = repo_digests.iter().any(|rd| {
+        let Some((name, digest)) = rd.split_once('@') else {
+            return false;
+        };
+        let Ok(name) = policy::image::canonical_name(name) else {
+            return false;
+        };
+        images.iter().any(|i| {
+            i.source == ORG_LIST
+                && i.name == name
+                && i.name.ends_with("/i3cm-start")
+                && i.digests.iter().any(|d| d == digest)
+        })
+    });
+    if hit {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 fn digest_in(text: &str) -> Option<String> {
     let i = text.find("sha256:")?;
     let hex = text.get(i + 7..i + 7 + 64)?;
@@ -252,6 +285,17 @@ impl Proxy {
                     403,
                     "endpoint.not_allowed",
                     "the trust state is read with GET, without query or body",
+                ),
+                Err(e) => Answer::from_http(&e),
+            },
+            SELF_PATH => match body(head, reader, JSON_LIMIT, false) {
+                Ok(b) if b.is_empty() && head.method == "GET" && !head.target.contains('?') => {
+                    self.own_image()
+                }
+                Ok(_) => Answer::deny(
+                    403,
+                    "endpoint.not_allowed",
+                    "the own image is read with GET, without query or body",
                 ),
                 Err(e) => Answer::from_http(&e),
             },
@@ -417,6 +461,58 @@ impl Proxy {
         Answer::json(
             200,
             json!({"highestTime": inner.trust.highest_time, "lists": lists}),
+        )
+    }
+
+    /// `GET /i3cm/self`: reads the own container and its image (built-in calls, outside the
+    /// label filter) and compares the repo digests with the verified list of i3cm-org.
+    fn own_image(&self) -> Answer {
+        let target = format!("/v1.44/containers/{}/json", self.cfg.own_container);
+        let me = match crate::view::get(&self.cfg.runtime_socket, &target) {
+            Ok(v) => v,
+            Err(e) => return Answer::deny(502, "self.inspect", &e.0),
+        };
+        let holds_socket = me["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["Destination"].as_str() == Some(self.cfg.socket_mount.as_str()));
+        let Some(image_id) = me["Image"]
+            .as_str()
+            .filter(|i| holds_socket && digest_in(i).as_deref() == Some(*i))
+        else {
+            return Answer::deny(403, "self.not_self", "the own container is not identified");
+        };
+        let image = match crate::view::get(
+            &self.cfg.runtime_socket,
+            &format!("/v1.44/images/{image_id}/json"),
+        ) {
+            Ok(v) => v,
+            Err(e) => return Answer::deny(502, "self.inspect", &e.0),
+        };
+        let repo_digests: Vec<String> = image["RepoDigests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str().map(str::to_string))
+            .collect();
+        let inner = self.lock();
+        let verified = inner
+            .latch
+            .targets_version
+            .get(ORG_LIST)
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        let listed = listed(&repo_digests, &inner.latch.images, verified);
+        Answer::json(
+            200,
+            json!({
+                "imageId": image_id,
+                "repoDigests": repo_digests,
+                "listed": listed,
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
         )
     }
 
@@ -1284,5 +1380,50 @@ mod tests {
         let a = build_archive("x.txt", 0o644, 1, 1, b"hello");
         assert_eq!(archive_entry(&a), Some(("x.txt".into(), b"hello".to_vec())));
         assert_eq!(single_file(&[0u8; 1024], 10), Ok(None));
+    }
+}
+
+#[cfg(test)]
+mod self_tests {
+    use super::*;
+
+    #[test]
+    fn own_image_against_the_list() {
+        let d = format!("sha256:{}", "a".repeat(64));
+        let images = vec![ImageDoc {
+            name: "ghcr.io/i3cm-org/i3cm-start".into(),
+            source: ORG_LIST.into(),
+            roles: vec![],
+            digests: vec![d.clone()],
+        }];
+        let rd = |n: &str, d: &str| vec![format!("{n}@{d}")];
+        assert_eq!(
+            listed(&rd("ghcr.io/i3cm-org/i3cm-start", &d), &images, true),
+            "yes"
+        );
+        let other = format!("sha256:{}", "b".repeat(64));
+        assert_eq!(
+            listed(&rd("ghcr.io/i3cm-org/i3cm-start", &other), &images, true),
+            "no"
+        );
+        assert_eq!(listed(&[], &images, true), "unverifiable");
+        assert_eq!(
+            listed(&rd("ghcr.io/i3cm-org/i3cm-start", &d), &images, false),
+            "unverifiable"
+        );
+        // A listed digest under another image name does not count.
+        let mut kernel = images.clone();
+        kernel[0].name = "ghcr.io/i3cm-org/i3cm-kernel".into();
+        assert_eq!(
+            listed(&rd("ghcr.io/i3cm-org/i3cm-kernel", &d), &kernel, true),
+            "no"
+        );
+        // From another list: no.
+        let mut own = images.clone();
+        own[0].source = "acme".into();
+        assert_eq!(
+            listed(&rd("ghcr.io/i3cm-org/i3cm-start", &d), &own, true),
+            "no"
+        );
     }
 }

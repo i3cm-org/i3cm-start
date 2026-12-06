@@ -60,15 +60,28 @@ fn say(line: &str) {
     let _ = writeln!(std::io::stdout(), "i3cm-start: {line}");
 }
 
+/// Codes of missing prerequisites that resolve themselves (`waiting`); every other halt is a
+/// named case (`halted`).
+// ASSUMPTION: of the codes of PID 1 only a missing runtime socket is a prerequisite that
+// comes back on its own; everything else needs a person.
+pub const WAITING: &[&str] = &["runtime.socket_missing"];
+
+/// The line of a halt in the fixed format: `i3cm-start: halted|waiting <code> <detail>; next: <next>`.
+pub fn halt_line(h: &Halt) -> String {
+    let event = if WAITING.contains(&h.code) {
+        "waiting"
+    } else {
+        "halted"
+    };
+    format!(
+        "i3cm-start: {event} {} {}; next: {}",
+        h.code, h.detail, h.next
+    )
+}
+
 fn report(h: &Halt) {
     use std::io::Write;
-    let _ = writeln!(
-        std::io::stderr(),
-        "i3cm-start: stopped: {}: {}; next: {}",
-        h.code,
-        h.detail,
-        h.next
-    );
+    let _ = writeln!(std::io::stdout(), "{}", halt_line(h));
 }
 
 /// The program in the image; children are started from this fixed path (no `/proc`).
@@ -222,7 +235,7 @@ pub fn halt_forever(h: Halt) -> ! {
             if let Some(Action::Shutdown) =
                 sys::wait_signal(SIGNALS, Duration::from_secs(1)).map(action)
             {
-                say(&format!("ending while stopped ({})", h.code));
+                say(&format!("notice start.ending while halted ({})", h.code));
                 std::process::exit(0);
             }
             sys::reap();
@@ -248,10 +261,10 @@ impl State {
             match prepare(&self.start, &self.layout) {
                 Ok(notes) => {
                     for n in notes {
-                        say(&n);
+                        say(&format!("notice state.prepared {n}"));
                     }
                     if self.last_halt.take().is_some() {
-                        say("prerequisites in order again");
+                        say("notice start.resumed prerequisites in order again");
                     }
                     let settings = self.layout.settings.clone();
                     self.sup = Some(Supervisor::new(
@@ -288,8 +301,8 @@ impl State {
         match signal.map(action) {
             Some(Action::Shutdown) => {
                 match &self.last_halt {
-                    Some(h) => say(&format!("ending while stopped ({})", h.code)),
-                    None => say("ending"),
+                    Some(h) => say(&format!("notice start.ending while halted ({})", h.code)),
+                    None => say("notice start.ending"),
                 }
                 if let Some(s) = self.sup.as_mut() {
                     s.shutdown(&[("controld", CONTROLLER_GRACE), ("proxyd", PROXY_GRACE)]);
@@ -323,7 +336,28 @@ pub fn run(start: StartArgs) -> ! {
             next: "report this as a bug",
         });
     }
-    say(&format!("{} as PID 1", crate::output::VERSION));
+    say(&format!(
+        "notice start.version {} as PID 1",
+        crate::output::VERSION
+    ));
+    let layout = Layout::container();
+    // First the volume, then the capabilities: without a volume this is the launcher's case
+    // (not built yet), where the capability check does not apply.
+    if layout.require_volume {
+        if let Err(h) = layout::check_volume(&layout.state_root, &layout::read_mountinfo()) {
+            let _ = limit_self();
+            halt_forever(h);
+        }
+    }
+    if start.replace {
+        let _ = limit_self();
+        halt_forever(Halt {
+            code: crate::output::CALL_INVALID,
+            detail: "--replace is only for the launcher (a container without the state volume)"
+                .into(),
+            next: "start the durable container without --replace",
+        });
+    }
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     if let Err(h) = check_own_capabilities(&status)
         .and_then(|_| limit_self())
@@ -334,7 +368,7 @@ pub fn run(start: StartArgs) -> ! {
     let now = Instant::now();
     let state = std::cell::RefCell::new(State {
         start,
-        layout: Layout::container(),
+        layout,
         sup: None,
         last_halt: None,
         reported: now,
@@ -344,7 +378,7 @@ pub fn run(start: StartArgs) -> ! {
         let r =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.borrow_mut().round()));
         if r.is_err() {
-            say("internal error in PID 1 (see the line above); going on");
+            say("notice start.internal_error see the line above; going on");
             std::thread::sleep(Duration::from_secs(1));
         }
     }
@@ -371,6 +405,23 @@ mod tests {
             );
         }
         assert!(check_own_capabilities("").is_err());
+    }
+
+    #[test]
+    fn halt_lines_have_the_fixed_format() {
+        let h = |code| Halt {
+            code,
+            detail: "d".into(),
+            next: "n",
+        };
+        assert_eq!(
+            halt_line(&h("runtime.socket_missing")),
+            "i3cm-start: waiting runtime.socket_missing d; next: n"
+        );
+        assert_eq!(
+            halt_line(&h("state.bad_permissions")),
+            "i3cm-start: halted state.bad_permissions d; next: n"
+        );
     }
 
     #[test]

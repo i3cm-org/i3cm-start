@@ -54,7 +54,8 @@ pub fn write_settings(
         return Err(Halt {
             code: "start.no_mode",
             detail: "no mode given and no saved state".into(),
-            next: "start the container with solo … or backend … (see the documented command)",
+            next:
+                "start the container with up single … or up backend … (see the documented command)",
         });
     }
     let v = settings(start, l, runtime_socket, controller_gid);

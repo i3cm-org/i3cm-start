@@ -575,6 +575,47 @@ fn self_connect_is_built_by_the_proxy() {
 }
 
 #[test]
+fn the_own_image_is_read_by_the_proxy() {
+    let image = format!("sha256:{}", "1".repeat(64));
+    let digest = format!("sha256:{}", "2".repeat(64));
+    let (i2, d2) = (image.clone(), digest.clone());
+    let handler: Handler = Arc::new(move |r: &Recorded| {
+        let j = |v: Value| serde_json::to_vec(&v).unwrap();
+        if r.path() == format!("/v1.44/containers/{OWN_ID}/json") {
+            return Some((
+                200,
+                j(json!({"Id": OWN_ID, "Image": i2,
+                    "Mounts": [{"Type": "bind", "Destination": SOCKET_MOUNT}]})),
+            ));
+        }
+        (r.path() == format!("/v1.44/images/{i2}/json")).then(|| {
+            (
+                200,
+                j(json!({"Id": i2, "RepoDigests": [format!("ghcr.io/i3cm-org/i3cm-start@{d2}")]})),
+            )
+        })
+    });
+    let e = env_with("ownimage", Some(handler));
+    let r = e.start();
+    e.runtime.clear();
+    let (status, body) = send(&r.controller_socket, "GET", "/i3cm/self", b"");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imageId"], json!(image));
+    assert_eq!(
+        body["repoDigests"],
+        json!([format!("ghcr.io/i3cm-org/i3cm-start@{digest}")])
+    );
+    // No list verified yet: not verifiable.
+    assert_eq!(body["listed"], "unverifiable");
+    assert!(e.runtime.all().iter().all(|x| x.method == "GET"));
+    assert_eq!(send(&r.controller_socket, "POST", "/i3cm/self", b"").0, 403);
+    assert_eq!(
+        send(&r.controller_socket, "GET", "/i3cm/self?x=1", b"").0,
+        403
+    );
+}
+
+#[test]
 fn self_connect_refuses_a_container_without_the_socket() {
     let handler: Handler = Arc::new(|r: &Recorded| {
         (r.path() == format!("/v1.44/containers/{OWN_ID}/json")).then(|| {

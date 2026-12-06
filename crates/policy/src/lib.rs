@@ -25,6 +25,7 @@ pub mod commands;
 pub mod create;
 pub mod image;
 mod json;
+pub mod launch;
 pub mod names;
 pub mod net;
 pub mod request;
