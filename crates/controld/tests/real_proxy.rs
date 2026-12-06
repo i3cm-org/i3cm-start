@@ -127,3 +127,75 @@ fn what_the_proxy_denies_never_reaches_the_runtime() {
         .collect();
     assert!(after.is_empty(), "{after:?}");
 }
+
+#[test]
+fn a_withdrawn_running_release_stays_and_is_fetched_hourly() {
+    use std::sync::atomic::Ordering;
+    let mut f = Fakes::with_real_proxy("real-proxy-withdrawn");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let set = f.proxyd.as_ref().unwrap().proxy.latch().release.set.clone();
+    assert_eq!(set, "2026.12");
+    // The list withdraws the running release.
+    f.repo.files.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 3, &[], true),
+    );
+    f.repo.publish(2);
+    let fetches = f.sources.list_fetches.load(Ordering::SeqCst);
+    c.forget_list_fetch();
+    c.reconcile()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert_eq!(f.sources.list_fetches.load(Ordering::SeqCst), fetches + 1);
+    let latch = f.proxyd.as_ref().unwrap().proxy.latch();
+    assert_eq!(
+        latch.targets_version.get("org"),
+        Some(&2),
+        "the new list was taken"
+    );
+    assert_eq!(
+        latch.release.set, "2026.12",
+        "the proxy keeps the running release"
+    );
+    let withdrawn = |f: &Fakes| {
+        f.lines()
+            .iter()
+            .filter(|l| l.contains("basis.withdrawn"))
+            .count()
+    };
+    assert_eq!(withdrawn(&f), 1);
+    // The fetch counts as done: the next pass within the hour fetches nothing and says
+    // nothing again; the next hour fetches, but the notice is not repeated.
+    c.reconcile().unwrap();
+    assert_eq!(f.sources.list_fetches.load(Ordering::SeqCst), fetches + 1);
+    c.forget_list_fetch();
+    c.reconcile().unwrap();
+    assert_eq!(f.sources.list_fetches.load(Ordering::SeqCst), fetches + 2);
+    assert_eq!(withdrawn(&f), 1);
+}
+
+#[test]
+fn the_own_image_listed_or_not_through_the_real_proxy() {
+    // Listed: the repo digest of the own image is the i3cm-start image of the list.
+    let f = Fakes::with_real_proxy("real-proxy-self-yes");
+    f.w().own_repo_digests = vec![format!("{START}@sha256:{}", digest(0x77))];
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(
+        f.lines().iter().all(|l| !l.contains("start.self_")),
+        "{:#?}",
+        f.lines()
+    );
+    // Not listed: another digest.
+    let g = Fakes::with_real_proxy("real-proxy-self-no");
+    g.w().own_repo_digests = vec![format!("{START}@sha256:{}", digest(0x78))];
+    Ctl::new(g.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", g.lines()));
+    assert!(g
+        .lines()
+        .iter()
+        .any(|l| l
+            == "i3cm-start: notice start.self_unlisted the own image is not named by the list"));
+}

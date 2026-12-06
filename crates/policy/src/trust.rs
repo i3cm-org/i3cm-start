@@ -207,7 +207,13 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                     continue;
                 }
                 let mut roles = Vec::new();
-                for r in &t.roles {
+                // ASSUMPTION: the image of i3cm-start itself is named in the list of i3cm-org
+                // with the role `start`; it is no role of a container behind the proxy, so the
+                // image is kept without roles (only `GET /i3cm/self` compares against it).
+                let own_image = source == Source::Org
+                    && t.name.ends_with("/i3cm-start")
+                    && t.roles == ["start"];
+                for r in t.roles.iter().filter(|_| !own_image) {
                     let Some(role) = Role::parse(r) else {
                         return deny(
                             "trust.target_invalid",

@@ -74,6 +74,8 @@ pub struct Ctl {
     pub skip_reported: Option<String>,
     /// This process counted its run in `stage.json`.
     counted: bool,
+    /// The code and release last reported about the chosen release (once per change).
+    release_reported: Option<(String, String)>,
     /// When this process last fetched the list (S1 is repeated only after the period of
     /// the list fetch).
     list_fetched: Option<Instant>,
@@ -194,6 +196,7 @@ impl Ctl {
             drift_seen: Default::default(),
             skip_reported: None,
             counted: false,
+            release_reported: None,
             list_fetched: None,
         }
     }
@@ -666,6 +669,14 @@ impl Ctl {
         self.s1()
     }
 
+    fn report_release_once(&mut self, code: &'static str, set: &str, text: &str) {
+        let key = (code.to_string(), set.to_string());
+        if self.release_reported.as_ref() != Some(&key) {
+            self.cfg.out.notice(code, text);
+            self.release_reported = Some(key);
+        }
+    }
+
     /// Makes the next [`Ctl::refresh_list`] fetch (the period is measured with the monotonic
     /// clock, which a test cannot advance).
     pub fn forget_list_fetch(&mut self) {
@@ -764,25 +775,40 @@ impl Ctl {
             return Err(Proxy::refused("trust-update", &r));
         }
         tuf::proxy::check_update_answer("org", &view, &r.body).map_err(tuf_stop)?;
-        // Choose the release.
+        // Choose the release. A release chosen earlier (in start.yaml) stays chosen: when the
+        // list withdraws it, it is reported once; when the list no longer names it, the
+        // controller keeps the copy it verified before, if it has one.
         let yaml = self.yaml().clone();
         let release = match &yaml.release {
             Some(set) => match release_by_set(&view, set) {
                 Some(r) => {
                     if r.withdrawn {
-                        self.cfg.out.notice(
+                        self.report_release_once(
                             "basis.withdrawn",
-                            &format!("the release {set} is withdrawn"),
+                            set,
+                            &format!("the release {set} is withdrawn; it stays in use"),
                         );
+                    } else {
+                        self.release_reported = None;
                     }
                     r
                 }
-                None => {
-                    return Err(Stop::failed(
-                        "release.unknown",
-                        format!("the list no longer names the chosen release {set}"),
-                    ))
-                }
+                None => match self.release.clone().filter(|r| &r.set == set) {
+                    Some(r) => {
+                        self.report_release_once(
+                            "release.unknown",
+                            set,
+                            &format!("the list no longer names the release {set}; it stays in use"),
+                        );
+                        r
+                    }
+                    None => {
+                        return Err(Stop::failed(
+                            "release.unknown",
+                            format!("the list no longer names the chosen release {set}"),
+                        ))
+                    }
+                },
             },
             // Nothing was changed, and the remedy can come from outside (a new release in the
             // list): a missing prerequisite, checked again with the next fetch of the list.
@@ -809,7 +835,14 @@ impl Ctl {
             ));
         }
         let r = self.proxy.release(&release.set)?;
-        if !r.ok() {
+        // The proxy refuses a withdrawn or unnamed release; for the release chosen earlier it
+        // keeps its earlier choice, which is what holds.
+        let kept = yaml.release.as_deref() == Some(release.set.as_str())
+            && matches!(
+                r.code().as_deref(),
+                Some("release.withdrawn") | Some("release.unknown")
+            );
+        if !r.ok() && !kept {
             return Err(Proxy::refused("release", &r));
         }
         if yaml.release.is_none() {
@@ -818,19 +851,21 @@ impl Ctl {
             y.write(&paths.ctl_file("start.yaml"))?;
             self.yaml = Some(y);
         }
-        // The own image, once per process (the hourly fetch does not repeat the notice).
+        // The own image, once per process (the hourly fetch does not ask again). Only a proxy
+        // that cannot identify the own container makes the image "cannot be checked"; any
+        // other error fails the stage, which is repeated.
         let first = self.view.is_none();
-        // The proxy may not identify the own container (no image id that is a digest, the
-        // runtime socket mounted elsewhere): then the image cannot be checked, which is the
-        // same case as "unverifiable", not a failure of the stage.
-        let me = match self.proxy.own_image() {
-            Ok(_) if !first => serde_json::json!({ "listed": "yes" }),
-            Ok(v) => v,
-            Err(e) if e.code() != "runtime.unreachable" => {
-                eprintln!("controller: GET /i3cm/self: {}", e.detail());
-                serde_json::json!({ "listed": "unverifiable" })
+        let me = if !first {
+            serde_json::json!({ "listed": "yes" })
+        } else {
+            match self.proxy.own_image() {
+                Ok(v) => v,
+                Err(e) if e.code() == "self.not_self" => {
+                    eprintln!("controller: GET /i3cm/self: {}", e.detail());
+                    serde_json::json!({ "listed": "unverifiable" })
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let listed = me["listed"].as_str().unwrap_or("unverifiable");
         let (code, text) = match listed {

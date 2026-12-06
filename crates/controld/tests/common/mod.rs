@@ -30,6 +30,7 @@ pub const UI: &str = "ghcr.io/i3cm-org/i3cm-ui";
 pub const DRONE: &str = "ghcr.io/i3cm-org/i3cm-drone";
 pub const PROXY: &str = "ghcr.io/i3cm-org/i3cm-proxy";
 pub const RUNNER: &str = "ghcr.io/i3cm-org/i3cm-runner";
+pub const START: &str = "ghcr.io/i3cm-org/i3cm-start";
 pub const PKG: &[u8] = b"mail package bytes";
 pub const SIG: &[u8] = b"mail signature";
 
@@ -102,6 +103,7 @@ pub fn org_files() -> BTreeMap<String, Vec<u8>> {
     );
     img(PROXY, "1.0.0", 0x55, &["proxy"], "own");
     img(RUNNER, "0.1.0", 0x66, &["runner"], "own");
+    img(START, "0.1.0", 0x77, &["start"], "own");
     f.insert(
         "modules/base-mail/1.4.0.json".into(),
         package_file("module", "base-mail", "1.4.0", PKG, SIG),
@@ -309,6 +311,8 @@ pub struct World {
     pub foreign_names: BTreeSet<String>,
     /// Names whose create succeeds but answers with a plain 409 (an own repetition).
     pub race_create: BTreeSet<String>,
+    /// Repo digests of the own image, as the runtime behind the real proxy reports them.
+    pub own_repo_digests: Vec<String>,
     next: u32,
 }
 
@@ -900,7 +904,8 @@ fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, 
         }));
     }
     if method == "GET" && p == format!("/images/sha256:{}/json", "a".repeat(64)) {
-        return ok(json!({"Id": format!("sha256:{}", "a".repeat(64)), "RepoDigests": []}));
+        return ok(json!({"Id": format!("sha256:{}", "a".repeat(64)),
+                         "RepoDigests": w.own_repo_digests}));
     }
     if method == "POST" && p.starts_with("/networks/") && p.ends_with("/connect") {
         return (200, vec![]);
@@ -1164,6 +1169,7 @@ impl Fakes {
             exit_by_cmd: BTreeMap::new(),
             foreign_names: BTreeSet::new(),
             race_create: BTreeSet::new(),
+            own_repo_digests: vec![],
             next: 0,
         }));
         let proxyd = if real {
