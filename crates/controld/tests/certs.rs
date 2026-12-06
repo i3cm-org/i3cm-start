@@ -566,3 +566,37 @@ fn names_that_would_leave_their_directory_are_refused_everywhere() {
     assert_eq!(a.code, 0, "{a:?}");
     assert!(!a.text.contains("Bad.Name"));
 }
+
+#[test]
+fn reset_state_changes_nothing_when_ctl_cannot_be_renamed() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        // User 0 writes in any directory: the case cannot be shown here.
+        eprintln!("skipped: runs as user 0");
+        return;
+    }
+    let (f, shared, _) = started("reset-no-rename");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, b"");
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    // Like the image: the state directory is not the controller's to write in (0:0 0755
+    // there; here a directory without write permission for its user).
+    let state = f.dir.join("state");
+    let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("reset.cannot_rename")),
+        "{a:?}"
+    );
+    assert!(h.admin_calls.borrow().is_empty());
+    assert!(proxy.latch().ready);
+    assert!(f.ctl("start.yaml").exists());
+    assert!(shared.halt().is_none());
+}

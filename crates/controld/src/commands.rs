@@ -1120,6 +1120,23 @@ fn reset_state(
         ));
     }
     let ctl = paths.ctl();
+    // The controller renames `ctl/` in its parent: without the right to write there, it stops
+    // here, before the proxy is reset, and nothing changes.
+    if ctl.exists() {
+        if let Err(e) = can_rename_in(&paths.state) {
+            return Ok(Answer::fail(
+                EXIT_PREREQUISITE,
+                "reset.cannot_rename",
+                format!(
+                    "the controller cannot rename {} in {}: {e}; nothing was changed",
+                    ctl.display(),
+                    paths.state.display()
+                ),
+                "this build cannot set the state aside in this layout; keep the state and \
+                 restore the data volumes with restore",
+            ));
+        }
+    }
     if req.has("--check") {
         return Ok(Answer::ok(String::new(), json!({"state": ctl.exists()})));
     }
@@ -1170,6 +1187,14 @@ fn reset_state(
         text,
         json!({"setAside": aside, "proxyReset": true}),
     ))
+}
+
+/// Whether the controller may create and remove entries in `dir` (a probe directory is made
+/// and removed at once).
+fn can_rename_in(dir: &std::path::Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".reset-probe-{}", std::process::id()));
+    std::fs::create_dir(&probe)?;
+    std::fs::remove_dir(&probe)
 }
 
 /// `backup [--json]`: a new backup volume, checked by reading back.
