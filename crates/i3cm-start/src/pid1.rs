@@ -132,8 +132,45 @@ pub fn controld_command() -> Command {
     c
 }
 
-fn spawn(mut c: Command) -> std::io::Result<u32> {
-    c.spawn().map(|child| child.id())
+/// The code of the last `halted` line each child wrote.
+pub type Reasons = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>;
+
+/// Longest output line of a child that is passed on whole.
+const MAX_LINE: usize = 64 * 1024;
+
+/// Starts a child with its standard output through PID 1: every line is passed on
+/// unchanged, and the code of a `halted` line is kept for `state.json`.
+fn spawn(mut c: Command, name: &'static str, reasons: Reasons) -> std::io::Result<u32> {
+    use std::io::{BufRead, Read, Write};
+    let mut child = c.stdout(Stdio::piped()).spawn()?;
+    let id = child.id();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut r = std::io::BufReader::new(out);
+            loop {
+                let mut line = Vec::new();
+                match (&mut r).take(MAX_LINE as u64).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line);
+                if let Some(code) = crate::pidstate::halted_code(text.trim_end()) {
+                    if let Ok(mut m) = reasons.lock() {
+                        m.insert(name.to_string(), code);
+                    }
+                }
+                let mut o = std::io::stdout().lock();
+                let _ = o.write_all(&line);
+                if !line.ends_with(b"\n") {
+                    let _ = o.write_all(b"\n");
+                }
+                let _ = o.flush();
+            }
+        });
+    }
+    // The handle is not kept: PID 1 reaps every child itself.
+    std::mem::forget(child);
+    Ok(id)
 }
 
 const START_COMMAND: &str = "start the container with --cap-drop ALL --cap-add SETUID \
@@ -228,6 +265,13 @@ pub fn limit_self() -> Result<(), Halt> {
 /// `SIGTERM`. Ending would make `--restart always` loop.
 pub fn halt_forever(h: Halt) -> ! {
     let _ = sys::block(SIGNALS);
+    let run_dir = Layout::container().run_dir;
+    // Commands read the halt from here; `/run` is a tmpfs, the directory may be missing.
+    if !run_dir.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().mode(0o755).create(&run_dir);
+    }
+    let _ = crate::pidstate::write(&run_dir, &halt_state(&h));
     loop {
         report(&h);
         let until = Instant::now() + REPEAT;
@@ -243,6 +287,35 @@ pub fn halt_forever(h: Halt) -> ! {
     }
 }
 
+/// `state.json` for a halt of PID 1 itself.
+pub fn halt_state(h: &Halt) -> crate::pidstate::Pid1State {
+    let mut s = crate::pidstate::Pid1State::default();
+    if WAITING.contains(&h.code) {
+        s.waiting = Some(h.code.to_string());
+    } else {
+        s.halted = Some(h.code.to_string());
+    }
+    s
+}
+
+/// `state.json` while the children run: a child stopped with exit 4 makes PID 1 halted
+/// with `child.stopped`, the child's name and the code of its last `halted` line.
+pub fn children_state(
+    children: &[(&'static str, &'static str)],
+    reasons: &std::collections::BTreeMap<String, String>,
+) -> crate::pidstate::Pid1State {
+    let mut s = crate::pidstate::Pid1State::default();
+    for (name, state) in children {
+        s.children.insert(name.to_string(), state.to_string());
+    }
+    if let Some((name, _)) = children.iter().find(|(_, st)| *st == "stopped") {
+        s.halted = Some("child.stopped".into());
+        s.child = Some(name.to_string());
+        s.reason = reasons.get(*name).cloned();
+    }
+    s
+}
+
 /// The state of PID 1 between rounds of its loop.
 struct State {
     start: StartArgs,
@@ -251,6 +324,30 @@ struct State {
     last_halt: Option<Halt>,
     reported: Instant,
     next_check: Instant,
+    reasons: Reasons,
+    written: Option<crate::pidstate::Pid1State>,
+}
+
+impl State {
+    /// Writes `state.json` when it changed.
+    fn publish(&mut self, s: crate::pidstate::Pid1State) {
+        if self.written.as_ref() != Some(&s)
+            && crate::pidstate::write(&self.layout.run_dir, &s).is_ok()
+        {
+            self.written = Some(s);
+        }
+    }
+
+    fn current(&self) -> Option<crate::pidstate::Pid1State> {
+        match (&self.sup, &self.last_halt) {
+            (Some(sup), _) => {
+                let reasons = self.reasons.lock().map(|m| m.clone()).unwrap_or_default();
+                Some(children_state(&sup.children(), &reasons))
+            }
+            (None, Some(h)) => Some(halt_state(h)),
+            (None, None) => None,
+        }
+    }
 }
 
 impl State {
@@ -267,15 +364,20 @@ impl State {
                         say("notice start.resumed prerequisites in order again");
                     }
                     let settings = self.layout.settings.clone();
+                    let (r1, r2) = (self.reasons.clone(), self.reasons.clone());
                     self.sup = Some(Supervisor::new(
                         vec![
                             ChildSpec {
                                 name: "proxyd",
-                                spawn: Box::new(move || spawn(proxyd_command(&settings))),
+                                spawn: Box::new(move || {
+                                    spawn(proxyd_command(&settings), "proxyd", r1.clone())
+                                }),
                             },
                             ChildSpec {
                                 name: "controld",
-                                spawn: Box::new(|| spawn(controld_command())),
+                                spawn: Box::new(move || {
+                                    spawn(controld_command(), "controld", r2.clone())
+                                }),
                             },
                         ],
                         Box::new(|line| say(&line)),
@@ -292,6 +394,10 @@ impl State {
                     self.next_check = now + RECHECK;
                 }
             }
+        }
+        // The first version before the children start, then on every change.
+        if let Some(st) = self.current() {
+            self.publish(st);
         }
         if let Some(s) = self.sup.as_mut() {
             s.start_due(now);
@@ -321,6 +427,9 @@ impl State {
             None => {
                 sys::reap();
             }
+        }
+        if let Some(st) = self.current() {
+            self.publish(st);
         }
     }
 }
@@ -373,6 +482,8 @@ pub fn run(start: StartArgs) -> ! {
         last_halt: None,
         reported: now,
         next_check: now,
+        reasons: Default::default(),
+        written: None,
     });
     loop {
         let r =
@@ -405,6 +516,36 @@ mod tests {
             );
         }
         assert!(check_own_capabilities("").is_err());
+    }
+
+    #[test]
+    fn state_for_commands() {
+        let h = Halt {
+            code: "runtime.socket_missing",
+            detail: "d".into(),
+            next: "n",
+        };
+        assert_eq!(
+            halt_state(&h).waiting.as_deref(),
+            Some("runtime.socket_missing")
+        );
+        let h = Halt {
+            code: "state.no_volume",
+            detail: "d".into(),
+            next: "n",
+        };
+        assert_eq!(halt_state(&h).halted.as_deref(), Some("state.no_volume"));
+        let mut reasons = std::collections::BTreeMap::new();
+        reasons.insert("controld".to_string(), "ctl.socket".to_string());
+        let s = children_state(
+            &[("proxyd", "running"), ("controld", "restarting")],
+            &reasons,
+        );
+        assert_eq!((s.halted, s.reason), (None, None));
+        let s = children_state(&[("proxyd", "running"), ("controld", "stopped")], &reasons);
+        assert_eq!(s.halted.as_deref(), Some("child.stopped"));
+        assert_eq!(s.child.as_deref(), Some("controld"));
+        assert_eq!(s.reason.as_deref(), Some("ctl.socket"));
     }
 
     #[test]

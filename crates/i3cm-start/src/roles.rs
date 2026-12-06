@@ -103,8 +103,9 @@ pub fn wait_for_socket(path: &Path, every: Duration, mut waiting: impl FnMut()) 
     }
 }
 
-/// The controller: it waits for the proxy socket, then runs the start and stays; a named
-/// case ends it with exit 4 (PID 1 then stops it until a person decides).
+/// The controller: it waits for the proxy socket, then runs the start and stays; after a
+/// named case it rests and keeps serving its command socket. Only a command socket it
+/// cannot bind ends it with exit 4 (PID 1 then stops it until a person decides).
 pub fn controld() -> ! {
     sys::set_umask(0o077);
     sys::ignore_signals(IGNORED_SIGNALS);

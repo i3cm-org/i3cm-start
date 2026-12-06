@@ -84,16 +84,37 @@ pub fn run(c: &Command, terminal: bool) -> i32 {
     become_controller();
     match controld::ctlsock::call(&ctl_socket(), &request(c), Duration::from_secs(900)) {
         Ok(a) => print(c, &a, terminal),
-        // ASSUMPTION: a controller that does not answer is an error without a class of its
-        // own (exit 1); its log names the reason (for example a named case).
-        Err(e) => output::fail(
-            exit::ERROR,
-            "ctl.unavailable",
-            &format!("the controller does not answer: {e}"),
-            "read the log of the container i3cm-start",
-            c.json(),
-        ),
+        Err(e) => {
+            let state = crate::pidstate::read(&crate::layout::Layout::container().run_dir);
+            print(c, &unanswered(&e, state.as_ref()), terminal)
+        }
     }
+}
+
+/// The answer when the controller does not answer, after `state.json` of PID 1: a halt is
+/// exit 4 with the child's reason (or the code of PID 1), a missing prerequisite exit 3,
+/// anything else (also a missing or unreadable file) exit 1 `ctl.unavailable`. The content
+/// of the file is the data of the answer (`status --json` shows it).
+pub fn unanswered(err: &str, state: Option<&crate::pidstate::Pid1State>) -> Answer {
+    let detail = format!("the controller does not answer: {err}");
+    let next = "read the log of the container i3cm-start";
+    let mut a = match state {
+        Some(s) if s.halted.is_some() => {
+            let code = s.reason.clone().or(s.halted.clone()).unwrap_or_default();
+            Answer::fail(exit::STOPPED, &code, detail, next)
+        }
+        Some(s) if s.waiting.is_some() => Answer::fail(
+            exit::PREREQUISITE,
+            s.waiting.as_deref().unwrap_or_default(),
+            detail,
+            next,
+        ),
+        _ => Answer::fail(exit::ERROR, "ctl.unavailable", detail, next),
+    };
+    if let Some(s) = state {
+        a.data = s.to_json();
+    }
+    a
 }
 
 #[cfg(test)]
@@ -122,5 +143,32 @@ mod tests {
         let mut a = Answer::fail(8, "confirm.missing", "d", "n");
         a.secret = Some("link".into());
         assert_eq!(print(&c, &a, true), 8);
+    }
+
+    #[test]
+    fn without_the_controller_the_state_of_pid1_decides() {
+        use crate::pidstate::Pid1State;
+        let a = unanswered("refused", None);
+        assert_eq!((a.code, a.id.as_deref()), (1, Some("ctl.unavailable")));
+        let mut s = Pid1State {
+            halted: Some("child.stopped".into()),
+            child: Some("controld".into()),
+            reason: Some("ctl.socket".into()),
+            ..Default::default()
+        };
+        let a = unanswered("refused", Some(&s));
+        assert_eq!((a.code, a.id.as_deref()), (4, Some("ctl.socket")));
+        assert_eq!(a.data["child"], "controld");
+        s.reason = None;
+        assert_eq!(
+            unanswered("x", Some(&s)).id.as_deref(),
+            Some("child.stopped")
+        );
+        let w = Pid1State {
+            waiting: Some("runtime.socket_missing".into()),
+            ..Default::default()
+        };
+        assert_eq!(unanswered("x", Some(&w)).code, 3);
+        assert_eq!(unanswered("x", Some(&Pid1State::default())).code, 1);
     }
 }

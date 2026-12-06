@@ -90,6 +90,24 @@ impl Supervisor {
             .and_then(|s| s.pid)
     }
 
+    /// Each child and its state: `running`, `stopped` (for good, after exit 4) or
+    /// `restarting`.
+    pub fn children(&self) -> Vec<(&'static str, &'static str)> {
+        self.slots
+            .iter()
+            .map(|s| {
+                let state = if s.stopped {
+                    "stopped"
+                } else if s.pid.is_some() {
+                    "running"
+                } else {
+                    "restarting"
+                };
+                (s.spec.name, state)
+            })
+            .collect()
+    }
+
     /// Whether a child is stopped for good (until the container restarts).
     pub fn is_stopped(&self, name: &str) -> bool {
         self.slots.iter().any(|s| s.spec.name == name && s.stopped)

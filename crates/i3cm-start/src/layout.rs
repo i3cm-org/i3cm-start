@@ -154,13 +154,41 @@ pub fn check_dir(rule: &DirRule) -> Result<bool, Halt> {
 /// Mode of the state root while a directory is created there for another user.
 pub const OPEN_MODE: u32 = 0o1733;
 
-fn create_dir(rule: &DirRule, euid: u32, parent_mode: u32) -> std::io::Result<()> {
+fn create_dir(rule: &DirRule, euid: u32, parent_mode: u32, exclusive: bool) -> std::io::Result<()> {
     if rule.uid == euid {
         fs::DirBuilder::new().mode(rule.mode).create(&rule.path)?;
         // The umask may have taken bits away.
         return fs::set_permissions(&rule.path, fs::Permissions::from_mode(rule.mode));
     }
-    create_dir_as(rule, parent_mode)
+    create_dir_as(rule, parent_mode, exclusive)
+}
+
+/// What a parent left open for a moment must hold before it gets its fixed mode back: the
+/// new directory (no link) with its owner and mode, and with `exclusive` nothing else.
+pub fn check_created(rule: &DirRule, exclusive: bool) -> std::io::Result<()> {
+    let m = fs::symlink_metadata(&rule.path)?;
+    if !m.file_type().is_dir() || m.uid() != rule.uid || m.mode() & 0o7777 != rule.mode {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory of user {} with mode {:o}",
+            rule.path.display(),
+            rule.uid,
+            rule.mode
+        )));
+    }
+    if exclusive {
+        let parent = rule.path.parent().unwrap_or(Path::new("/"));
+        for e in fs::read_dir(parent)? {
+            let e = e?;
+            if Some(e.file_name().as_os_str()) != rule.path.file_name() {
+                return Err(std::io::Error::other(format!(
+                    "{} appeared in {} while it was open",
+                    e.file_name().to_string_lossy(),
+                    parent.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Creates a directory owned by another user without `CAP_CHOWN` (the container has only
@@ -169,7 +197,7 @@ fn create_dir(rule: &DirRule, euid: u32, parent_mode: u32) -> std::io::Result<()
 /// (mode 1733), a child process takes the user and creates the directory, then the parent
 /// gets its fixed mode `parent_mode` back. Nothing else runs in the container at this point;
 /// a parent left at 1733 by a crash is recognised and repaired by the next start.
-fn create_dir_as(rule: &DirRule, parent_mode: u32) -> std::io::Result<()> {
+fn create_dir_as(rule: &DirRule, parent_mode: u32, exclusive: bool) -> std::io::Result<()> {
     let parent = rule
         .path
         .parent()
@@ -196,17 +224,25 @@ fn create_dir_as(rule: &DirRule, parent_mode: u32) -> std::io::Result<()> {
     } else {
         -1
     };
+    let helper_ok =
+        child > 0 && waited == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+    // Checked before the parent is closed again.
+    let checked = if helper_ok {
+        check_created(rule, exclusive)
+    } else {
+        Ok(())
+    };
     let restore = fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode));
     if child < 0 || waited != child {
         return Err(std::io::Error::other("cannot start the helper process"));
     }
     restore?;
-    if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
+    if !helper_ok {
         return Err(std::io::Error::other(format!(
             "creating it as user {uid} failed"
         )));
     }
-    Ok(())
+    checked
 }
 
 /// Creates missing directories and checks all of them. Returns notes for the log.
@@ -220,24 +256,22 @@ pub fn prepare_dirs(
         check_volume(&l.state_root, &read_mountinfo())?;
     }
     let rules = dir_rules(l, root_uid, controller);
-    // A crash while a directory was created for another user leaves its parent at 1733:
-    // our own state, so it is put back.
-    for parent in rules.iter().filter(|r| r.uid == root_uid) {
-        let Ok(m) = fs::symlink_metadata(&parent.path) else {
-            continue;
-        };
+    let root_mode = rules[0].mode;
+    // A crash while a directory was created for another user leaves the root of the volume
+    // at 1733: our own state, so it is put back. (`/run` is a tmpfs and empty after every
+    // start; the rule is for the volume only.)
+    if let Ok(m) = fs::symlink_metadata(&l.state_root) {
         if m.is_dir() && m.uid() == root_uid && m.mode() & 0o7777 == OPEN_MODE {
-            let mode = parent.mode;
-            fs::set_permissions(&parent.path, fs::Permissions::from_mode(mode)).map_err(|e| {
-                Halt {
+            fs::set_permissions(&l.state_root, fs::Permissions::from_mode(root_mode)).map_err(
+                |e| Halt {
                     code: "state.bad_permissions",
-                    detail: format!("{}: {e}", parent.path.display()),
+                    detail: format!("{}: {e}", l.state_root.display()),
                     next: "restore owner and mode as documented",
-                }
-            })?;
+                },
+            )?;
             notes.push(format!(
-                "{} was left at mode 1733 by an interrupted start; set back to {mode:o}",
-                parent.path.display()
+                "{} was left at mode 1733 by an interrupted start; set back to {root_mode:o}",
+                l.state_root.display()
             ));
         }
     }
@@ -260,7 +294,10 @@ pub fn prepare_dirs(
             ));
         }
         if !check_dir(rule)? {
-            if let Err(e) = create_dir(rule, crate::sys::euid(), parent_mode) {
+            // Below the run directory nothing but the new directory may stand when its parent
+            // was open: every hand-over of PID 1 is written there afterwards.
+            let exclusive = rule.path.parent() == Some(l.run_dir.as_path());
+            if let Err(e) = create_dir(rule, crate::sys::euid(), parent_mode, exclusive) {
                 return halt(
                     "state.bad_permissions",
                     format!("cannot create {}: {e}", rule.path.display()),
@@ -538,6 +575,30 @@ mod tests {
     }
 
     #[test]
+    fn a_created_directory_is_checked_before_its_parent_closes() {
+        let base = temp_dir("created");
+        let dir = base.join("ctl");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let rule = DirRule {
+            path: dir.clone(),
+            uid: me().0,
+            gid: me().1,
+            mode: 0o700,
+        };
+        check_created(&rule, true).unwrap();
+        // Something else appeared beside it.
+        fs::write(base.join("start-args.json"), b"{}").unwrap();
+        assert!(check_created(&rule, true).is_err());
+        check_created(&rule, false).unwrap();
+        fs::remove_file(base.join("start-args.json")).unwrap();
+        // A link in its place.
+        fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&base, &dir).unwrap();
+        assert!(check_created(&rule, true).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn the_state_root_must_be_a_mount_point() {
         let info = "22 1 0:21 / / rw,relatime - overlay overlay rw\n\
                     40 22 0:45 / /var/lib/i3cm-start rw,nosuid - ext4 /dev/vda1 rw\n\
@@ -638,7 +699,7 @@ mod tests {
             gid: 10001,
             mode: 0o700,
         };
-        assert!(create_dir(&rule, crate::sys::euid(), 0o755).is_err());
+        assert!(create_dir(&rule, crate::sys::euid(), 0o755, false).is_err());
         assert_eq!(fs::metadata(&l.state_root).unwrap().mode() & 0o7777, 0o755);
         assert!(!l.ctl.exists());
         fs::remove_dir_all(&base).unwrap();
