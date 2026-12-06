@@ -175,6 +175,21 @@ fn read_request(s: &UnixStream) -> Result<(String, String, Vec<u8>), String> {
     Ok((method, target, body))
 }
 
+/// Connections served at the same time; further ones wait.
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// A taken connection slot, given back when the connection ends.
+struct Slot(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.0;
+        let mut n = m.lock().unwrap_or_else(|p| p.into_inner());
+        *n = n.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
 /// Serves the socket at `path` until the process ends; each request is handed to `handle`.
 /// `allowed` are the user ids that may connect.
 pub fn serve<F>(path: &Path, allowed: Vec<u32>, handle: F) -> std::io::Result<()>
@@ -183,15 +198,34 @@ where
 {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(path);
-    let l = UnixListener::bind(path)?;
+    // The socket is created with mode 0600 (no window with wider rights), whatever umask
+    // the process has.
+    // SAFETY: umask has no preconditions; the old mask is put back right after the bind.
+    let old = unsafe { libc::umask(0o177) };
+    let bound = UnixListener::bind(path);
+    // SAFETY: as above.
+    unsafe { libc::umask(old) };
+    let l = bound?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let handle = std::sync::Arc::new(handle);
+    let slots = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
+            // At most MAX_CONNECTIONS at a time; further ones wait here.
+            {
+                let (m, cv) = &*slots;
+                let mut n = m.lock().unwrap_or_else(|p| p.into_inner());
+                while *n >= MAX_CONNECTIONS {
+                    n = cv.wait(n).unwrap_or_else(|p| p.into_inner());
+                }
+                *n += 1;
+            }
             let handle = handle.clone();
             let allowed = allowed.clone();
+            let slots = slots.clone();
             std::thread::spawn(move || {
+                let _slot = Slot(slots);
                 if !peer_uid(&s).is_some_and(|u| allowed.contains(&u)) {
                     respond(
                         &mut s,

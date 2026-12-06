@@ -38,6 +38,8 @@ pub const NETWORKS: [(&str, bool); 4] = [
     ("ctl", true),
     ("relay", true),
 ];
+/// How often the list is fetched.
+pub const LIST_PERIOD: Duration = Duration::from_secs(3600);
 /// The volumes of the base set the controller creates (by suffix after the prefix).
 pub const VOLUMES: [&str; 5] = ["_pgdata", "_modules", "_data", "_pkg", "-basis-secret"];
 /// The volumes that hold data.
@@ -70,6 +72,11 @@ pub struct Ctl {
     pub drift_seen: std::collections::BTreeSet<String>,
     /// Why the reconcile last left the base set alone, once reported.
     pub skip_reported: Option<String>,
+    /// This process counted its run in `stage.json`.
+    counted: bool,
+    /// When this process last fetched the list (S1 is repeated only after the period of
+    /// the list fetch).
+    list_fetched: Option<Instant>,
 }
 
 /// How a member of the base set was found.
@@ -147,20 +154,18 @@ pub fn valid_token(t: &str) -> bool {
     !t.is_empty() && t.len() <= 4096 && t.bytes().all(|c| c.is_ascii_graphic())
 }
 
-/// The invitation link in the output of `invite`.
+/// The invitation link in the output of `invite`: only a line with `#invite=` counts (an
+/// error message of the kernel is never taken for a link).
 pub fn link_from_invite(out: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(out).to_string();
     text.lines()
         .map(str::trim)
         .find(|l| l.contains("#invite="))
-        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
         .filter(|l| l.bytes().all(|c| c.is_ascii_graphic()))
         .map(str::to_string)
 }
 
 /// File name of the invitation link of a tenant and login below `ctl/secrets/`.
-// ASSUMPTION: the product is English throughout; the link file is called
-// `invite-<tenant>-<login>.txt` instead of the German name of the specification.
 pub fn invite_file(tenant: &str, login: &str) -> String {
     format!("invite-{tenant}-{login}.txt")
 }
@@ -188,6 +193,8 @@ impl Ctl {
             open_op: None,
             drift_seen: Default::default(),
             skip_reported: None,
+            counted: false,
+            list_fetched: None,
         }
     }
 
@@ -418,7 +425,8 @@ impl Ctl {
                     _ => "failed",
                 };
                 // A stage that ended `ok` before keeps that entry; the failure is in the line.
-                if !was_done {
+                // Without the lock (a second controller) nothing is written.
+                if !was_done && self.lock.is_some() {
                     self.log.begin(&id, &started);
                     self.log
                         .end(&id, &now_text(&self.cfg), result, Some(e.code()));
@@ -441,8 +449,11 @@ impl Ctl {
         self.log = StageLog::read(&stage_path)?;
         self.log.format = 1;
         self.stage(0, "Checks", Ctl::s0)?;
-        // Counted once the lock is held.
-        self.log.run += 1;
+        // Counted once per process, once the lock is held.
+        if !self.counted {
+            self.log.run += 1;
+            self.counted = true;
+        }
         self.write_log()?;
         self.stage(1, "List", Ctl::s1)?;
         self.stage(2, "Images", Ctl::s2)?;
@@ -509,6 +520,8 @@ impl Ctl {
         }
         if self.lock.is_none() {
             self.lock = Some(Lock::take(&paths.ctl_file("lock"))?);
+            // Temporary files of an interrupted write (they may hold secrets).
+            remove_temporaries(&paths.ctl());
         }
         let probe = self.proxy.probe().map_err(|e| {
             Stop::waiting(
@@ -618,6 +631,16 @@ impl Ctl {
         }
         // ASSUMPTION: whether the port is free, whether the own container is durable
         // and hardened cannot be read through the proxy; S0 does not check them here.
+        // The connection to the control network, as soon as it exists (a replaced container
+        // of i3cm-start is not connected yet).
+        if self
+            .proxy
+            .networks()?
+            .iter()
+            .any(|n| n.name == format!("{prefix}-ctl"))
+        {
+            self.proxy.self_connect()?;
+        }
         // Left-over start tokens revoke themselves, if the kernel answers; otherwise S9.
         if !Issued::read(&paths.secret("issued.json"))?
             .tokens
@@ -633,6 +656,14 @@ impl Ctl {
     // ---------------------------------------------------------------- S1
 
     fn s1(&mut self) -> Result<(), Stop> {
+        // A retry of the run (the kernel did not answer in S5, say) does not fetch the list
+        // again before the period of the list fetch is over.
+        if self.view.is_some()
+            && self.release.is_some()
+            && self.list_fetched.is_some_and(|t| t.elapsed() < LIST_PERIOD)
+        {
+            return Ok(());
+        }
         let paths = self.cfg.paths.clone();
         let anchor_path = paths.trust.join("root.json");
         let anchor = read_optional(&anchor_path)?.ok_or_else(|| {
@@ -807,6 +838,7 @@ impl Ctl {
             self.cfg.out.notice(code, text);
         }
         self.view = Some(view);
+        self.list_fetched = Some(Instant::now());
         self.org = Some(org);
         self.release = Some(release);
         Ok(())
@@ -1058,8 +1090,11 @@ impl Ctl {
                 self.proxy.start(&name)?;
             }
             self.wait_kernel()?;
+            if let Some(mut op) = self.open_op.take() {
+                op.state = "done".into();
+                op.write(&op_path)?;
+            }
             Operation::clear(&op_path)?;
-            self.open_op = None;
         }
         Ok(())
     }
@@ -1520,6 +1555,22 @@ impl Ctl {
     }
 }
 
+/// Deletes temporary files (`.<name>.tmp-<pid>`) below `dir`, recursively.
+pub fn remove_temporaries(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            remove_temporaries(&e.path());
+        } else if t.is_file() && name.starts_with('.') && name.contains(".tmp-") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// The containers an open `repair` named: `params.containers`, or else its `step`.
 pub fn repair_names(op: &Operation) -> Vec<String> {
     let listed: Vec<String> = op
@@ -1576,6 +1627,7 @@ mod tests {
             link_from_invite(b"note\nhttp://localhost:8090/#invite=xyz\n").as_deref(),
             Some("http://localhost:8090/#invite=xyz")
         );
+        assert_eq!(link_from_invite(b"error: tenant unknown\n"), None);
         assert_eq!(invite_file("dev", "admin"), "invite-dev-admin.txt");
         let v = serde_json::json!({"RepoDigests": ["a/b@sha256:00"]});
         assert!(repo_digest_matches(&v, "a/b@sha256:00", "sha256:00"));

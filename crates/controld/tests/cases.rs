@@ -114,6 +114,24 @@ fn a_second_controller_halts() {
     std::fs::create_dir_all(f.dir.join("state/ctl")).unwrap();
     let _held = Lock::take(&f.ctl("lock")).unwrap();
     assert_eq!(run(&f).unwrap_err().code(), "state.second_controller");
+    // Without the lock nothing is written.
+    assert!(!f.ctl("stage.json").exists());
+}
+
+#[test]
+fn temporaries_go_and_the_run_is_counted_once_per_process() {
+    let f = Fakes::new("tmp");
+    std::fs::create_dir_all(f.dir.join("state/ctl/secrets")).unwrap();
+    let tmp = f.ctl("secrets/.db-password.tmp-4242");
+    std::fs::write(&tmp, "half").unwrap();
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(!tmp.exists());
+    c.run().unwrap();
+    assert_eq!(StageLog::read(&f.ctl("stage.json")).unwrap().run, 1);
+    // The second run of the same process did not fetch the list again.
+    use std::sync::atomic::Ordering;
+    assert_eq!(f.sources.list_fetches.load(Ordering::SeqCst), 1);
 }
 
 #[test]

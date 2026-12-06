@@ -184,6 +184,8 @@ pub struct TestSources {
     pub repo: Arc<MemoryRepo>,
     pub downloads: Mutex<BTreeMap<String, Vec<u8>>>,
     pub fetched: Mutex<Vec<String>>,
+    /// How often the list was fetched.
+    pub list_fetches: AtomicU32,
 }
 
 impl cosign::registry::Http for TestSources {
@@ -212,6 +214,7 @@ impl cosign::registry::Http for TestSources {
 
 impl Sources for TestSources {
     fn list(&self) -> Result<Box<dyn tuf::Fetch>, String> {
+        self.list_fetches.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(SharedRepo(self.repo.clone())))
     }
     fn registry(&self) -> &dyn cosign::registry::Http {
@@ -1217,6 +1220,7 @@ impl Fakes {
             repo: repo.mem.clone(),
             downloads: Mutex::new(downloads),
             fetched: Mutex::new(vec![]),
+            list_fetches: AtomicU32::new(0),
         });
         let f = Fakes {
             world,
