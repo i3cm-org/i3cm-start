@@ -1104,7 +1104,7 @@ fn raise_serial(f: &mut Fakes, serial: u64) {
 
 #[test]
 fn a_restart_after_a_higher_serial_renders_from_the_choice() {
-    let mut f = Fakes::with_real_proxy("x26-15-restart");
+    let mut f = Fakes::with_real_proxy("choice-restart-higher-serial");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     let serial = f.proxyd.as_ref().unwrap().proxy.latch().release.serial;
@@ -1184,7 +1184,7 @@ fn s2_takes_the_chosen_image_from_the_list_from_the_host_or_by_its_digest() {
 
 #[test]
 fn images_of_the_choice_hold_without_the_list_and_check_create_has_no_effect() {
-    let mut f = Fakes::with_real_proxy("x26-15-choice");
+    let mut f = Fakes::with_real_proxy("choice-images-without-list");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     // A trust update strikes the kernel digest of the choice.
@@ -1288,7 +1288,7 @@ fn confirm(name: &str) -> controld::ctlsock::CommandRequest {
 
 #[test]
 fn repair_checks_before_it_deletes_and_renders_from_the_choice() {
-    let mut f = Fakes::with_real_proxy("x26-15-repair");
+    let mut f = Fakes::with_real_proxy("choice-repair-checks-first");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     // The list strikes the kernel digest of the choice and raises the serial.
@@ -1388,7 +1388,7 @@ fn repair_checks_before_it_deletes_and_renders_from_the_choice() {
 #[test]
 fn a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
     for case in ["struck", "withdrawn"] {
-        let mut f = Fakes::with_real_proxy(&format!("x26-15-{case}"));
+        let mut f = Fakes::with_real_proxy(&format!("choice-struck-or-withdrawn-{case}"));
         let mut c = Ctl::new(f.config());
         c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
         let before = f.proxyd.as_ref().unwrap().proxy.latch().release.clone();
@@ -1435,7 +1435,7 @@ fn a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
 
 #[test]
 fn repair_replaces_database_kernel_and_ui_without_role_exists() {
-    let f = Fakes::with_real_proxy("x26-15-all");
+    let f = Fakes::with_real_proxy("choice-repair-all-members");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     let names = ["i3cm-basis-db", "i3cm-basis-kernel", "i3cm-basis-ui"];

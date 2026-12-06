@@ -1294,7 +1294,7 @@ fn new_controller_on_new_ctl(f: &Fakes) -> (Shared, controld::stop::Stop) {
 
 #[test]
 fn reset_state_whole_run_leaves_a_proxy_before_ready_and_a_new_start() {
-    let (f, shared, _) = started("x26-whole");
+    let (f, shared, _) = started("reset-whole-run");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     halt_without_data(&f, &shared);
     let mut h = host(&f, &shared, b"");
@@ -1317,7 +1317,7 @@ fn reset_state_whole_run_leaves_a_proxy_before_ready_and_a_new_start() {
 
 #[test]
 fn reset_abort_after_the_state_was_set_aside_puts_it_back() {
-    let (f, shared, _) = started("x26-abort-r3");
+    let (f, shared, _) = started("reset-abort-after-aside");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     let before = proxy.latch();
     halt_without_data(&f, &shared);
@@ -1382,7 +1382,7 @@ fn reset_abort_after_the_state_was_set_aside_puts_it_back() {
 
 #[test]
 fn reset_abort_survives_crashes_and_refuses_a_healthy_instance() {
-    let (f, shared, _) = started("x26-abort-crash");
+    let (f, shared, _) = started("reset-abort-crashes");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     // On a healthy instance: exit 3, the controller keeps running.
     let h = host(&f, &shared, b"");
@@ -1433,7 +1433,7 @@ fn reset_abort_survives_crashes_and_refuses_a_healthy_instance() {
 
 #[test]
 fn reset_state_a_second_call_at_once_is_busy() {
-    let (f, shared, _) = started("x26-busy");
+    let (f, shared, _) = started("reset-second-busy");
     halt_without_data(&f, &shared);
     let h = host(&f, &shared, b"");
     let held = controld::reset::take_lock(&f.dir.join("run").join("reset.lock"))
@@ -1449,7 +1449,7 @@ fn reset_state_a_second_call_at_once_is_busy() {
 
 #[test]
 fn reset_state_data_restored_before_the_last_step_keep_the_window_closed() {
-    let (f, shared, _) = started("x26-r6-data");
+    let (f, shared, _) = started("reset-data-before-done");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     halt_without_data(&f, &shared);
     let mut h = host(&f, &shared, b"");
@@ -1500,7 +1500,7 @@ fn handover_takes_only_the_keys_of_its_command() {
 
 #[test]
 fn commits_straight_at_the_command_socket_change_nothing() {
-    let (f, shared, repo) = started("x24-commits");
+    let (f, shared, repo) = started("commits-at-ctl-socket");
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     // reset-state: no rest, no reset at the proxy.
     let id = "0123456789abcdef0123456789abcdef";
@@ -1643,7 +1643,7 @@ fn a_first_start_that_broke_off_never_becomes_ready_with_a_mixed_state() {
         ("S4", "raised"),
         ("S4", "withdrawn"),
     ] {
-        let tag = format!("x26-18-{abort}-{change}");
+        let tag = format!("broken-first-start-{abort}-{change}");
         let mut f = Fakes::with_real_proxy(&tag);
         if abort == "S5" {
             f.w().kernel_start_fails = true;
@@ -1732,7 +1732,7 @@ fn a_first_start_that_broke_off_never_becomes_ready_with_a_mixed_state() {
 
 #[test]
 fn a_package_of_the_same_version_with_another_checksum_is_put_anew() {
-    let f = Fakes::with_real_proxy("x26-18-sha");
+    let f = Fakes::with_real_proxy("package-same-version-new-sha");
     f.w().kernel_start_fails = true;
     let mut c = Ctl::new(f.config());
     assert!(c.run().is_err());
