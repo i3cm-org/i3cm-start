@@ -1,0 +1,1329 @@
+//! One run of the controller: the start stages S0 to S10 of this build stage (without S8,
+//! the first desired state) and, once the instance was ready before, the short way back to
+//! "ready" after a restart of the container.
+//!
+//! Every stage has the same form: check the precondition, read what exists, do only what is
+//! missing, check the postcondition, write the entry in `stage.json`.
+
+use crate::basis::{self, BaseSet, Images, Inputs, Member};
+use crate::config::{ensure_dir, Config};
+use crate::files::{self, read_optional, write_state};
+use crate::kernel::{Kernel, TokenState};
+use crate::runtime::{basis_labels, Probe, Proxy};
+use crate::state::{
+    Issued, IssuedToken, Lock, Operation, StageLog, StartArgs, StartYaml, BACKEND, SOLO,
+};
+use crate::stop::Stop;
+use policy::archive::{build_archive, ArchiveTarget};
+use policy::template::FreeValues;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use trustcheck::files::{parse_target_file, ReleaseTarget, TargetFile};
+use tuf::lists::OrgNames;
+use tuf::TrustedView;
+
+/// UID of PostgreSQL in its image: owner of the database password files.
+pub const POSTGRES_UID: u32 = 999;
+/// Largest output read from a one-shot container.
+pub const ONE_SHOT_OUTPUT: usize = 16 * 1024;
+/// Lines asked for from the log of a one-shot container.
+pub const ONE_SHOT_TAIL: u64 = 10_000;
+/// Grace period when the kernel is stopped for a restart.
+pub const KERNEL_STOP_GRACE: u64 = 30;
+
+/// The networks of the base set: suffix and whether it is internal.
+pub const NETWORKS: [(&str, bool); 4] = [
+    ("db", true),
+    ("basis", false),
+    ("ctl", true),
+    ("relay", true),
+];
+/// The volumes of the base set the controller creates (by suffix after the prefix).
+pub const VOLUMES: [&str; 5] = ["_pgdata", "_modules", "_data", "_pkg", "-basis-secret"];
+/// The volumes that hold data.
+pub const DATA_VOLUMES: [&str; 3] = ["_pgdata", "_modules", "_data"];
+
+/// The controller during one run.
+pub struct Ctl {
+    /// Configuration.
+    pub cfg: Config,
+    /// The proxy.
+    pub proxy: Proxy,
+    lock: Option<Lock>,
+    /// `start.yaml`, once read or written.
+    pub yaml: Option<StartYaml>,
+    /// `stage.json`.
+    pub log: StageLog,
+    /// What the runtime is.
+    pub probe: Option<Probe>,
+    /// The verified list.
+    pub view: Option<TrustedView>,
+    /// Names of the list.
+    pub org: Option<OrgNames>,
+    /// The chosen release.
+    pub release: Option<ReleaseTarget>,
+    /// Image references of the base set.
+    pub images: Images,
+    /// An operation that was open when the run began.
+    pub open_op: Option<Operation>,
+}
+
+/// How a member of the base set was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ensured {
+    /// Created now.
+    Created,
+    /// There, same hash.
+    Present,
+    /// There, different hash: drift, reported and left alone.
+    Drift,
+}
+
+fn now_text(cfg: &Config) -> String {
+    files::format_time(cfg.now())
+}
+
+fn tuf_stop(e: tuf::Error) -> Stop {
+    Stop::failed(e.code, e.detail)
+}
+
+/// Whether version `v` lies within `min ..= max`.
+pub fn version_in(v: &str, min: &str, max: &str) -> bool {
+    let p = |s: &str| {
+        let mut x = crate::runtime::version_parts(s);
+        x.resize(3, 0);
+        x
+    };
+    p(min) <= p(v) && p(v) <= p(max)
+}
+
+/// The release S1 chooses: the highest `serial` that is not withdrawn and whose
+/// `start.min <= version <= start.max`.
+pub fn choose_release(view: &TrustedView, version: &str) -> Option<ReleaseTarget> {
+    view.files
+        .iter()
+        .filter(|(p, _)| p.starts_with("releases/"))
+        .filter_map(|(p, b)| match parse_target_file(p, b) {
+            Ok(TargetFile::Release(r)) => Some(r),
+            _ => None,
+        })
+        .filter(|r| !r.withdrawn && version_in(version, &r.start.min, &r.start.max))
+        .max_by_key(|r| r.serial)
+}
+
+/// A release by its set.
+pub fn release_by_set(view: &TrustedView, set: &str) -> Option<ReleaseTarget> {
+    let path = format!("releases/{set}.json");
+    match parse_target_file(&path, view.files.get(&path)?) {
+        Ok(TargetFile::Release(r)) => Some(r),
+        _ => None,
+    }
+}
+
+/// The start token in the output of `init-tenant` (JSON with `token`).
+pub fn token_from_init(out: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(out).ok()?;
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    let v: serde_json::Value = serde_json::from_str(text.get(start..=end)?).ok()?;
+    v["token"].as_str().map(str::to_string)
+}
+
+/// The first non-empty line of an output.
+pub fn first_line(out: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+/// A token as a file holds it: not empty, printable, no white space.
+pub fn valid_token(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 4096 && t.bytes().all(|c| c.is_ascii_graphic())
+}
+
+/// The invitation link in the output of `invite`.
+pub fn link_from_invite(out: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(out).to_string();
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.contains("#invite="))
+        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
+        .filter(|l| l.bytes().all(|c| c.is_ascii_graphic()))
+        .map(str::to_string)
+}
+
+/// File name of the invitation link of a tenant and login below `ctl/secrets/`.
+// ASSUMPTION: the product is English throughout; the link file is called
+// `invite-<tenant>-<login>.txt` instead of the German name of the specification.
+pub fn invite_file(tenant: &str, login: &str) -> String {
+    format!("invite-{tenant}-{login}.txt")
+}
+
+/// File name of the start token of a tenant below `ctl/secrets/`.
+pub fn bootstrap_file(tenant: &str) -> String {
+    format!("bootstrap-{tenant}.token")
+}
+
+impl Ctl {
+    /// A controller for one run.
+    pub fn new(cfg: Config) -> Ctl {
+        let proxy = Proxy::new(&cfg.paths.proxy_socket());
+        Ctl {
+            cfg,
+            proxy,
+            lock: None,
+            yaml: None,
+            log: StageLog::default(),
+            probe: None,
+            view: None,
+            org: None,
+            release: None,
+            images: Images::default(),
+            open_op: None,
+        }
+    }
+
+    fn yaml(&self) -> &StartYaml {
+        self.yaml.as_ref().expect("start.yaml is read in S0")
+    }
+
+    /// The instance prefix.
+    pub fn prefix(&self) -> String {
+        self.inputs().prefix()
+    }
+
+    /// The rendering inputs.
+    pub fn inputs(&self) -> Inputs {
+        let features = self
+            .release
+            .as_ref()
+            .map(|r| r.kernel.features.clone())
+            .unwrap_or_default();
+        let kind = self
+            .probe
+            .as_ref()
+            .map(Probe::kind)
+            .unwrap_or(policy::state::RuntimeKind::Podman);
+        Inputs::new(self.yaml(), kind, &features)
+    }
+
+    /// The kernel client.
+    pub fn kernel(&self) -> Kernel {
+        let addr =
+            self.cfg.kernel.clone().unwrap_or_else(|| {
+                format!("{}-basis-kernel:{}", self.prefix(), crate::kernel::PORT)
+            });
+        Kernel::new(&addr)
+    }
+
+    fn password(&self) -> Result<String, Stop> {
+        let p = self.cfg.paths.secret("db-password");
+        let Some(b) = read_optional(&p)? else {
+            return Err(Stop::failed(
+                "state.password_missing",
+                "the database password is missing",
+            ));
+        };
+        let s = String::from_utf8(b).unwrap_or_default();
+        if s.len() != 32 || !s.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(files::unknown_format(&p, "not 32 characters [A-Za-z0-9]"));
+        }
+        Ok(s)
+    }
+
+    /// Runs `f` with the base set.
+    pub fn with_base<T>(&self, f: impl FnOnce(&BaseSet<'_>) -> T) -> Result<T, Stop> {
+        let inputs = self.inputs();
+        let pw = self.password()?;
+        let b = BaseSet {
+            inputs: &inputs,
+            images: &self.images,
+            yaml: self.yaml(),
+            password: &pw,
+        };
+        Ok(f(&b))
+    }
+
+    fn render(&self, f: &FreeValues) -> Result<policy::ContainerSpec, Stop> {
+        basis::render(&self.inputs(), f)
+            .map(|(s, _)| s)
+            .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))
+    }
+
+    fn sleep(&self, d: Duration) {
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
+    }
+
+    // ---------------------------------------------------------------- one-shots, helpers
+
+    /// Runs a one-shot container: create, start, wait for its end, read its output once
+    /// (at most 16 KiB), delete it. Returns the exit code and the output.
+    pub fn one_shot(&self, f: FreeValues) -> Result<(i64, Vec<u8>), Stop> {
+        let name = basis::one_shot_name(&self.prefix(), f.role);
+        let spec = self.render(&f)?;
+        self.proxy.create(&name, &spec)?;
+        let res = (|| {
+            self.proxy.start(&name)?;
+            let deadline = Instant::now() + self.cfg.times.one_shot;
+            let st = loop {
+                match self.proxy.state(&name)? {
+                    Some(s) if s.status == "exited" || s.status == "dead" => break s,
+                    None => {
+                        return Err(Stop::failed("oneshot.vanished", format!("{name} is gone")))
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.proxy.stop(&name, 10);
+                    return Err(Stop::failed(
+                        "oneshot.timeout",
+                        format!("{name} did not end"),
+                    ));
+                }
+                self.sleep(self.cfg.times.poll);
+            };
+            let mut out = self.proxy.logs(&name, ONE_SHOT_TAIL)?;
+            out.truncate(ONE_SHOT_OUTPUT);
+            Ok((st.exit_code, out))
+        })();
+        let _ = self.proxy.remove(&name);
+        res
+    }
+
+    /// Writes files into a volume through a never started helper (`secret` or `pkg`):
+    /// one archive per file, then the helper is deleted.
+    pub fn with_helper(
+        &self,
+        f: FreeValues,
+        target: ArchiveTarget,
+        files: &[(&str, u32, u32, &[u8])],
+    ) -> Result<(), Stop> {
+        let name = basis::one_shot_name(&self.prefix(), f.role);
+        let spec = self.render(&f)?;
+        self.proxy.create(&name, &spec)?;
+        let res = files.iter().try_for_each(|(file, mode, uid, content)| {
+            let tar = build_archive(file, *mode, *uid, *uid, content);
+            self.proxy.put_archive(&name, target.path(), &tar)
+        });
+        let rm = self.proxy.remove(&name);
+        res.and(rm)
+    }
+
+    /// Creates a member of the base set if it is missing; reports drift; starts it unless
+    /// `stop-all` is in force.
+    pub fn ensure_member(&self, m: Member) -> Result<Ensured, Stop> {
+        let (spec, hash) = self
+            .with_base(|b| b.render(m))?
+            .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))?;
+        let name = m.name(&self.prefix());
+        let containers = self.proxy.containers()?;
+        let found = containers.iter().find(|c| c.name == name);
+        let ensured = match found {
+            None => {
+                self.proxy.create(&name, &spec)?;
+                Ensured::Created
+            }
+            Some(c) if c.label(policy::names::LABEL_SPEC) == Some(hash.as_str()) => {
+                Ensured::Present
+            }
+            Some(_) => {
+                self.cfg.out.notice(
+                    "basis.drift",
+                    &format!("{name} differs from its template; it is left as it is (repair replaces it)"),
+                );
+                Ensured::Drift
+            }
+        };
+        if !self.yaml().stopped {
+            let running = found.is_some_and(|c| c.state == "running");
+            if !running {
+                self.proxy.start(&name)?;
+            }
+        }
+        Ok(ensured)
+    }
+
+    fn wait_kernel(&self) -> Result<(), Stop> {
+        let k = self.kernel();
+        let deadline = Instant::now() + self.cfg.times.healthy;
+        loop {
+            if k.healthy() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Stop::failed_with(
+                    "kernel.unavailable",
+                    "the kernel did not answer /health in time",
+                    6,
+                ));
+            }
+            self.sleep(self.cfg.times.poll);
+        }
+    }
+
+    // ---------------------------------------------------------------- the stage frame
+
+    fn stage(
+        &mut self,
+        n: u32,
+        text: &str,
+        f: impl FnOnce(&mut Ctl) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        let id = format!("S{n}");
+        self.cfg.out.stage(n, text);
+        let was_done = self.log.done(&id);
+        let started = now_text(&self.cfg);
+        match f(self) {
+            Ok(()) => {
+                if !was_done {
+                    self.log.begin(&id, &started);
+                    self.log.end(&id, &now_text(&self.cfg), "ok", None);
+                    self.write_log()?;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let result = match e {
+                    Stop::Halt { .. } => "halted",
+                    _ => "failed",
+                };
+                // A stage that ended `ok` before keeps that entry; the failure is in the line.
+                if !was_done {
+                    self.log.begin(&id, &started);
+                    self.log
+                        .end(&id, &now_text(&self.cfg), result, Some(e.code()));
+                    let _ = self.write_log();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn write_log(&self) -> Result<(), Stop> {
+        self.log.write(&self.cfg.paths.ctl_file("stage.json"))
+    }
+
+    // ---------------------------------------------------------------- the run
+
+    /// One run: the stages up to "ready". Returns the address.
+    pub fn run(&mut self) -> Result<String, Stop> {
+        let stage_path = self.cfg.paths.ctl_file("stage.json");
+        self.log = StageLog::read(&stage_path)?;
+        self.log.format = 1;
+        self.stage(0, "Checks", Ctl::s0)?;
+        // Counted once the lock is held.
+        self.log.run += 1;
+        self.write_log()?;
+        self.stage(1, "List", Ctl::s1)?;
+        self.stage(2, "Images", Ctl::s2)?;
+        if self.log.ready {
+            return self.resume();
+        }
+        self.stage(3, "Database password", Ctl::s3)?;
+        self.stage(4, "Database", Ctl::s4)?;
+        self.stage(5, "Kernel", Ctl::s5)?;
+        self.stage(6, "Packages", Ctl::s6)?;
+        self.stage(7, "Tenant and person", Ctl::s7)?;
+        self.stage(9, "Clean-up", Ctl::s9)?;
+        self.stage(10, "Invitation", Ctl::s10)?;
+        Ok(self.yaml().address())
+    }
+
+    /// The way back to "ready" for an instance that was ready before: objects and
+    /// members of the base set are checked and started; nothing of the start is repeated.
+    fn resume(&mut self) -> Result<String, Stop> {
+        self.stage(4, "Database", |c| {
+            c.ensure_objects()?;
+            c.ensure_member(Member::Db).map(|_| ())
+        })?;
+        self.stage(5, "Kernel", |c| {
+            c.s6_open_restart()?;
+            let members = c.with_base(|b| b.members())?;
+            for m in members.into_iter().filter(|m| *m != Member::Db) {
+                c.ensure_member(m)?;
+            }
+            if c.yaml().stopped {
+                c.cfg.out.notice(
+                    "basis.stopped",
+                    "stop-all is in force; start-all starts the base set",
+                );
+                return Ok(());
+            }
+            c.wait_kernel()
+        })?;
+        self.proxy.ready()?;
+        let addr = self.yaml().address();
+        self.cfg.out.emit(crate::out::Event::Ready, &addr, "");
+        Ok(addr)
+    }
+
+    // ---------------------------------------------------------------- S0
+
+    fn s0(&mut self) -> Result<(), Stop> {
+        let paths = self.cfg.paths.clone();
+        ensure_dir(&paths.ctl(), 0o700).map_err(|e| files::write_failed(&paths.ctl(), e))?;
+        for d in [
+            paths.secrets(),
+            paths.log(),
+            paths.ctl().join("trust"),
+            paths.trust_org(),
+        ] {
+            ensure_dir(&d, 0o700).map_err(|e| files::write_failed(&d, e))?;
+        }
+        if self.lock.is_none() {
+            self.lock = Some(Lock::take(&paths.ctl_file("lock"))?);
+        }
+        let probe = self.proxy.probe().map_err(|e| {
+            Stop::waiting(
+                "runtime.unreachable",
+                e.detail().to_string(),
+                "check that the container runtime runs and its socket is mounted",
+            )
+        })?;
+        probe.check()?;
+        self.probe = Some(probe);
+        self.open_op = Operation::read(&paths.ctl_file("op.json"))?;
+        if let Some(op) = &self.open_op {
+            if op.op != "kernel-restart" && op.op != "repair" {
+                return Err(Stop::halt(
+                    "state.unknown_format",
+                    format!(
+                        "op.json names the operation {} that this build does not continue",
+                        op.op
+                    ),
+                    "use the image of i3cm-start that began the operation",
+                ));
+            }
+        }
+        let args = StartArgs::read(&paths.start_args())?;
+        let volumes = self.proxy.volumes()?;
+        let prefix = policy::names::InstanceName::new(&args.instance)
+            .map(|n| n.prefix())
+            .map_err(|_| files::unknown_format(&paths.start_args(), "invalid instance name"))?;
+        let has = |suffix: &str| {
+            volumes
+                .iter()
+                .any(|v| v.name == format!("{prefix}{suffix}"))
+        };
+        let yaml_path = paths.ctl_file("start.yaml");
+        let yaml = match StartYaml::read(&yaml_path)? {
+            Some(y) => {
+                let d = y.differences(&args);
+                if !d.is_empty() {
+                    return Err(Stop::halt(
+                        "start.args_differ",
+                        format!("the start arguments differ from start.yaml in: {}", d.join(", ")),
+                        "start with the arguments of the first start, or change the profile with `mode`",
+                    ));
+                }
+                y
+            }
+            None => {
+                if has("_pgdata") {
+                    return Err(Stop::halt(
+                        "state.data_without_state",
+                        format!("the volume {prefix}_pgdata exists, but ctl/start.yaml is missing"),
+                        "restore the state volume, or start beside it with --instance <other name>",
+                    ));
+                }
+                let Some(y) = StartYaml::from_args(&args) else {
+                    return Err(Stop::halt(
+                        "start.no_mode",
+                        "a start without a profile needs the state of an earlier start",
+                        "start with a profile: `up single --development`",
+                    ));
+                };
+                y.write(&yaml_path)?;
+                y
+            }
+        };
+        if yaml.mode == BACKEND {
+            // ASSUMPTION: this build stage brings up development instances of the profile
+            // `single` only; a backend instance waits for the next build stage.
+            return Err(Stop::halt(
+                "start.profile_unavailable",
+                "this build of i3cm-start does not bring up the profile backend",
+                "use `up single --development`",
+            ));
+        }
+        if self.log.done("S4") && DATA_VOLUMES.iter().any(|s| !has(s)) {
+            return Err(Stop::halt(
+                "state.state_without_data",
+                "the start reached the database stage before, but data volumes are missing",
+                "restore the volumes with `restore`, or reset the state with `reset-state --confirm`",
+            ));
+        }
+        // Clock.
+        let clock_path = paths.ctl_file("clock.json");
+        let highest = match read_optional(&clock_path)? {
+            Some(b) => {
+                Some(tuf::clock::parse(&b).map_err(|e| files::unknown_format(&clock_path, e))?)
+            }
+            None => None,
+        };
+        let check = tuf::clock::check(self.cfg.now(), highest);
+        if check.backwards {
+            return Err(Stop::halt(
+                "clock.backwards",
+                "the host clock lags more than 24 hours behind the highest time seen",
+                "set the clock of the host; running containers keep running",
+            ));
+        }
+        write_state(&clock_path, &tuf::clock::render(check.highest), 0o600)?;
+        self.yaml = Some(yaml);
+        // Left-over one-shot containers are deleted unread.
+        let prefix = self.prefix();
+        for c in self.proxy.containers()? {
+            if basis::is_one_shot(&prefix, &c.name) {
+                let _ = self.proxy.stop(&c.name, 0);
+                self.proxy.remove(&c.name)?;
+            }
+        }
+        // ASSUMPTION: whether the port is free, whether the own container is durable
+        // and hardened cannot be read through the proxy; S0 does not check them here.
+        // Left-over start tokens revoke themselves, if the kernel answers; otherwise S9.
+        if !Issued::read(&paths.secret("issued.json"))?
+            .tokens
+            .is_empty()
+            && self.log.done("S7")
+            && self.kernel().healthy()
+        {
+            self.revoke_start_tokens()?;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- S1
+
+    fn s1(&mut self) -> Result<(), Stop> {
+        let paths = self.cfg.paths.clone();
+        let anchor_path = paths.trust.join("root.json");
+        let anchor = read_optional(&anchor_path)?.ok_or_else(|| {
+            Stop::halt(
+                "trust.anchor_missing",
+                format!("{} is missing", anchor_path.display()),
+                "use an image of i3cm-start with its trust anchors",
+            )
+        })?;
+        let wasm_keys: Vec<String> = read_optional(&paths.trust.join("wasm-keys"))?
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cfg = tuf::ListConfig {
+            short: "org".into(),
+            anchor_root: anchor,
+            kind: tuf::ListKind::Org { wasm_keys },
+        };
+        let cache_dir = paths.trust_org();
+        let mut cache =
+            tuf::Cache::load(&cache_dir).map_err(|e| files::unknown_format(&cache_dir, e))?;
+        let clock_path = paths.ctl_file("clock.json");
+        let highest = read_optional(&clock_path)?.and_then(|b| tuf::clock::parse(&b).ok());
+        let check = tuf::clock::check(self.cfg.now(), highest);
+        let outcome = match self.cfg.sources.list() {
+            Ok(fetch) => tuf::refresh(&cfg, fetch.as_ref(), &mut cache, check),
+            Err(e) => {
+                let off = tuf::MemoryRepo::new();
+                off.set_offline(true);
+                self.cfg.out.notice("list.unreachable", &e);
+                tuf::refresh(&cfg, &off, &mut cache, check)
+            }
+        };
+        cache
+            .save(&cache_dir)
+            .map_err(|e| files::write_failed(&cache_dir, std::io::Error::other(e.to_string())))?;
+        for r in &outcome.reports {
+            self.cfg.out.notice(r.code, &r.detail);
+        }
+        if outcome.clock_backwards {
+            return Err(Stop::halt(
+                "clock.backwards",
+                "the host clock lags more than 24 hours behind the highest time seen",
+                "set the clock of the host; running containers keep running",
+            ));
+        }
+        if let Some(e) = &outcome.error {
+            self.cfg.out.notice(e.code, &e.detail);
+        }
+        let Some(view) = outcome.view.clone() else {
+            let e = outcome.error.clone().unwrap_or(tuf::Error {
+                code: "list.unreachable",
+                detail: "no trusted state of the list".into(),
+            });
+            return Err(tuf_stop(e));
+        };
+        if !outcome.may_fetch() && !self.log.ready {
+            return Err(Stop::failed("list.expired", "the trusted list has expired"));
+        }
+        let org = OrgNames::from_view(&view);
+        // Hand the list to the proxy.
+        let trust = self.proxy.trust()?;
+        let pt = tuf::proxy::ProxyTrust::parse(&trust).map_err(tuf_stop)?;
+        let root_version = pt.root_version("org").map_err(tuf_stop)?;
+        let (body, dropped) =
+            tuf::trust_update_body("org", None, &cache, &view, &org, root_version)
+                .map_err(tuf_stop)?;
+        for r in dropped {
+            self.cfg.out.notice(r.code, &r.detail);
+        }
+        let r = self.proxy.trust_update(&body)?;
+        if !r.ok() {
+            return Err(Proxy::refused("trust-update", &r));
+        }
+        tuf::proxy::check_update_answer("org", &view, &r.body).map_err(tuf_stop)?;
+        // Choose the release.
+        let yaml = self.yaml().clone();
+        let release = match &yaml.release {
+            Some(set) => match release_by_set(&view, set) {
+                Some(r) => {
+                    if r.withdrawn {
+                        self.cfg.out.notice(
+                            "basis.withdrawn",
+                            &format!("the release {set} is withdrawn"),
+                        );
+                    }
+                    r
+                }
+                None => {
+                    return Err(Stop::failed(
+                        "release.unknown",
+                        format!("the list no longer names the chosen release {set}"),
+                    ))
+                }
+            },
+            None => choose_release(&view, &self.cfg.version).ok_or_else(|| {
+                Stop::halt(
+                    "start.no_release",
+                    format!(
+                        "the list names no release for i3cm-start {}",
+                        self.cfg.version
+                    ),
+                    "use an image of i3cm-start that a release of the list admits",
+                )
+            })?,
+        };
+        let solo_http = release.kernel.features.iter().any(|f| f == "solo-http");
+        if yaml.mode == SOLO && !yaml.development && !solo_http {
+            return Err(Stop::halt(
+                "start.no_solo_http",
+                format!(
+                    "the kernel of release {} cannot serve a single instance without --development",
+                    release.set
+                ),
+                "start with `up single --development`",
+            ));
+        }
+        let r = self.proxy.release(&release.set)?;
+        if !r.ok() {
+            return Err(Proxy::refused("release", &r));
+        }
+        if yaml.release.is_none() {
+            let mut y = yaml.clone();
+            y.release = Some(release.set.clone());
+            y.write(&paths.ctl_file("start.yaml"))?;
+            self.yaml = Some(y);
+        }
+        // The own image.
+        let me = self.proxy.own_image()?;
+        let listed = me["listed"].as_str().unwrap_or("unverifiable");
+        let (code, text) = match listed {
+            "yes" => ("", ""),
+            "no" => (
+                "start.self_unlisted",
+                "the own image is not named by the list",
+            ),
+            _ => (
+                "start.self_unverifiable",
+                "the own image cannot be checked against the list",
+            ),
+        };
+        if !code.is_empty() {
+            if self.yaml().mode == BACKEND {
+                return Err(Stop::halt(
+                    if listed == "no" {
+                        "start.self_unlisted"
+                    } else {
+                        "start.self_unverifiable"
+                    },
+                    text,
+                    "use a released image of i3cm-start",
+                ));
+            }
+            self.cfg.out.notice(code, text);
+        }
+        self.view = Some(view);
+        self.org = Some(org);
+        self.release = Some(release);
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- S2
+
+    fn s2(&mut self) -> Result<(), Stop> {
+        let release = self.release.clone().expect("S1");
+        let view = self.view.clone().expect("S1");
+        let org = self.org.clone().expect("S1");
+        let ui_in_kernel = release.kernel.features.iter().any(|f| f == "ui-in-kernel");
+        let mut roles = vec!["db", "kernel", "drone"];
+        if !ui_in_kernel {
+            roles.push("ui");
+        }
+        let images_path = self.cfg.paths.ctl_file("images.json");
+        let mut images_file = match read_optional(&images_path)? {
+            Some(b) => tuf::images::ImagesFile::parse(&b)
+                .map_err(|e| files::unknown_format(&images_path, e))?,
+            None => tuf::images::ImagesFile::default(),
+        };
+        let mut images = Images::default();
+        for role in roles {
+            let Some(r) = release.images.get(role) else {
+                return Err(Stop::failed(
+                    "trust.target_invalid",
+                    format!("release {} names no image for {role}", release.set),
+                ));
+            };
+            let plan = tuf::images::plan_pull(&view, "org", None, &org, &r.name, &r.version)
+                .map_err(tuf_stop)?;
+            let present = self
+                .proxy
+                .image(&plan.reference)?
+                .is_some_and(|v| repo_digest_matches(&v, &plan.reference, &plan.digest));
+            if !present {
+                self.cfg.out.stage(2, &format!("Images: {role}"));
+                if let Some(pem) = &plan.cosign_key {
+                    let key = cosign::PublicKey::from_pem(pem)
+                        .map_err(|e| Stop::failed_with("image.signature", e.detail, 7))?;
+                    cosign::registry::verify_image(
+                        self.cfg.sources.registry(),
+                        &key,
+                        &plan.name,
+                        &plan.digest,
+                    )
+                    .map_err(|e| match e.code {
+                        "image.signature_unavailable" => Stop::failed(e.code, e.detail),
+                        _ => Stop::failed_with(
+                            "image.signature",
+                            format!("{}: {}", e.code, e.detail),
+                            7,
+                        ),
+                    })?;
+                }
+                self.proxy.pull(&plan.reference)?;
+                images_file.record_pull(&plan.reference, self.cfg.now());
+                write_state(&images_path, &images_file.render(), 0o600)?;
+                let ok = self
+                    .proxy
+                    .image(&plan.reference)?
+                    .is_some_and(|v| repo_digest_matches(&v, &plan.reference, &plan.digest));
+                if !ok {
+                    return Err(Stop::failed(
+                        "image.digest",
+                        format!(
+                            "{} is not present with the digest of the list",
+                            plan.reference
+                        ),
+                    ));
+                }
+            }
+            match role {
+                "db" => images.db = plan.reference,
+                "kernel" => images.kernel = plan.reference,
+                "ui" => images.ui = Some(plan.reference),
+                _ => images.drone = plan.reference,
+            }
+        }
+        self.images = images;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- S3
+
+    fn s3(&mut self) -> Result<(), Stop> {
+        let p = self.cfg.paths.secret("db-password");
+        if read_optional(&p)?.is_some() {
+            return self.password().map(|_| ());
+        }
+        let prefix = self.prefix();
+        if self
+            .proxy
+            .volumes()?
+            .iter()
+            .any(|v| v.name == format!("{prefix}_pgdata"))
+        {
+            // ASSUMPTION: a database volume without the password file is the same case as a
+            // database volume without the state.
+            return Err(Stop::halt(
+                "state.data_without_state",
+                format!("the volume {prefix}_pgdata exists, but the database password is missing"),
+                "restore the state volume, or start beside it with --instance <other name>",
+            ));
+        }
+        let pw = files::random_alnum(32).map_err(|e| files::write_failed(&p, e))?;
+        write_state(&p, pw.as_bytes(), 0o600)?;
+        self.password().map(|_| ())
+    }
+
+    // ---------------------------------------------------------------- S4
+
+    /// Networks and volumes of the base set, and the own container in `P-ctl`.
+    pub fn ensure_objects(&self) -> Result<(), Stop> {
+        let inputs = self.inputs();
+        let prefix = inputs.prefix();
+        let labels = basis_labels(&inputs.instance, &inputs.host);
+        let have: Vec<String> = self.proxy.networks()?.into_iter().map(|n| n.name).collect();
+        for (suffix, internal) in NETWORKS {
+            let name = format!("{prefix}-{suffix}");
+            if !have.contains(&name) {
+                self.proxy.network_create(&name, internal, &labels)?;
+            }
+        }
+        let have: Vec<String> = self.proxy.networks()?.into_iter().map(|n| n.name).collect();
+        if let Some((s, _)) = NETWORKS
+            .iter()
+            .find(|(s, _)| !have.contains(&format!("{prefix}-{s}")))
+        {
+            return Err(foreign(&format!("{prefix}-{s}")));
+        }
+        let have: Vec<String> = self.proxy.volumes()?.into_iter().map(|v| v.name).collect();
+        for suffix in VOLUMES {
+            let name = format!("{prefix}{suffix}");
+            if !have.contains(&name) {
+                self.proxy.volume_create(&name, &labels)?;
+            }
+        }
+        // A volume of the same name without our labels is taken over silently by the
+        // runtime on create; the listing (filtered by label) shows whether it is ours.
+        let have: Vec<String> = self.proxy.volumes()?.into_iter().map(|v| v.name).collect();
+        if let Some(s) = VOLUMES
+            .iter()
+            .find(|s| !have.contains(&format!("{prefix}{s}")))
+        {
+            return Err(foreign(&format!("{prefix}{s}")));
+        }
+        self.proxy.self_connect()
+    }
+
+    fn s4(&mut self) -> Result<(), Stop> {
+        self.ensure_objects()?;
+        let pw = self.password()?;
+        let prefix = self.prefix();
+        if !self.log.done("S4") {
+            let pgpass = format!("{prefix}-basis-db:5432:i3cm:i3cm:{pw}\n");
+            let helper = self.with_base(|b| b.secret_helper())?;
+            self.with_helper(
+                helper,
+                ArchiveTarget::BasisSecret,
+                &[
+                    ("db-password", 0o400, POSTGRES_UID, pw.as_bytes()),
+                    ("pgpass", 0o600, POSTGRES_UID, pgpass.as_bytes()),
+                ],
+            )?;
+            let helper = self.with_base(|b| b.pkg_helper())?;
+            self.with_helper(
+                helper,
+                ArchiveTarget::Pkg,
+                &[(policy::archive::TRUSTED_KEYS, 0o444, 0, b"")],
+            )?;
+        }
+        self.ensure_member(Member::Db)?;
+        let deadline = Instant::now() + self.cfg.times.healthy;
+        loop {
+            let ready = self.with_base(|b| b.db_cli(policy::commands::DbCommand::Ready))?;
+            if self.one_shot(ready)?.0 == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Stop::failed(
+                    "db.unhealthy",
+                    "the database did not become ready in time",
+                ));
+            }
+            self.sleep(self.cfg.times.poll);
+        }
+        let probe = self.with_base(|b| b.db_cli(policy::commands::DbCommand::Probe))?;
+        let (code, _) = self.one_shot(probe)?;
+        if code != 0 {
+            return Err(Stop::failed(
+                "db.password_refused",
+                format!("the database refused the password (probe ended with {code})"),
+            ));
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- S5
+
+    fn s5(&mut self) -> Result<(), Stop> {
+        let members = self.with_base(|b| b.members())?;
+        for m in members.into_iter().filter(|m| *m != Member::Db) {
+            self.ensure_member(m)?;
+        }
+        self.wait_kernel()
+    }
+
+    // ---------------------------------------------------------------- S6
+
+    fn download(&self, r: &trustcheck::files::PackageRef) -> Result<Vec<u8>, Stop> {
+        let resp = self
+            .cfg
+            .sources
+            .download()
+            .get(&r.url, &[], r.length as usize, Duration::from_secs(300))
+            .map_err(|e| Stop::failed("package.unavailable", format!("{}: {e}", r.url)))?;
+        if resp.status != 200 {
+            return Err(Stop::failed(
+                "package.unavailable",
+                format!("{}: answered {}", r.url, resp.status),
+            ));
+        }
+        if resp.body.len() as u64 != r.length || files::sha256_hex(&resp.body) != r.sha256 {
+            return Err(Stop::failed(
+                "package.digest",
+                format!("{}: length or SHA-256 differ from the list", r.url),
+            ));
+        }
+        Ok(resp.body)
+    }
+
+    /// Finishes a restart of the kernel that `op.json` names as open.
+    fn s6_open_restart(&mut self) -> Result<(), Stop> {
+        if self
+            .open_op
+            .as_ref()
+            .is_some_and(|o| o.op == "kernel-restart")
+        {
+            self.restart_kernel()?;
+        }
+        Ok(())
+    }
+
+    /// The restart of the kernel after packages (operation `kernel-restart`).
+    pub fn restart_kernel(&mut self) -> Result<(), Stop> {
+        let op_path = self.cfg.paths.ctl_file("op.json");
+        Operation {
+            format: 1,
+            op: "kernel-restart".into(),
+            step: "restart".into(),
+            state: "running".into(),
+            started: now_text(&self.cfg),
+            params: Default::default(),
+        }
+        .write(&op_path)?;
+        let name = Member::Kernel.name(&self.prefix());
+        self.proxy.stop(&name, KERNEL_STOP_GRACE)?;
+        self.proxy.start(&name)?;
+        self.wait_kernel()?;
+        Operation::clear(&op_path)?;
+        self.open_op = None;
+        Ok(())
+    }
+
+    fn s6(&mut self) -> Result<(), Stop> {
+        let release = self.release.clone().expect("S1");
+        let view = self.view.clone().expect("S1");
+        let mut installed = false;
+        let kinds = [("module", &release.modules), ("worker", &release.workers)];
+        for (kind, map) in kinds {
+            for (name, version) in map {
+                let path = format!("{kind}s/{name}/{version}.json");
+                let t = match view.files.get(&path).map(|b| parse_target_file(&path, b)) {
+                    Some(Ok(TargetFile::Package(_, t))) => t,
+                    _ => {
+                        return Err(Stop::failed(
+                            "trust.target_invalid",
+                            format!(
+                                "release {} names {path}, which the list does not carry",
+                                release.set
+                            ),
+                        ))
+                    }
+                };
+                if t.withdrawn {
+                    return Err(Stop::failed(
+                        "package.withdrawn",
+                        format!("{path} is withdrawn"),
+                    ));
+                }
+                let file = format!("{name}-{version}.tar.gz");
+                if self.log.packages.contains(&file) {
+                    continue;
+                }
+                self.cfg
+                    .out
+                    .stage(6, &format!("Packages: {name} {version}"));
+                let pkg = self.download(&t.package)?;
+                let sig = self.download(&t.sig)?;
+                let sig_name = format!("{file}.sig");
+                let helper = self.with_base(|b| b.pkg_helper())?;
+                self.with_helper(
+                    helper,
+                    ArchiveTarget::Pkg,
+                    &[(&file, 0o444, 0, &pkg), (&sig_name, 0o444, 0, &sig)],
+                )?;
+                let args = vec![
+                    kind.to_string(),
+                    "install".into(),
+                    format!("{}/{file}", policy::commands::PKG_DIR),
+                ];
+                let cli = self.with_base(|b| b.kernel_cli(args))?;
+                let (code, out) = self.one_shot(cli)?;
+                if code != 0 {
+                    let text: String = String::from_utf8_lossy(&out).chars().take(300).collect();
+                    return Err(Stop::failed(
+                        "package.install_failed",
+                        format!("{kind} install {file} ended with {code}: {text}"),
+                    ));
+                }
+                self.log.packages.push(file);
+                self.write_log()?;
+                installed = true;
+            }
+        }
+        // ASSUMPTION: without a sync status of the kernel and before any tenant exists, the
+        // end of the module synchronisation is the kernel answering `/health` again.
+        if installed
+            || self
+                .open_op
+                .as_ref()
+                .is_some_and(|o| o.op == "kernel-restart")
+        {
+            self.restart_kernel()?;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- S7
+
+    /// Tenant and login of the start (in this build: the working tenant only).
+    pub fn start_person(&self) -> Result<(String, String), Stop> {
+        let y = self.yaml();
+        let tenant = y.tenant.clone().ok_or_else(|| {
+            Stop::halt(
+                "start.no_tenant",
+                "this build needs a working tenant (there is no operator tenant yet)",
+                "start with `up single --development` (tenant `dev` by default) or name one with --tenant",
+            )
+        })?;
+        Ok((tenant, y.login.clone()))
+    }
+
+    fn s7(&mut self) -> Result<(), Stop> {
+        if self.log.done("S7") {
+            return Ok(());
+        }
+        let (tenant, login) = self.start_person()?;
+        self.proxy.persons(&[(tenant.clone(), login.clone())])?;
+        let issued_path = self.cfg.paths.secret("issued.json");
+        let mut issued = Issued::read(&issued_path)?;
+        let file = bootstrap_file(&tenant);
+        let token_path = self.cfg.paths.secret(&file);
+        let token = match read_optional(&token_path)? {
+            Some(b) => String::from_utf8(b).unwrap_or_default(),
+            None => {
+                let y = self.yaml().clone();
+                let mut args = vec![
+                    "init-tenant".into(),
+                    tenant.clone(),
+                    "--admin".into(),
+                    login.clone(),
+                ];
+                if y.development {
+                    args.push("--development".into());
+                }
+                if y.time_zone != "UTC" {
+                    args.push("--time-zone".into());
+                    args.push(y.time_zone.clone());
+                }
+                let cli = self.with_base(|b| b.kernel_cli(args))?;
+                let (code, out) = self.one_shot(cli)?;
+                let token = if code == 0 {
+                    token_from_init(&out)
+                } else {
+                    // ASSUMPTION: an `init-tenant` that fails because the tenant exists (an
+                    // earlier run ended before the token was stored) is followed by
+                    // `create-token`; if that fails too, the stage fails.
+                    let args = vec![
+                        "create-token".into(),
+                        tenant.clone(),
+                        login.clone(),
+                        "--ttl".into(),
+                        "1".into(),
+                    ];
+                    let cli = self.with_base(|b| b.kernel_cli(args))?;
+                    let (code2, out2) = self.one_shot(cli)?;
+                    if code2 != 0 {
+                        return Err(Stop::failed(
+                            "tenant.init_failed",
+                            format!("init-tenant ended with {code}, create-token with {code2}"),
+                        ));
+                    }
+                    first_line(&out2)
+                };
+                let token = token.filter(|t| valid_token(t)).ok_or_else(|| {
+                    Stop::failed("tenant.no_token", "the kernel printed no start token")
+                })?;
+                write_state(&token_path, token.as_bytes(), 0o600)?;
+                issued.tokens.retain(|t| t.tenant != tenant);
+                issued.tokens.push(IssuedToken {
+                    tenant: tenant.clone(),
+                    login: login.clone(),
+                    token_id: String::new(),
+                    file: file.clone(),
+                    issued: now_text(&self.cfg),
+                });
+                issued.format = 1;
+                issued.write(&issued_path)?;
+                token
+            }
+        };
+        let k = self.kernel();
+        if k.me(&token)? != TokenState::Valid {
+            return Err(Stop::failed(
+                "tenant.token_refused",
+                "the kernel refuses the start token",
+            ));
+        }
+        let id = k.own_token_id(&token)?;
+        for t in issued.tokens.iter_mut().filter(|t| t.tenant == tenant) {
+            t.token_id = id.clone();
+        }
+        issued.write(&issued_path)
+    }
+
+    // ---------------------------------------------------------------- S9
+
+    /// Every start token revokes itself; files and marks are deleted.
+    pub fn revoke_start_tokens(&self) -> Result<(), Stop> {
+        let issued_path = self.cfg.paths.secret("issued.json");
+        let mut issued = Issued::read(&issued_path)?;
+        let k = self.kernel();
+        while let Some(t) = issued.tokens.first().cloned() {
+            let path = self.cfg.paths.secret(&t.file);
+            if let Some(b) = read_optional(&path)? {
+                let token = String::from_utf8(b).unwrap_or_default();
+                if valid_token(&token) && k.me(&token)? == TokenState::Valid {
+                    let id = if t.token_id.is_empty() {
+                        k.own_token_id(&token)?
+                    } else {
+                        t.token_id.clone()
+                    };
+                    k.revoke_self(&token, &id)?;
+                    if k.me(&token)? != TokenState::Refused {
+                        return Err(Stop::failed(
+                            "token.not_revoked",
+                            format!("the start token of {} still works", t.tenant),
+                        ));
+                    }
+                }
+                std::fs::remove_file(&path).map_err(|e| files::write_failed(&path, e))?;
+            }
+            issued.tokens.remove(0);
+            issued.format = 1;
+            issued.write(&issued_path)?;
+        }
+        Ok(())
+    }
+
+    fn s9(&mut self) -> Result<(), Stop> {
+        self.revoke_start_tokens()
+    }
+
+    // ---------------------------------------------------------------- S10
+
+    fn s10(&mut self) -> Result<(), Stop> {
+        let (tenant, login) = self.start_person()?;
+        let path = self.cfg.paths.secret(&invite_file(&tenant, &login));
+        if !(self.log.done("S10") && path.exists()) {
+            let link = self.invite(&tenant, &login, None)?;
+            write_state(&path, link.as_bytes(), 0o600)?;
+        }
+        self.proxy.ready()?;
+        self.log.ready = true;
+        self.write_log()?;
+        let addr = self.yaml().address();
+        self.cfg.out.emit(crate::out::Event::Ready, &addr, "");
+        self.cfg.out.notice(
+            "start.next_step",
+            &format!("i3cm-start invite --print --tenant {tenant}"),
+        );
+        Ok(())
+    }
+
+    /// `kernel-cli invite`; returns the link.
+    pub fn invite(&self, tenant: &str, login: &str, ttl: Option<u32>) -> Result<String, Stop> {
+        let mut args = vec!["invite".into(), tenant.to_string(), login.to_string()];
+        if let Some(h) = ttl {
+            args.push("--ttl".into());
+            args.push(h.to_string());
+        }
+        let cli = self.with_base(|b| b.kernel_cli(args))?;
+        let (code, out) = self.one_shot(cli)?;
+        if code != 0 {
+            return Err(Stop::failed(
+                "invite.failed",
+                format!("invite ended with {code}"),
+            ));
+        }
+        link_from_invite(&out)
+            .ok_or_else(|| Stop::failed("invite.no_link", "the kernel printed no link"))
+    }
+
+    /// The path of the link file of a tenant and login.
+    pub fn invite_path(&self, tenant: &str, login: &str) -> PathBuf {
+        self.cfg.paths.secret(&invite_file(tenant, login))
+    }
+}
+
+fn foreign(name: &str) -> Stop {
+    Stop::halt(
+        "state.foreign_container",
+        format!("the name {name} is taken by an object without the label of this instance"),
+        format!("remove or rename {name}; nothing was changed"),
+    )
+}
+
+/// Whether an image answer names `reference` (or its digest) in `RepoDigests`.
+pub fn repo_digest_matches(v: &serde_json::Value, reference: &str, digest: &str) -> bool {
+    v["RepoDigests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str())
+        .any(|d| d == reference || d.ends_with(&format!("@{digest}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert!(version_in("0.1.0", "0.1.0", "0.9.0"));
+        assert!(version_in("0.9", "0.1.0", "0.9.0"));
+        assert!(!version_in("1.0.0", "0.1.0", "0.9.0"));
+        assert_eq!(
+            token_from_init(b"{\n  \"tenant\": \"dev\",\n  \"token\": \"abc.def\"\n}\n").as_deref(),
+            Some("abc.def")
+        );
+        assert_eq!(first_line(b"\n tok \nx").as_deref(), Some("tok"));
+        assert!(valid_token("a.b-c") && !valid_token("a b") && !valid_token(""));
+        assert_eq!(
+            link_from_invite(b"note\nhttp://localhost:8090/#invite=xyz\n").as_deref(),
+            Some("http://localhost:8090/#invite=xyz")
+        );
+        assert_eq!(invite_file("dev", "admin"), "invite-dev-admin.txt");
+        let v = serde_json::json!({"RepoDigests": ["a/b@sha256:00"]});
+        assert!(repo_digest_matches(&v, "a/b@sha256:00", "sha256:00"));
+        assert!(!repo_digest_matches(&v, "a/c@sha256:11", "sha256:11"));
+    }
+}

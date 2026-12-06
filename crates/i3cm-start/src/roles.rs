@@ -103,8 +103,8 @@ pub fn wait_for_socket(path: &Path, every: Duration, mut waiting: impl FnMut()) 
     }
 }
 
-/// The controller of this build: it waits for the proxy socket and then stays, whether or
-/// not the instance is ready. Stages, the kernel API and the commands come later.
+/// The controller: it waits for the proxy socket, then runs the start and stays; a named
+/// case ends it with exit 4 (PID 1 then stops it until a person decides).
 pub fn controld() -> ! {
     sys::set_umask(0o077);
     sys::ignore_signals(IGNORED_SIGNALS);
@@ -116,12 +116,8 @@ pub fn controld() -> ! {
     wait_for_socket(&sock, Duration::from_secs(1), || {
         println!("controller: waiting for {}", sock.display());
     });
-    println!(
-        "controller: proxy socket is there; the controller is not implemented yet in this build"
-    );
-    loop {
-        std::thread::park();
-    }
+    let cfg = controld::config::Config::container(crate::output::VERSION);
+    std::process::exit(controld::main(cfg))
 }
 
 /// The proxy.

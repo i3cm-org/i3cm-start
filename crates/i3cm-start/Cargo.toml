@@ -11,7 +11,13 @@ publish = false
 name = "i3cm-start"
 path = "src/main.rs"
 
+[features]
+# The controller reaches the signed list, registries and package downloads over HTTPS.
+default = ["https"]
+https = ["controld/https"]
+
 [dependencies]
+controld = { path = "../controld" }
 libc = "0.2"
 policy = { path = "../policy" }
 proxyd = { path = "../proxyd" }

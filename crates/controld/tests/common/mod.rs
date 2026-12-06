@@ -1,0 +1,1047 @@
+//! Fakes for the controller tests: a signed list in memory, a fake proxy on a Unix socket
+//! (it checks every runtime call with the real policy and keeps an in-memory runtime), and a
+//! fake kernel on 127.0.0.1. All keys sign only test data.
+#![allow(dead_code)]
+
+use controld::config::{Config, Paths, Sources, Times};
+use controld::out::Out;
+use policy::names::LABEL_ROLE;
+use policy::state::{ImageRule, PackageRule, Person, ProxyState, RuntimeView, Source};
+use policy::{ContainerSpec, Forward, OwnOperation, Role};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use trustcheck::testing::{
+    envelope, image_file, package_file, reserved_file, root_signed_roles, snapshot_signed,
+    target_entry, targets_signed, timestamp_signed, TestKey,
+};
+use tuf::{format_time, MemoryRepo};
+
+pub const DAY: i64 = 86_400;
+pub const PG: &str = "docker.io/library/postgres";
+pub const BASE: &str = "ghcr.io/i3cm-org/i3cm-base";
+pub const UI: &str = "ghcr.io/i3cm-org/i3cm-ui";
+pub const DRONE: &str = "ghcr.io/i3cm-org/i3cm-drone";
+pub const PROXY: &str = "ghcr.io/i3cm-org/i3cm-proxy";
+pub const RUNNER: &str = "ghcr.io/i3cm-org/i3cm-runner";
+pub const PKG: &[u8] = b"mail package bytes";
+pub const SIG: &[u8] = b"mail signature";
+
+pub fn now() -> i64 {
+    trustcheck::time::parse("2026-12-05T12:00:00Z").unwrap()
+}
+
+pub fn digest(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+fn key(n: u8) -> TestKey {
+    TestKey::from_seed([n; 32])
+}
+
+// ------------------------------------------------------------------ the signed list
+
+pub struct TestRepo {
+    pub keys: [TestKey; 4],
+    pub root: Vec<u8>,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub mem: Arc<MemoryRepo>,
+}
+
+pub fn release_file(set: &str, serial: u64, features: &[&str], withdrawn: bool) -> Vec<u8> {
+    let mut images = json!({
+        "db": {"name": PG, "version": "17.2"},
+        "kernel": {"name": BASE, "version": "0.11.3"},
+        "drone": {"name": DRONE, "version": "0.3.0"},
+        "proxy": {"name": PROXY, "version": "1.0.0"},
+        "runner": {"name": RUNNER, "version": "0.1.0"},
+    });
+    if !features.contains(&"ui-in-kernel") {
+        images["ui"] = json!({"name": UI, "version": "0.11.3"});
+    }
+    serde_json::to_vec(&json!({
+        "format": 2, "kind": "release", "set": set, "serial": serial,
+        "start": {"min": "0.1.0", "max": "0.9.0"},
+        "images": images,
+        "kernel": {"features": features, "upgradesFrom": []},
+        "modules": {"base-mail": "1.4.0"},
+        "withdrawn": withdrawn
+    }))
+    .unwrap()
+}
+
+pub fn org_files() -> BTreeMap<String, Vec<u8>> {
+    let mut f = BTreeMap::new();
+    let mut img = |name: &str, version: &str, d: u8, roles: &[&str], source: &str| {
+        f.insert(
+            format!("images/{name}/{version}.json"),
+            image_file(name, version, &digest(d), roles, source),
+        );
+    };
+    img(PG, "17.2", 0x11, &["db", "db-cli"], "foreign");
+    img(
+        BASE,
+        "0.11.3",
+        0x22,
+        &["kernel", "kernel-cli", "pkg"],
+        "own",
+    );
+    img(UI, "0.11.3", 0x33, &["ui"], "own");
+    img(
+        DRONE,
+        "0.3.0",
+        0x44,
+        &["drone", "egress", "relay", "secret"],
+        "own",
+    );
+    img(PROXY, "1.0.0", 0x55, &["proxy"], "own");
+    img(RUNNER, "0.1.0", 0x66, &["runner"], "own");
+    f.insert(
+        "modules/base-mail/1.4.0.json".into(),
+        package_file("module", "base-mail", "1.4.0", PKG, SIG),
+    );
+    f.insert(
+        "reserved.json".into(),
+        reserved_file(&["org"], &["base-", "i3cm-", "tasks-"]),
+    );
+    f.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 3, &[], false),
+    );
+    f
+}
+
+impl TestRepo {
+    pub fn new(files: BTreeMap<String, Vec<u8>>) -> TestRepo {
+        let keys = [key(1), key(2), key(3), key(4)];
+        let signed = root_signed_roles(
+            1,
+            &format_time(now() + 365 * DAY),
+            &[&keys[0]],
+            &[&keys[1]],
+            &[&keys[2]],
+            &[&keys[3]],
+        );
+        let root = envelope(&signed, &[&keys[0]]);
+        let mut r = TestRepo {
+            keys,
+            root,
+            files,
+            mem: Arc::new(MemoryRepo::new()),
+        };
+        r.publish(1);
+        r
+    }
+
+    /// Writes the metadata and targets in version `v` (targets, snapshot, timestamp).
+    pub fn publish(&mut self, v: u64) {
+        self.mem.put("metadata/1.root.json", self.root.clone());
+        for (p, b) in &self.files {
+            let e = target_entry(b);
+            let hex = e["hashes"]["sha256"].as_str().unwrap().to_string();
+            let url = match p.rsplit_once('/') {
+                Some((dir, base)) => format!("targets/{dir}/{hex}.{base}"),
+                None => format!("targets/{hex}.{p}"),
+            };
+            self.mem.put(&url, b.clone());
+        }
+        let targets = envelope(
+            &targets_signed(v, &format_time(now() + 180 * DAY), &self.files),
+            &[&self.keys[1]],
+        );
+        self.mem.put(&format!("metadata/{v}.targets.json"), targets);
+        let mut meta = BTreeMap::new();
+        meta.insert("targets.json".to_string(), v);
+        let snap = envelope(
+            &snapshot_signed(v, &format_time(now() + 30 * DAY), &meta),
+            &[&self.keys[2]],
+        );
+        self.mem
+            .put(&format!("metadata/{v}.snapshot.json"), snap.clone());
+        let ts = envelope(
+            &timestamp_signed(v, &format_time(now() + 7 * DAY), v, &snap),
+            &[&self.keys[3]],
+        );
+        self.mem.put("metadata/timestamp.json", ts);
+    }
+}
+
+struct SharedRepo(Arc<MemoryRepo>);
+
+impl tuf::Fetch for SharedRepo {
+    fn get(&self, path: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>, tuf::FetchError> {
+        self.0.get(path, limit, timeout)
+    }
+}
+
+pub struct TestSources {
+    pub repo: Arc<MemoryRepo>,
+    pub downloads: Mutex<BTreeMap<String, Vec<u8>>>,
+    pub fetched: Mutex<Vec<String>>,
+}
+
+impl cosign::registry::Http for TestSources {
+    fn get(
+        &self,
+        url: &str,
+        _h: &[(&str, &str)],
+        _limit: usize,
+        _t: Duration,
+    ) -> Result<cosign::registry::Response, String> {
+        self.fetched.lock().unwrap().push(url.to_string());
+        match self.downloads.lock().unwrap().get(url) {
+            Some(b) => Ok(cosign::registry::Response {
+                status: 200,
+                www_authenticate: None,
+                body: b.clone(),
+            }),
+            None => Ok(cosign::registry::Response {
+                status: 404,
+                www_authenticate: None,
+                body: vec![],
+            }),
+        }
+    }
+}
+
+impl Sources for TestSources {
+    fn list(&self) -> Result<Box<dyn tuf::Fetch>, String> {
+        Ok(Box::new(SharedRepo(self.repo.clone())))
+    }
+    fn registry(&self) -> &dyn cosign::registry::Http {
+        self
+    }
+    fn download(&self) -> &dyn cosign::registry::Http {
+        self
+    }
+}
+
+// ------------------------------------------------------------------ the fake world
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub token: String,
+    pub id: String,
+    pub tenant: String,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Box_ {
+    pub status: String,
+    pub exit: i64,
+    pub logs: Vec<u8>,
+    pub spec: ContainerSpec,
+}
+
+/// Everything the fakes share.
+pub struct World {
+    pub state: ProxyState,
+    pub view: RuntimeView,
+    pub boxes: BTreeMap<String, Box_>,
+    pub images: BTreeSet<String>,
+    /// (volume, file) → (mode, uid, content).
+    pub files: BTreeMap<(String, String), (u32, u32, Vec<u8>)>,
+    /// Every request to the proxy: method and target.
+    pub requests: Vec<(String, String)>,
+    pub tenants: BTreeSet<String>,
+    pub tokens: Vec<Token>,
+    pub installed: Vec<String>,
+    pub invites: u32,
+    pub kernel_cli: Vec<Vec<String>>,
+    pub trust_updates: u32,
+    pub release: Option<String>,
+    /// `listed` of `GET /i3cm/self`.
+    pub listed: String,
+    /// The answer of `/version`.
+    pub version: Value,
+    /// The kernel answers `/health` only while its container runs.
+    pub kernel_up: bool,
+    /// One-shot exit codes by first argument (default 0).
+    pub exit_by_cmd: BTreeMap<String, i64>,
+    /// Names that are taken by objects of another instance.
+    pub foreign_names: BTreeSet<String>,
+    next: u32,
+}
+
+impl World {
+    pub fn changes(&self) -> Vec<(String, String)> {
+        self.requests
+            .iter()
+            .filter(|(m, t)| m != "GET" && !t.starts_with("/i3cm/") && !t.contains("/version"))
+            .cloned()
+            .collect()
+    }
+
+    fn id(&mut self) -> String {
+        self.next += 1;
+        format!("{:064x}", self.next)
+    }
+
+    fn container_name(&self, id_or_name: &str) -> Option<String> {
+        self.view.container(id_or_name).map(|c| c.name.clone())
+    }
+
+    pub fn container(&self, name: &str) -> Option<&policy::state::ContainerInfo> {
+        self.view.containers.iter().find(|c| c.name == name)
+    }
+
+    pub fn status(&self, name: &str) -> Option<String> {
+        let id = self.container(name)?.id.clone();
+        self.boxes.get(&id).map(|b| b.status.clone())
+    }
+}
+
+pub type Shared = Arc<Mutex<World>>;
+
+fn image_rules(files: &BTreeMap<String, Vec<u8>>) -> (Vec<ImageRule>, Vec<PackageRule>) {
+    let mut images = Vec::new();
+    let mut packages = Vec::new();
+    for (p, b) in files {
+        match trustcheck::files::parse_target_file(p, b) {
+            Ok(trustcheck::files::TargetFile::Image(t)) => images.push(ImageRule {
+                name: t.name,
+                roles: t.roles.iter().filter_map(|r| Role::parse(r)).collect(),
+                digests: vec![t.digest.trim_start_matches("sha256:").to_string()],
+                source: Source::Org,
+            }),
+            Ok(trustcheck::files::TargetFile::Package(_, t)) => {
+                for (file, r) in [
+                    (format!("{}-{}.tar.gz", t.name, t.version), &t.package),
+                    (format!("{}-{}.tar.gz.sig", t.name, t.version), &t.sig),
+                ] {
+                    packages.push(PackageRule {
+                        file,
+                        sha256: r.sha256.clone(),
+                        length: r.length,
+                        source: Source::Org,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (images, packages)
+}
+
+// ------------------------------------------------------------------ HTTP plumbing
+
+pub struct Req {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub fn read_req(r: &mut impl BufRead) -> Option<Req> {
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let mut headers = Vec::new();
+    loop {
+        let mut l = String::new();
+        r.read_line(&mut l).ok()?;
+        let l = l.trim_end().to_string();
+        if l.is_empty() {
+            break;
+        }
+        let (k, v) = l.split_once(':')?;
+        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+    }
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).ok()?;
+    Some(Req {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+pub fn write_resp(w: &mut impl Write, status: u16, body: &[u8]) {
+    let _ = write!(
+        w,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = w.write_all(body);
+    let _ = w.flush();
+}
+
+fn deny(code: &str, msg: &str) -> (u16, Vec<u8>) {
+    (
+        403,
+        json!({"code": code, "message": msg})
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+fn ok(v: Value) -> (u16, Vec<u8>) {
+    (200, v.to_string().into_bytes())
+}
+
+// ------------------------------------------------------------------ the fake proxy
+
+fn untar(b: &[u8]) -> Option<(String, u32, u32, Vec<u8>)> {
+    let h = b.get(..512)?;
+    let field = |a: usize, n: usize| -> String {
+        String::from_utf8_lossy(&h[a..a + n])
+            .trim_matches(|c: char| c == '\0' || c == ' ')
+            .to_string()
+    };
+    let name = field(0, 100);
+    let mode = u32::from_str_radix(&field(100, 8), 8).ok()?;
+    let uid = u32::from_str_radix(&field(108, 8), 8).ok()?;
+    let size = usize::from_str_radix(&field(124, 12), 8).ok()?;
+    Some((name, mode, uid, b.get(512..512 + size)?.to_vec()))
+}
+
+fn mux(stdout: &[u8]) -> Vec<u8> {
+    let mut v = vec![1, 0, 0, 0];
+    v.extend_from_slice(&(stdout.len() as u32).to_be_bytes());
+    v.extend_from_slice(stdout);
+    v
+}
+
+fn run_one_shot(w: &mut World, role: Role, cmd: &[String], env: &[String]) -> (i64, Vec<u8>) {
+    let first = cmd.first().cloned().unwrap_or_default();
+    if let Some(code) = w.exit_by_cmd.get(&first) {
+        return (*code, b"failed\n".to_vec());
+    }
+    match role {
+        Role::DbCli => (0, b"accepting connections\n".to_vec()),
+        Role::KernelCli => {
+            assert!(
+                env.iter()
+                    .any(|e| e.starts_with("I3CM_DATABASE_URL=postgresql://i3cm:")),
+                "kernel-cli without database URL"
+            );
+            w.kernel_cli.push(cmd.to_vec());
+            let a: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                ["init-tenant", m, "--admin", _login, ..] => {
+                    if !w.tenants.insert(m.to_string()) {
+                        return (1, b"tenant exists\n".to_vec());
+                    }
+                    let n = w.tokens.len() + 1;
+                    let t = Token {
+                        token: format!("i3cm_start_token_{n}"),
+                        id: format!("tok-{n}"),
+                        tenant: m.to_string(),
+                        revoked: false,
+                    };
+                    w.tokens.push(t.clone());
+                    let out = serde_json::to_string_pretty(&json!({
+                        "tenant": m, "root_room": "r", "admin_account": "a",
+                        "admin_group": "g", "token": t.token
+                    }))
+                    .unwrap();
+                    (0, format!("{out}\n").into_bytes())
+                }
+                ["create-token", m, _login, "--ttl", "1"] => {
+                    if !w.tenants.contains(*m) {
+                        return (1, b"no tenant\n".to_vec());
+                    }
+                    let n = w.tokens.len() + 1;
+                    let t = Token {
+                        token: format!("i3cm_start_token_{n}"),
+                        id: format!("tok-{n}"),
+                        tenant: m.to_string(),
+                        revoked: false,
+                    };
+                    w.tokens.push(t.clone());
+                    (0, format!("{}\n", t.token).into_bytes())
+                }
+                ["module" | "worker", "install", path] => {
+                    let file = path.rsplit('/').next().unwrap().to_string();
+                    assert!(
+                        w.files.contains_key(&("i3cm_pkg".into(), file.clone())),
+                        "package not in the volume"
+                    );
+                    w.installed.push(file);
+                    (0, b"installed\n".to_vec())
+                }
+                ["invite", _m, _login, ..] => {
+                    w.invites += 1;
+                    (
+                        0,
+                        format!("http://localhost:8090/#invite=secret{}\n", w.invites).into_bytes(),
+                    )
+                }
+                _ => (2, b"unknown\n".to_vec()),
+            }
+        }
+        _ => (0, vec![]),
+    }
+}
+
+fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = path.trim_start_matches("/v1.44");
+    let q: BTreeMap<String, String> = query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), urldecode(v)))
+        .collect();
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["version"]) => ok(w.version.clone()),
+        ("GET", ["info"]) => ok(json!({})),
+        ("GET", ["containers", "json"]) => {
+            let v: Vec<Value> = w
+                .view
+                .containers
+                .iter()
+                .filter(|c| w.state.owns(&c.labels))
+                .map(|c| {
+                    json!({"Id": c.id, "Names": [format!("/{}", c.name)],
+                           "State": w.boxes[&c.id].status, "Labels": c.labels})
+                })
+                .collect();
+            ok(json!(v))
+        }
+        ("POST", ["containers", "create"]) => {
+            let name = q["name"].clone();
+            if w.view.container(&name).is_some() || w.foreign_names.contains(&name) {
+                return (409, br#"{"message":"name in use"}"#.to_vec());
+            }
+            let spec = ContainerSpec::from_json(body).expect("spec");
+            let id = w.id();
+            let labels = spec.labels.clone().unwrap_or_default();
+            w.view.containers.push(policy::state::ContainerInfo {
+                id: id.clone(),
+                name,
+                labels,
+                never_started: true,
+                ..Default::default()
+            });
+            w.boxes.insert(
+                id.clone(),
+                Box_ {
+                    status: "created".into(),
+                    exit: 0,
+                    logs: vec![],
+                    spec,
+                },
+            );
+            (201, json!({"Id": id}).to_string().into_bytes())
+        }
+        ("GET", ["containers", id, "json"]) => {
+            let c = w.view.container(id).unwrap().id.clone();
+            let b = &w.boxes[&c];
+            ok(json!({"State": {"Status": b.status, "ExitCode": b.exit, "OOMKilled": false}}))
+        }
+        ("POST", ["containers", id, "start"]) => {
+            let name = w.container_name(id).unwrap();
+            let c = w
+                .view
+                .containers
+                .iter_mut()
+                .find(|c| c.name == name)
+                .unwrap();
+            c.never_started = false;
+            let cid = c.id.clone();
+            let role = c.role().unwrap();
+            let b = w.boxes.get(&cid).unwrap().clone();
+            if b.status == "running" {
+                return (304, vec![]);
+            }
+            match role {
+                Role::KernelCli | Role::DbCli => {
+                    let cmd = b.spec.cmd.clone().unwrap_or_default();
+                    let env = b.spec.env.clone().unwrap_or_default();
+                    let (exit, out) = run_one_shot(w, role, &cmd, &env);
+                    let b = w.boxes.get_mut(&cid).unwrap();
+                    b.status = "exited".into();
+                    b.exit = exit;
+                    b.logs = out;
+                }
+                _ => {
+                    w.boxes.get_mut(&cid).unwrap().status = "running".into();
+                    if role == Role::Kernel {
+                        w.kernel_up = true;
+                    }
+                }
+            }
+            (204, vec![])
+        }
+        ("POST", ["containers", id, "stop"]) => {
+            let name = w.container_name(id).unwrap();
+            let c = w.container(&name).unwrap().clone();
+            let b = w.boxes.get_mut(&c.id).unwrap();
+            if b.status != "running" {
+                return (304, vec![]);
+            }
+            b.status = "exited".into();
+            if c.role() == Some(Role::Kernel) {
+                w.kernel_up = false;
+            }
+            (204, vec![])
+        }
+        ("DELETE", ["containers", id]) => {
+            let name = w.container_name(id).unwrap();
+            let c = w.container(&name).unwrap().clone();
+            w.view.containers.retain(|x| x.id != c.id);
+            w.boxes.remove(&c.id);
+            (204, vec![])
+        }
+        ("GET", ["containers", id, "logs"]) => {
+            let name = w.container_name(id).unwrap();
+            let c = w
+                .view
+                .containers
+                .iter_mut()
+                .find(|c| c.name == name)
+                .unwrap();
+            c.logs_taken = true;
+            let id = c.id.clone();
+            (200, mux(&w.boxes[&id].logs))
+        }
+        ("PUT", ["containers", id, "archive"]) => {
+            let name = w.container_name(id).unwrap();
+            let c = w.container(&name).unwrap().clone();
+            let volume = match c.role() {
+                Some(Role::Secret) => "i3cm-basis-secret",
+                Some(Role::Pkg) => "i3cm_pkg",
+                _ => panic!("archive into {name}"),
+            };
+            let (file, mode, uid, content) = untar(body).expect("tar");
+            let content = if file == "trusted-keys" {
+                b"5a5a\n".to_vec()
+            } else {
+                content
+            };
+            w.files
+                .insert((volume.to_string(), file), (mode, uid, content));
+            (200, vec![])
+        }
+        ("POST", ["images", "create"]) => {
+            w.images.insert(q["fromImage"].clone());
+            (200, br#"{"status":"done"}"#.to_vec())
+        }
+        ("GET", ["images", rest @ .., "json"]) => {
+            let r = rest.join("/");
+            if w.images.contains(&r) {
+                ok(json!({"Id": "sha256:x", "RepoDigests": [r]}))
+            } else {
+                (404, br#"{"message":"no such image"}"#.to_vec())
+            }
+        }
+        ("GET", ["networks"]) => ok(json!(w
+            .view
+            .networks
+            .iter()
+            .filter(|n| w.state.owns(&n.labels))
+            .map(|n| json!({"Name": n.name, "Labels": n.labels}))
+            .collect::<Vec<_>>())),
+        ("POST", ["networks", "create"]) => {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            let name = v["Name"].as_str().unwrap().to_string();
+            if w.foreign_names.contains(&name) {
+                return (409, br#"{"message":"exists"}"#.to_vec());
+            }
+            let labels = serde_json::from_value(v["Labels"].clone()).unwrap_or_default();
+            let id = w.id();
+            w.view.networks.push(policy::state::NetworkInfo {
+                id: id.clone(),
+                name,
+                labels,
+                internal: v["Internal"].as_bool().unwrap_or(false),
+                gateway: None,
+            });
+            (201, json!({"Id": id}).to_string().into_bytes())
+        }
+        ("GET", ["volumes"]) => ok(json!({"Volumes": w
+            .view
+            .volumes
+            .iter()
+            .filter(|n| w.state.owns(&n.labels))
+            .map(|n| json!({"Name": n.name, "Labels": n.labels}))
+            .collect::<Vec<_>>()})),
+        ("POST", ["volumes", "create"]) => {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            let name = v["Name"].as_str().unwrap().to_string();
+            // Like the runtime: an existing volume is returned as it is.
+            if w.view.volumes.iter().any(|x| x.name == name) {
+                return (201, json!({"Name": name}).to_string().into_bytes());
+            }
+            let labels = serde_json::from_value(v["Labels"].clone()).unwrap_or_default();
+            w.view.volumes.push(policy::state::VolumeInfo {
+                name: name.clone(),
+                labels,
+            });
+            (201, json!({"Name": name}).to_string().into_bytes())
+        }
+        _ => (
+            404,
+            json!({"message": format!("fake: {method} {path}")})
+                .to_string()
+                .into_bytes(),
+        ),
+    }
+}
+
+fn urldecode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
+    w.requests.push((req.method.clone(), req.target.clone()));
+    let path = req.target.split('?').next().unwrap_or("");
+    match (req.method.as_str(), path) {
+        ("GET", "/i3cm/trust") => {
+            return ok(json!({
+                "highestTime": format_time(now()),
+                "lists": {"org": {"rootVersion": 1, "targetsVersion": 0,
+                                  "targetsExpires": format_time(now())}}
+            }))
+        }
+        ("POST", "/i3cm/trust-update") => {
+            w.trust_updates += 1;
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            let targets: Value = serde_json::from_str(v["targets"].as_str().unwrap()).unwrap();
+            return ok(json!({"list": "org", "rootVersion": 1,
+                             "targetsVersion": targets["signed"]["version"]}));
+        }
+        ("POST", "/i3cm/release") => {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            w.release = v["set"].as_str().map(str::to_string);
+            return ok(json!({"set": v["set"], "serial": 3, "features": []}));
+        }
+        ("GET", "/i3cm/self") => {
+            return ok(json!({"imageId": "sha256:aa", "repoDigests": [],
+                             "listed": w.listed, "version": "0.1.0"}))
+        }
+        ("POST", "/i3cm/persons") => {
+            if w.state.ready {
+                return deny("persons.after_ready", "after ready");
+            }
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            w.state.persons = v["persons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| Person {
+                    tenant: p["tenant"].as_str().unwrap().into(),
+                    login: p["login"].as_str().unwrap().into(),
+                })
+                .collect();
+            return ok(json!({"persons": w.state.persons.len()}));
+        }
+        ("POST", "/i3cm/ready") => {
+            w.state.ready = true;
+            return ok(json!({"ready": true}));
+        }
+        _ => {}
+    }
+    let headers: Vec<(&str, &str)> = req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let r = policy::Request {
+        method: &req.method,
+        target: &req.target,
+        headers: &headers,
+        body: &req.body,
+    };
+    match policy::authorize(&w.state, &w.view, &r) {
+        Err(d) => deny(d.code, &d.detail),
+        Ok(Forward::Own(OwnOperation::SelfConnect)) => ok(json!({"connected": true})),
+        Ok(Forward::Own(_)) => deny("fake.own", "not handled"),
+        Ok(Forward::Runtime {
+            method,
+            target,
+            body,
+            ..
+        }) => runtime(w, &method, &target, &body),
+    }
+}
+
+pub struct Fakes {
+    pub world: Shared,
+    pub dir: PathBuf,
+    pub repo: TestRepo,
+    pub sources: Arc<TestSources>,
+    pub kernel_addr: String,
+    pub out: Out,
+}
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+pub fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "controld-it-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+pub fn start_args(mode: Option<&str>) -> Value {
+    json!({
+        "format": 1, "mode": mode, "development": true, "tenant": "dev", "login": "admin",
+        "port": 8090, "publicName": null, "operator": null, "behindProxy": false,
+        "httpPort": 80, "httpsPort": 443, "tlsCert": false, "instance": "i3cm",
+        "avoidSubnets": [], "restore": null
+    })
+}
+
+fn serve_kernel(world: Shared) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let world = world.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Some(req) = read_req(&mut r) else { return };
+                let mut w = world.lock().unwrap();
+                let bearer = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .and_then(|(_, v)| v.strip_prefix("Bearer "))
+                    .map(str::to_string);
+                let live = |w: &World| {
+                    bearer.as_ref().and_then(|b| {
+                        w.tokens
+                            .iter()
+                            .find(|t| &t.token == b && !t.revoked)
+                            .cloned()
+                    })
+                };
+                let (status, body) = if !w.kernel_up {
+                    (503, b"down".to_vec())
+                } else {
+                    match (req.method.as_str(), req.target.as_str()) {
+                        ("GET", "/health") => (200, b"ok".to_vec()),
+                        ("GET", "/v1/me") => match live(&w) {
+                            Some(t) => ok(json!({"tenant": t.tenant, "login": "admin"})),
+                            None => (401, br#"{"error_id":"auth.invalid"}"#.to_vec()),
+                        },
+                        ("GET", "/v1/tokens") => match live(&w) {
+                            Some(t) => ok(json!([{"id": t.id, "account": "a", "label": null,
+                                "created_at": "2026-12-05T12:00:00Z", "expires_at": null,
+                                "revoked_at": null, "last_used": null, "kind": "session"}])),
+                            None => (401, vec![]),
+                        },
+                        ("DELETE", p) if p.starts_with("/v1/tokens/") => {
+                            let id = p.trim_start_matches("/v1/tokens/").to_string();
+                            match live(&w) {
+                                Some(t) if t.id == id => {
+                                    for x in w.tokens.iter_mut().filter(|x| x.id == id) {
+                                        x.revoked = true;
+                                    }
+                                    (204, vec![])
+                                }
+                                Some(_) => (404, vec![]),
+                                None => (401, vec![]),
+                            }
+                        }
+                        _ => (404, vec![]),
+                    }
+                };
+                drop(w);
+                let mut s = s;
+                write_resp(&mut s, status, &body);
+            });
+        }
+    });
+    addr
+}
+
+fn serve_proxy(world: Shared, sock: &Path) {
+    let l = UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { continue };
+            let world = world.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let Some(req) = read_req(&mut r) else { return };
+                let (status, body) = {
+                    let mut w = world.lock().unwrap();
+                    proxy_answer(&mut w, &req)
+                };
+                let mut s: UnixStream = s;
+                write_resp(&mut s, status, &body);
+            });
+        }
+    });
+}
+
+impl Fakes {
+    pub fn new(tag: &str) -> Fakes {
+        Fakes::with_files(tag, org_files())
+    }
+
+    pub fn with_files(tag: &str, files: BTreeMap<String, Vec<u8>>) -> Fakes {
+        let dir = temp_dir(tag);
+        for d in ["run", "state", "trust"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let repo = TestRepo::new(files.clone());
+        std::fs::write(dir.join("trust/root.json"), &repo.root).unwrap();
+        std::fs::write(
+            dir.join("trust/wasm-keys"),
+            format!("{}\n", "5a".repeat(32)),
+        )
+        .unwrap();
+        // The proxy's state as it would be after the trust update and the release.
+        let args: controld::state::StartArgs =
+            serde_json::from_value(start_args(Some("solo"))).unwrap();
+        let yaml = controld::state::StartYaml::from_args(&args).unwrap();
+        let inputs = controld::basis::Inputs::new(&yaml, policy::state::RuntimeKind::Podman, &[]);
+        let mut state = inputs.mirror();
+        let (images, packages) = image_rules(&files);
+        state.images = images;
+        state.packages = packages;
+        state.registries = ["ghcr.io/i3cm-org/", "docker.io/library/"]
+            .iter()
+            .map(|p| policy::state::TrustedRegistry {
+                prefix: p.to_string(),
+                source: Source::Org,
+            })
+            .collect();
+        state.lists.insert(
+            "org".into(),
+            policy::state::ListTrust {
+                root: trustcheck::TrustedRoot::from_trusted_bytes(&repo.root).unwrap(),
+                targets_version: 1,
+                targets_expires: now() + 180 * DAY,
+                module_prefix: None,
+            },
+        );
+        state.now = now();
+        state.highest_time = now();
+        let world = Arc::new(Mutex::new(World {
+            state,
+            view: RuntimeView::default(),
+            boxes: BTreeMap::new(),
+            images: BTreeSet::new(),
+            files: BTreeMap::new(),
+            requests: vec![],
+            tenants: BTreeSet::new(),
+            tokens: vec![],
+            installed: vec![],
+            invites: 0,
+            kernel_cli: vec![],
+            trust_updates: 0,
+            release: None,
+            listed: "unverifiable".into(),
+            version: json!({"Version": "5.4.2", "ApiVersion": "1.41",
+                "Components": [{"Name": "Podman Engine", "Version": "5.4.2"}]}),
+            kernel_up: false,
+            exit_by_cmd: BTreeMap::new(),
+            foreign_names: BTreeSet::new(),
+            next: 0,
+        }));
+        serve_proxy(world.clone(), &dir.join("run/proxy.sock"));
+        let kernel_addr = serve_kernel(world.clone());
+        let mut downloads = BTreeMap::new();
+        downloads.insert(
+            "https://example.invalid/base-mail-1.4.0.tar.gz".to_string(),
+            PKG.to_vec(),
+        );
+        downloads.insert(
+            "https://example.invalid/base-mail-1.4.0.tar.gz.sig".to_string(),
+            SIG.to_vec(),
+        );
+        let sources = Arc::new(TestSources {
+            repo: repo.mem.clone(),
+            downloads: Mutex::new(downloads),
+            fetched: Mutex::new(vec![]),
+        });
+        let f = Fakes {
+            world,
+            dir,
+            repo,
+            sources,
+            kernel_addr,
+            out: Out::memory(),
+        };
+        f.write_args(start_args(Some("solo")));
+        f
+    }
+
+    pub fn write_args(&self, v: Value) {
+        std::fs::write(self.dir.join("run/start-args.json"), v.to_string()).unwrap();
+    }
+
+    pub fn config(&self) -> Config {
+        Config {
+            paths: Paths {
+                run: self.dir.join("run"),
+                state: self.dir.join("state"),
+                trust: self.dir.join("trust"),
+            },
+            kernel: Some(self.kernel_addr.clone()),
+            out: self.out.clone(),
+            now: Arc::new(now),
+            times: Times {
+                retry: Duration::ZERO,
+                reconcile: Duration::from_millis(50),
+                poll: Duration::from_millis(5),
+                healthy: Duration::from_secs(5),
+                one_shot: Duration::from_secs(5),
+            },
+            sources: self.sources.clone(),
+            version: "0.1.0".into(),
+        }
+    }
+
+    pub fn ctl(&self, name: &str) -> PathBuf {
+        self.dir.join("state/ctl").join(name)
+    }
+
+    pub fn w(&self) -> std::sync::MutexGuard<'_, World> {
+        self.world.lock().unwrap()
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.out.lines()
+    }
+}
+
+impl Drop for Fakes {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub fn role_of(c: &policy::state::ContainerInfo) -> String {
+    c.labels.get(LABEL_ROLE).cloned().unwrap_or_default()
+}

@@ -79,6 +79,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
+name = "controld"
+version = "0.1.0"
+dependencies = [
+ "cosign",
+ "libc",
+ "policy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "trustcheck",
+ "tuf",
+]
+
+[[package]]
 name = "cosign"
 version = "0.1.0"
 dependencies = [
@@ -403,6 +417,7 @@ dependencies = [
 name = "i3cm-start"
 version = "0.1.0"
 dependencies = [
+ "controld",
  "libc",
  "policy",
  "proxyd",

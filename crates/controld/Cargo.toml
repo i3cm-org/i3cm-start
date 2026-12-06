@@ -1,0 +1,26 @@
+[package]
+name = "controld"
+version = "0.1.0"
+description = "The controller of i3cm-start: start stages, reconcile of the base set, kernel API, commands"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The real HTTPS transports for the signed list, registries and packages. Without it the
+# controller has no network code for the outside; tests use fakes.
+https = ["tuf/https", "cosign/https"]
+
+[dependencies]
+cosign = { path = "../cosign" }
+libc = "0.2"
+policy = { path = "../policy" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+trustcheck = { path = "../trustcheck" }
+tuf = { path = "../tuf" }
+
+[dev-dependencies]
+trustcheck = { path = "../trustcheck", features = ["testing"] }

@@ -1,0 +1,608 @@
+//! The operations on the runtime, through the proxy (`proxy.sock`): the compatible adapter.
+//! No other module of the controller knows paths or bodies of the Docker-compatible API.
+//! The proxy's own calls (`/i3cm/…`) live here too.
+
+use crate::http::{self, Endpoint, Request, Response};
+use crate::stop::Stop;
+use policy::names::Labels;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The fixed API prefix.
+pub const API: &str = "/v1.44";
+
+/// What the runtime is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    /// Podman (the component "Podman Engine" in `/version`), else Docker.
+    pub podman: bool,
+    /// Version of Podman, or of the Docker engine.
+    pub version: String,
+    /// `ApiVersion` of the answer.
+    pub api_version: String,
+}
+
+/// Lowest Podman version.
+pub const MIN_PODMAN: [u64; 2] = [5, 0];
+/// Lowest Docker API version.
+pub const MIN_DOCKER_API: [u64; 2] = [1, 44];
+
+/// Numeric parts of a dotted version (`5.4.2` → `[5, 4, 2]`); text after a part ends it.
+pub fn version_parts(v: &str) -> Vec<u64> {
+    v.split('.')
+        .map(|p| {
+            p.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Whether version `v` is at least `min`.
+pub fn at_least(v: &str, min: &[u64]) -> bool {
+    let mut p = version_parts(v);
+    p.resize(min.len().max(p.len()), 0);
+    p.as_slice() >= min
+}
+
+impl Probe {
+    /// Reads `/version`.
+    pub fn from_version(v: &Value) -> Probe {
+        let podman = v["Components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["Name"].as_str() == Some("Podman Engine"));
+        Probe {
+            podman: podman.is_some(),
+            version: podman
+                .and_then(|c| c["Version"].as_str())
+                .or_else(|| v["Version"].as_str())
+                .unwrap_or("")
+                .to_string(),
+            api_version: v["ApiVersion"].as_str().unwrap_or("").to_string(),
+        }
+    }
+
+    /// The runtime kind for the templates.
+    pub fn kind(&self) -> policy::state::RuntimeKind {
+        if self.podman {
+            policy::state::RuntimeKind::Podman
+        } else {
+            policy::state::RuntimeKind::Docker
+        }
+    }
+
+    /// `runtime.too_old` when below the lowest version.
+    pub fn check(&self) -> Result<(), Stop> {
+        let (ok, found, want) = if self.podman {
+            (
+                at_least(&self.version, &MIN_PODMAN),
+                &self.version,
+                "Podman 5.0",
+            )
+        } else {
+            (
+                at_least(&self.api_version, &MIN_DOCKER_API),
+                &self.api_version,
+                "Docker 25.0 (API 1.44)",
+            )
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Stop::waiting(
+                "runtime.too_old",
+                format!("found {found}, need at least {want}"),
+                format!("update the container runtime to at least {want}"),
+            ))
+        }
+    }
+}
+
+/// A container as a list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    /// Full id.
+    pub id: String,
+    /// Name without `/`.
+    pub name: String,
+    /// `created`, `running`, `exited`, …
+    pub state: String,
+    /// Labels.
+    pub labels: Labels,
+}
+
+impl Container {
+    /// A label.
+    pub fn label(&self, k: &str) -> Option<&str> {
+        self.labels.get(k).map(String::as_str)
+    }
+}
+
+/// The state of one container from `inspect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerState {
+    /// `created`, `running`, `exited`, …
+    pub status: String,
+    /// Exit code (0 while running).
+    pub exit_code: i64,
+    /// Ended for lack of memory.
+    pub oom: bool,
+}
+
+/// A named object (network or volume) with its labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// Name.
+    pub name: String,
+    /// Labels.
+    pub labels: Labels,
+}
+
+/// The adapter on `proxy.sock`.
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    /// Path of the socket.
+    pub socket: PathBuf,
+    /// Timeout of one call.
+    pub timeout: Duration,
+}
+
+fn labels_of(v: &Value) -> Labels {
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Percent-encodes a query value.
+pub fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Splits the multiplexed log stream of a container without terminal; returns stdout.
+/// A stream that is not multiplexed is returned as it is.
+pub fn demux_stdout(raw: &[u8]) -> Vec<u8> {
+    let looks_muxed = raw.len() >= 8 && matches!(raw[0], 0..=2) && raw[1..4] == [0, 0, 0];
+    if !looks_muxed {
+        return raw.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 8 <= raw.len() {
+        let stream = raw[i];
+        let n = u32::from_be_bytes([raw[i + 4], raw[i + 5], raw[i + 6], raw[i + 7]]) as usize;
+        let end = (i + 8 + n).min(raw.len());
+        if stream == 1 {
+            out.extend_from_slice(&raw[i + 8..end]);
+        }
+        i = end;
+    }
+    out
+}
+
+impl Proxy {
+    /// The adapter on the socket at `socket`.
+    pub fn new(socket: &Path) -> Proxy {
+        Proxy {
+            socket: socket.to_path_buf(),
+            timeout: Duration::from_secs(600),
+        }
+    }
+
+    /// One call; a transport failure is `runtime.unreachable`.
+    pub fn call(&self, method: &str, target: &str, body: &[u8]) -> Result<Response, Stop> {
+        let req = Request::new(method, target)
+            .body(body)
+            .timeout(self.timeout);
+        http::send(&Endpoint::Unix(self.socket.clone()), &req).map_err(|e| {
+            Stop::failed_with("runtime.unreachable", format!("{method} {target}: {e}"), 1)
+        })
+    }
+
+    /// A call with a binary body.
+    pub fn call_binary(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<Response, Stop> {
+        let req = Request::new(method, target)
+            .body(body)
+            .content_type(content_type)
+            .timeout(self.timeout);
+        http::send(&Endpoint::Unix(self.socket.clone()), &req)
+            .map_err(|e| Stop::failed("runtime.unreachable", format!("{method} {target}: {e}")))
+    }
+
+    /// A refusal of the proxy or the runtime as a failure.
+    pub fn refused(what: &str, r: &Response) -> Stop {
+        let code = r.code().unwrap_or_else(|| format!("http.{}", r.status));
+        let msg = r
+            .json()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&r.body).chars().take(300).collect());
+        Stop::failed(
+            leak_code(&code),
+            format!("{what}: {} {code}: {msg}", r.status),
+        )
+    }
+
+    fn json_ok(&self, method: &str, target: &str, body: &[u8]) -> Result<Value, Stop> {
+        let r = self.call(method, target, body)?;
+        if !r.ok() {
+            return Err(Proxy::refused(&format!("{method} {target}"), &r));
+        }
+        if r.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&r.body)
+            .map_err(|e| Stop::failed("runtime.invalid_answer", format!("{method} {target}: {e}")))
+    }
+
+    /// `GET /version`.
+    pub fn probe(&self) -> Result<Probe, Stop> {
+        let v = self.json_ok("GET", &format!("{API}/version"), &[])?;
+        Ok(Probe::from_version(&v))
+    }
+
+    /// `GET /info`.
+    pub fn info(&self) -> Result<Value, Stop> {
+        self.json_ok("GET", &format!("{API}/info"), &[])
+    }
+
+    /// All containers of the instance (the proxy filters by label).
+    pub fn containers(&self) -> Result<Vec<Container>, Stop> {
+        let v = self.json_ok("GET", &format!("{API}/containers/json?all=1"), &[])?;
+        Ok(v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| Container {
+                id: c["Id"].as_str().unwrap_or("").to_string(),
+                name: c["Names"]
+                    .as_array()
+                    .and_then(|n| n.first())
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+                    .to_string(),
+                state: c["State"].as_str().unwrap_or("").to_string(),
+                labels: labels_of(&c["Labels"]),
+            })
+            .collect())
+    }
+
+    /// `inspect` of a container; `None` when the proxy does not show it.
+    pub fn inspect(&self, name: &str) -> Result<Option<Value>, Stop> {
+        let r = self.call("GET", &format!("{API}/containers/{name}/json"), &[])?;
+        match r.status {
+            404 => Ok(None),
+            _ if r.ok() => Ok(r.json()),
+            _ => Err(Proxy::refused("inspect", &r)),
+        }
+    }
+
+    /// The state of a container.
+    pub fn state(&self, name: &str) -> Result<Option<ContainerState>, Stop> {
+        Ok(self.inspect(name)?.map(|v| ContainerState {
+            status: v["State"]["Status"].as_str().unwrap_or("").to_string(),
+            exit_code: v["State"]["ExitCode"].as_i64().unwrap_or(0),
+            oom: v["State"]["OOMKilled"].as_bool().unwrap_or(false),
+        }))
+    }
+
+    /// `POST /containers/create`. A name that is taken although no container of the
+    /// instance carries it belongs to someone else: `state.foreign_container`.
+    pub fn create(&self, name: &str, spec: &policy::ContainerSpec) -> Result<String, Stop> {
+        let body = spec.to_json();
+        let r = self.call(
+            "POST",
+            &format!("{API}/containers/create?name={}", encode(name)),
+            &body,
+        )?;
+        if r.status == 409 {
+            return Err(Stop::halt(
+                "state.foreign_container",
+                format!(
+                    "the name {name} is taken by a container without the label of this instance"
+                ),
+                format!("remove or rename the container {name}; nothing was changed"),
+            ));
+        }
+        if !r.ok() {
+            return Err(Proxy::refused(&format!("create {name}"), &r));
+        }
+        Ok(r.json()
+            .and_then(|v| v["Id"].as_str().map(str::to_string))
+            .unwrap_or_default())
+    }
+
+    /// `POST /containers/{name}/start`; "already started" counts as done.
+    pub fn start(&self, name: &str) -> Result<(), Stop> {
+        let r = self.call("POST", &format!("{API}/containers/{name}/start"), &[])?;
+        if r.ok() || r.status == 304 {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("start {name}"), &r))
+        }
+    }
+
+    /// `POST /containers/{name}/stop?t=<grace>`; "already stopped" counts as done.
+    pub fn stop(&self, name: &str, grace: u64) -> Result<(), Stop> {
+        let r = self.call(
+            "POST",
+            &format!("{API}/containers/{name}/stop?t={grace}"),
+            &[],
+        )?;
+        if r.ok() || r.status == 304 {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("stop {name}"), &r))
+        }
+    }
+
+    /// `DELETE /containers/{name}` (without `force`); "not there" counts as done.
+    pub fn remove(&self, name: &str) -> Result<(), Stop> {
+        let r = self.call("DELETE", &format!("{API}/containers/{name}"), &[])?;
+        if r.ok() || r.status == 404 {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("remove {name}"), &r))
+        }
+    }
+
+    /// The standard output of a container, at most `tail` lines, without following.
+    pub fn logs(&self, name: &str, tail: u64) -> Result<Vec<u8>, Stop> {
+        let r = self.call(
+            "GET",
+            &format!("{API}/containers/{name}/logs?stdout=1&stderr=0&tail={tail}"),
+            &[],
+        )?;
+        if !r.ok() {
+            return Err(Proxy::refused(&format!("logs {name}"), &r));
+        }
+        Ok(demux_stdout(&r.body))
+    }
+
+    /// `PUT /containers/{name}/archive?path=<dir>`: one file into a never started helper.
+    pub fn put_archive(&self, name: &str, dir: &str, tar: &[u8]) -> Result<(), Stop> {
+        let r = self.call_binary(
+            "PUT",
+            &format!("{API}/containers/{name}/archive?path={}", encode(dir)),
+            tar,
+            "application/x-tar",
+        )?;
+        if r.ok() {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("archive into {name}"), &r))
+        }
+    }
+
+    /// Whether the image `<name>@sha256:<hex>` is present, and its id.
+    pub fn image(&self, reference: &str) -> Result<Option<Value>, Stop> {
+        let r = self.call("GET", &format!("{API}/images/{reference}/json"), &[])?;
+        match r.status {
+            404 => Ok(None),
+            _ if r.ok() => Ok(r.json()),
+            _ => Err(Proxy::refused("image", &r)),
+        }
+    }
+
+    /// `POST /images/create?fromImage=<reference>`; the progress stream is information only.
+    pub fn pull(&self, reference: &str) -> Result<(), Stop> {
+        let r = self.call(
+            "POST",
+            &format!("{API}/images/create?fromImage={}", encode(reference)),
+            &[],
+        )?;
+        if r.ok() {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("pull {reference}"), &r))
+        }
+    }
+
+    /// Networks of the instance.
+    pub fn networks(&self) -> Result<Vec<Named>, Stop> {
+        let v = self.json_ok("GET", &format!("{API}/networks"), &[])?;
+        Ok(named(&v))
+    }
+
+    /// Volumes of the instance.
+    pub fn volumes(&self) -> Result<Vec<Named>, Stop> {
+        let v = self.json_ok("GET", &format!("{API}/volumes"), &[])?;
+        Ok(named(&v["Volumes"]))
+    }
+
+    /// Creates a network of the instance.
+    pub fn network_create(&self, name: &str, internal: bool, labels: &Labels) -> Result<(), Stop> {
+        let body =
+            json!({"Name": name, "Driver": "bridge", "Internal": internal, "Labels": labels});
+        let r = self.call(
+            "POST",
+            &format!("{API}/networks/create"),
+            body.to_string().as_bytes(),
+        )?;
+        if r.ok() || r.status == 409 {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("network {name}"), &r))
+        }
+    }
+
+    /// Creates a volume of the instance.
+    pub fn volume_create(&self, name: &str, labels: &Labels) -> Result<(), Stop> {
+        let body = json!({"Name": name, "Driver": "local", "Labels": labels});
+        let r = self.call(
+            "POST",
+            &format!("{API}/volumes/create"),
+            body.to_string().as_bytes(),
+        )?;
+        if r.ok() {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("volume {name}"), &r))
+        }
+    }
+
+    /// `POST /i3cm/self-connect`.
+    pub fn self_connect(&self) -> Result<(), Stop> {
+        self.json_ok("POST", "/i3cm/self-connect", &[]).map(|_| ())
+    }
+
+    /// `GET /i3cm/trust`.
+    pub fn trust(&self) -> Result<Vec<u8>, Stop> {
+        let r = self.call("GET", "/i3cm/trust", &[])?;
+        if r.ok() {
+            Ok(r.body)
+        } else {
+            Err(Proxy::refused("trust", &r))
+        }
+    }
+
+    /// `POST /i3cm/trust-update`; the raw answer.
+    pub fn trust_update(&self, body: &[u8]) -> Result<Response, Stop> {
+        self.call("POST", "/i3cm/trust-update", body)
+    }
+
+    /// `POST /i3cm/release`; the raw answer.
+    pub fn release(&self, set: &str) -> Result<Response, Stop> {
+        self.call(
+            "POST",
+            "/i3cm/release",
+            json!({ "set": set }).to_string().as_bytes(),
+        )
+    }
+
+    /// `GET /i3cm/self`.
+    pub fn own_image(&self) -> Result<Value, Stop> {
+        self.json_ok("GET", "/i3cm/self", &[])
+    }
+
+    /// `POST /i3cm/persons`.
+    pub fn persons(&self, persons: &[(String, String)]) -> Result<(), Stop> {
+        let p: Vec<Value> = persons
+            .iter()
+            .map(|(t, l)| json!({"tenant": t, "login": l}))
+            .collect();
+        self.json_ok(
+            "POST",
+            "/i3cm/persons",
+            json!({ "persons": p }).to_string().as_bytes(),
+        )
+        .map(|_| ())
+    }
+
+    /// `POST /i3cm/ready`.
+    pub fn ready(&self) -> Result<(), Stop> {
+        self.json_ok("POST", "/i3cm/ready", &[]).map(|_| ())
+    }
+}
+
+fn named(v: &Value) -> Vec<Named> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| Named {
+            name: n["Name"].as_str().unwrap_or("").to_string(),
+            labels: labels_of(&n["Labels"]),
+        })
+        .collect()
+}
+
+/// Codes of the proxy and the runtime are not known at compile time; the few the controller
+/// acts on are mapped to static codes, all others become `runtime.refused`.
+pub fn leak_code(code: &str) -> &'static str {
+    const KNOWN: &[&str] = &[
+        "logs.stale",
+        "logs.once",
+        "trust.chain_missing",
+        "trust.stale",
+        "trust.too_large",
+        "trust.unknown_list",
+        "trust.reserved_missing",
+        "trust.target_invalid",
+        "trust.signature",
+        "trust.expired",
+        "release.unknown",
+        "release.withdrawn",
+        "release.stale",
+        "persons.after_ready",
+        "list.expired",
+        "image.unknown",
+        "image.digest",
+        "template.mismatch",
+        "label.spec",
+        "runtime.too_large",
+        "endpoint.not_allowed",
+        "start.never",
+        "self.not_self",
+        "self.inspect",
+    ];
+    KNOWN
+        .iter()
+        .find(|k| **k == code)
+        .copied()
+        .unwrap_or("runtime.refused")
+}
+
+/// Labels of a network or volume of the base set.
+pub fn basis_labels(instance: &str, host: &str) -> Labels {
+    let mut l = BTreeMap::new();
+    l.insert(policy::names::LABEL_INSTANCE.into(), instance.into());
+    l.insert(policy::names::LABEL_HOST.into(), host.into());
+    l.insert(policy::names::LABEL_DEPLOYMENT.into(), "basis".into());
+    l
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert!(at_least("5.4.2", &MIN_PODMAN));
+        assert!(at_least("5.0", &MIN_PODMAN));
+        assert!(!at_least("4.9.4", &MIN_PODMAN));
+        assert!(at_least("1.44", &MIN_DOCKER_API));
+        assert!(at_least("1.47", &MIN_DOCKER_API));
+        assert!(!at_least("1.43", &MIN_DOCKER_API));
+        let p = Probe::from_version(&json!({
+            "Version": "5.4.2", "ApiVersion": "1.41",
+            "Components": [{"Name": "Podman Engine", "Version": "5.4.2"}]
+        }));
+        assert!(p.podman && p.check().is_ok());
+        let d = Probe::from_version(&json!({"Version": "24.0.7", "ApiVersion": "1.43"}));
+        assert_eq!(d.check().unwrap_err().code(), "runtime.too_old");
+    }
+
+    #[test]
+    fn log_streams() {
+        let mut raw = vec![1, 0, 0, 0, 0, 0, 0, 3];
+        raw.extend_from_slice(b"abc");
+        raw.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 2]);
+        raw.extend_from_slice(b"xx");
+        raw.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 1]);
+        raw.extend_from_slice(b"d");
+        assert_eq!(demux_stdout(&raw), b"abcd");
+        assert_eq!(demux_stdout(b"plain text"), b"plain text");
+    }
+}
