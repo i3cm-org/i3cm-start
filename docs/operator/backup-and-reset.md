@@ -36,7 +36,9 @@ major version (`postgresMajor`), and the files with their SHA-256. A volume with
 - **A closed backup is never opened again.** The proxy refuses to delete it, to write into it, or
   to mount it writable. There is no automatic retention: remove old backups yourself with your
   runtime, after `status --resources`.
-- **Restoring** (`restore <volume> --confirm`, `up --restore <volume>`) is *planned*.
+- **Restoring** (`restore <volume> --confirm`, `up --restore <volume>`) is *planned*. This build
+  accepts `--restore` but ignores it: the start runs as without it and creates an empty instance,
+  without a warning. This is a known defect; do not use the switch yet.
 
 ## `reset-state`
 
@@ -53,7 +55,8 @@ never touches data, and it works only where there is no data to lose:
 In any other state it ends with exit 3 `reset.not_applicable`. If a data volume (`P_pgdata`,
 `P_modules`, `P_data`) exists, the proxy refuses on its own: exit 3 `reset.data_present`. In the
 waiting cases, first remove the containers and data volumes the line names. They hold only the
-initial state, or after `up --restore` the restored data, which is lost with them.
+initial state, or (once `up --restore` is built, *planned*) the restored data, which is lost
+with them.
 
 What happens:
 

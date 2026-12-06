@@ -89,7 +89,8 @@ The drone reads its bearer token from `/run/secrets/token`.
 ## Names and labels
 
 A deployment `E` (`d` and ten characters `[a-z0-9]`) gets the containers `P-E-<role>`, tools
-`P-E-tool-<name>[-<n>]`, the networks `P-E-innen` and `P-E-aussen`, and the volumes
+`P-E-tool-<name>[-<n>]`, the networks `P-E-innen` (inner network) and `P-E-aussen` (outer network; the names are fixed
+identifiers), and the volumes
 `P-E-secret` and `P-E-data`. Every object carries `i3cm.deployment=E` and `i3cm.block=<n>`: the
 UID block of the deployment, so that file owners are the same in the drone and in its `secret`
 helper. The proxy enforces the block for every container of the deployment.

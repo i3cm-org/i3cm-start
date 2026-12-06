@@ -37,5 +37,7 @@ socket itself mounted into another container.
 
 - A taken-over controller can stop the instance, but it cannot reach the host or data of other
   instances, and it cannot make the proxy trust new images.
+- The limit is the own instance: a taken-over controller holds the database password, the start
+  tokens and the `kernel-cli` helper, so it can read and change the data of its own instance.
 - Every new need of the instance (a new role, a new endpoint) is a change to `policy` with its
   tests, not a configuration switch.

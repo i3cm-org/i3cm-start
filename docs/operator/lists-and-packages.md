@@ -46,8 +46,10 @@ podman exec -it i3cm-start i3cm-start confirm-cert --name acme
 The command shows everything again: address, prefixes, key fingerprints, expiry. You type the
 short name to confirm (wrong: exit 8 `confirm.mismatch`). The proxy repeats its offline checks
 against the state at that moment, then trusts the list. The kernel is not restarted at once. The
-proxy writes the confirmed module keys into the kernel's `trusted-keys` file at the next start
-of the controller, and the kernel uses them from its next start.
+proxy writes the module keys of your own lists into the kernel's `trusted-keys` file at once, on
+`confirm-cert` and on `remove-cert`, and again at every start of the controller. The file holds
+only keys of lists of your own, never those of i3cm-org. The kernel reads it when it starts, so a
+running kernel does not know a new key until it restarts.
 
 `list-certs` shows every list with its state. `remove-cert --name <k>` removes a list. If the
 last verified state of the list still names images or packages that are not withdrawn, it shows
@@ -57,6 +59,12 @@ What a list of your own may carry:
 
 - images under its registry prefixes and modules under its module prefix;
 - no releases. The base set always comes from the list of i3cm-org.
+
+> **In this build** a list of your own is noted, confirmed and checked by the proxy, and its keys
+> reach `trusted-keys`, but nothing uses its images or packages yet: ordering modules and drones
+> and deployments are *planned*, and the start installs only the modules of the chosen release.
+> `add-cert` and `--module-key` do not yet make anything installable. `catalog` shows only the
+> list of i3cm-org.
 
 A target outside its namespace, or one that i3cm-org also names, is dropped with a notice
 (`list.out_of_namespace`, `list.shadowed`).
@@ -89,9 +97,10 @@ A development instance accepts unsigned packages. That is why it can never becom
 podman exec i3cm-start i3cm-start catalog [--json]
 ```
 
-`catalog` lists what the verified lists offer, lists of your own included, without asking the
-kernel and without fetching anything. Per module it shows its name, version, short text, required
-modules, whether it is part of the release, and the size of images. A target without a `summary`
+`catalog` lists what the verified list of i3cm-org offers, without asking the kernel and without
+fetching anything. Lists of your own are not shown in this build. Per module it shows its name,
+version, short text and whether it is part of the release; with `--json` it also passes on the
+`imageBytes` field of the images as it stands in the list. A target without a `summary`
 appears only with name, version and source.
 
 Ordering a module or a drone for a tenant is done as an object in the instance, by an account

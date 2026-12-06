@@ -40,4 +40,10 @@ yet; see the [README](../README.md) for the status of releases.
 | proxy, `proxyd` | the process in the container that holds the runtime socket and lets only allowed calls through |
 | controller, `controld` | the process that decides what should run and asks the proxy for it |
 | exec side | the process of a command you run with `<runtime> exec`, as user 0 inside the container |
+| named case | a situation in which the start halts and waits for a person: a `halted <code>` line that names the case and the next step ([operator/halts.md](operator/halts.md)) |
+| reconcile | the controller's regular pass that compares what runs with the choice and starts or creates what is missing |
+| TUF | The Update Framework: the scheme by which the signed list is published and verified, with roles, expiry and protection against rollback |
+| cosign | the tool and format with which images are signed; `i3cm-start` checks the signature of an image against a key the list names |
+| `pkg` helper | a one-shot container from the kernel image that places module packages and the `trusted-keys` file in the kernel's volumes |
+| `secret` helper | a one-shot container that writes a secret (such as the database password) into a volume with the right owner and mode, so that it never appears in a command line or the environment |
 | state volume | `i3cm-start-state` (or `i3cm-start-<name>-state`), mounted at `/var/lib/i3cm-start` |

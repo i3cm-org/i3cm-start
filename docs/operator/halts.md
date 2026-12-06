@@ -47,7 +47,7 @@ The line names the next step. `status` shows the case with its detail.
 | `start.no_release` | the list names no release for this version of `i3cm-start`, or a reset left the proxy without a choice the list still offers | use an `i3cm-start` image whose version a release of the list admits |
 | `image.not_available` | an image of the choice is neither present nor to be pulled; the line names role, name and digest | load it yourself, `podman pull <name>@sha256:<digest>`, and wait for the next pass |
 | `release.withdrawn` | the chosen release was withdrawn before the instance was ready | `reset-state --confirm` (only possible without data; see [backup-and-reset.md](backup-and-reset.md)) |
-| `release.gone` | the packages of the chosen release are no longer in the list, before the instance was ready | `reset-state --confirm`, as above. After `up --restore` the restored data would be lost with it; the line says so |
+| `release.gone` | the packages of the chosen release are no longer in the list, before the instance was ready | `reset-state --confirm`, as above. Once `up --restore` is built (*planned*), restored data would be lost with it, and the line will say so |
 | `reset.finishing` | the state was set aside; the reset is not ended yet | run the same `reset-state --confirm` again; it finishes the reset |
 | `repair.incomplete` | a container could not be created anew during a repair | read the reason in the line; the reconcile tries again in every pass, or run `repair --confirm` |
 

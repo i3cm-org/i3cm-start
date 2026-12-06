@@ -1,7 +1,8 @@
 # Configuration
 
 `i3cm-start` reads no configuration file you write. Its settings are the switches of the first
-start, which it stores and compares at every later start. Everything else is state it keeps
+start, which it stores and compares at every later start (except `--avoid-subnet` and
+`--restore`, see below). Everything else is state it keeps
 itself.
 
 ## Start switches
@@ -24,11 +25,14 @@ The full table is in the [README](../../README.md#switches). Built in this relea
   `--tls-cert`: the switches are parsed, and the start halts with `start.profile_unavailable`.
 - `--replace` belongs to the starter; on the lasting container it halts with `call.invalid`.
 - `--restore <volume>` is parsed but not carried out by this build: the start runs as without
-  it. Do not rely on it yet.
+  it and creates an empty instance, without a warning. This is a known defect; do not use the
+  switch yet.
 
 The command takes no secret as an argument and asks no question. At the first start the
 switches are written to `ctl/start.yaml`. A later start with other switches halts with
-`start.args_differ` and changes nothing.
+`start.args_differ` and changes nothing. `--avoid-subnet` and `--restore` are not stored in
+`start.yaml` and are not part of this comparison: `--avoid-subnet` applies to the start it is
+given to.
 
 ## `ctl/start.yaml`
 
@@ -79,6 +83,7 @@ None of these can be changed from the command line.
 | a database or kernel becoming healthy | 120 s |
 | a one-shot container (`kernel-cli`, `db-cli`) | 600 s |
 | retry after `waiting` or a failed pass | 60 s |
+| refresh of the signed lists (of i3cm-org and your own) | every hour |
 | reconcile of the base set after ready | every 300 s |
 | one-time approval at the proxy | 10 minutes, at most 8 open per kind |
 | invitation link | `--ttl`, 1 to 72 hours, default 72 |

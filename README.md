@@ -187,7 +187,7 @@ both, the person who starts the instance is its operator.
 | `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches | off |
 | `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
 | `--avoid-subnet <CIDR>` (up to eight times) | networks of the host that no network of the instance may overlap (LAN, VPN); IPv4 only | none |
-| `--restore <volume>` (not yet available) | start from a backup | — |
+| `--restore <volume>` (not yet available) | start from a backup. This build accepts the switch but ignores it: the start creates an empty instance, without a warning. Do not use it yet | — |
 | `up` without a profile | continue an instance that already has a state, in its stored profile | — |
 
 The command asks no question and takes no secret as an argument. At the first run the
@@ -224,7 +224,7 @@ the named cases are in [docs/operator/](docs/operator/README.md).
 | Command | What it does |
 |---|---|
 | `status`, `check`, `version` | state (with the chosen release), what is missing on the host, the version of this program |
-| `catalog` | what can be had from the signed list: name, version and short text of each entry, whether it is part of the release, and the size of images |
+| `catalog` | what can be had from the signed list of i3cm-org: name, version and short text of each entry and whether it is part of the release |
 | `invite --print [--tenant <name>]` (with `exec -it`) | a new sign-in link for the first person, on your terminal; without `--print` only the path of its file. For another account: `invite <login> --tenant <name>` |
 | `stop-all`, `start-all` | stop and start the whole instance; data stays |
 | `repair [--confirm]` | show what differs from the release in the base containers; with `--confirm` create them anew, after checking all of them first |

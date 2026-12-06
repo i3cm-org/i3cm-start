@@ -20,7 +20,7 @@ start, and how to check the image before you do, is in the [README](../../README
 | profile `single` without `--development` | *planned*: needs a kernel that serves a single seat without TLS (`start.no_solo_http`) |
 | profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable` |
 | the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself |
-| `--restore <volume>`, `restore` | *planned* |
+| `--restore <volume>`, `restore` | *planned*. `--restore` is accepted but ignored by this build: the start runs as without it and creates an empty instance, without a warning. Do not use it |
 | commands `status`, `check`, `catalog`, `invite`, `stop-all`, `start-all`, `repair`, `backup`, `reset-state`, `trust-reset`, `add-cert`, `confirm-cert`, `list-certs`, `remove-cert`, `dev-install` | built |
 | commands `upgrade`, `mode`, `adopt`, `rejoin`, `secret` | *planned*; they answer `command.not_implemented` |
 | ordering modules and drones as objects in the kernel, deployments, the entrance with TLS | *planned* |
@@ -78,9 +78,11 @@ README has the notes for them.
   (reconcile). It starts what is stopped (unless `stop-all` is in force) and creates what is
   missing. Drift (a container with another template or image) is reported; it is replaced only
   with `repair --confirm`.
-- **Stopping:** `podman stop i3cm-start` sends `SIGTERM`. The controller revokes its start
-  tokens and ends; the containers of the instance keep running. Use `stop-all` to stop them too.
-  Give the container `--stop-timeout 30`.
+- **Stopping:** `podman stop i3cm-start` (or `docker stop`) sends `SIGTERM`. The controller
+  revokes its start tokens and ends; the containers of the instance keep running, now without
+  supervision: no proxy, no reconcile, no restarts of the base set. To stop the whole instance,
+  run `podman exec i3cm-start i3cm-start stop-all` first and stop the container afterwards. Give
+  the container `--stop-timeout 30`.
 
 ## What `i3cm-start` never does
 

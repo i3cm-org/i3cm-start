@@ -24,7 +24,7 @@ with exit 2 `terminal.missing`.
 |---|---|
 | `status [--resources] [--json]` | profile, stage, runtime, chosen and running release, trusted lists with expiry, base set, open operation, messages, paths of files with secrets (only the paths). `--resources`: every container, network and volume of the instance. During the start: exit 10 with the full output. With a named case open: exit 4 in text form, 0 with `--json` |
 | `check [--json]` | the prerequisites of the host and the runtime, each `ok`, missing (with the next step) or open; exit 3 if something is missing |
-| `catalog [--json]` | what the verified lists offer: per module its name, version, short text, whether it is part of the release, and the size of images. Only the `summary` and `imageBytes` fields of the list are read; nothing is fetched |
+| `catalog [--json]` | what the verified list of i3cm-org offers (lists of your own are not shown in this build): per module its name, version, short text and whether it is part of the release; with `--json` also the `imageBytes` field of the images, as it stands. Only the `summary` and `imageBytes` fields of the list are read; nothing is fetched |
 | A `list-certs [--json]` | the lists the proxy trusts or has noted, each `trusted`, `pending`, `trusted by the proxy, unknown to the controller` or `known to the controller only` |
 | `version [--json]`, `help [<command>]` | always work, also while a case is open |
 

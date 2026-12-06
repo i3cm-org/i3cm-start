@@ -7,6 +7,9 @@ old record points to its successor.
 
 New records start from [the template](0000-template.md).
 
+Records 0001 to 0009 were written down on 2026-12-06 for decisions taken while building; their
+date is the day of the record, not of the decision.
+
 | Record | Decision | Status |
 |---|---|---|
 | [0001](0001-one-container-holds-the-runtime-socket.md) | One container holds the runtime socket and starts everything else | accepted |
