@@ -186,6 +186,8 @@ impl StartYaml {
             operator_tenant: None,
             release: None,
             stopped: false,
+            // ASSUMPTION: time zone `UTC` and the size classes db M, kernel L, entrance S,
+            // ui S; the specification names the fields but no defaults.
             time_zone: "UTC".into(),
             limits: Limits {
                 db: "M".into(),

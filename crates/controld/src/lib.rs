@@ -40,6 +40,8 @@ pub fn report(out: &out::Out, e: &Stop) -> bool {
             out.emit(Event::Waiting, code, next);
             false
         }
+        // ASSUMPTION: a failure without a named case is a notice; the run is repeated after
+        // the same minute as a missing prerequisite and continues where it stood.
         Stop::Failed { code, detail, .. } => {
             out.emit(Event::Notice, code, detail);
             false

@@ -317,6 +317,8 @@ impl Proxy {
             &format!("{API}/containers/create?name={}", encode(name)),
             &body,
         )?;
+        // ASSUMPTION: the proxy hides objects without the instance label, so a name conflict
+        // on create is the only sign of a foreign container under one of our names.
         if r.status == 409 {
             return Err(Stop::halt(
                 "state.foreign_container",
