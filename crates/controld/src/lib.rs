@@ -3,6 +3,7 @@
 //! network, and owns the state below `ctl/`.
 
 pub mod basis;
+pub mod commands;
 pub mod files;
 pub mod http;
 pub mod out;
@@ -15,6 +16,7 @@ pub mod token;
 pub(crate) mod testutil;
 
 pub mod config;
+pub mod ctlsock;
 pub mod kernel;
 pub mod operator;
 pub mod reconcile;
@@ -45,29 +47,57 @@ pub fn report(out: &out::Out, e: &Stop) -> bool {
     }
 }
 
-/// The controller process: runs the start until "ready", retrying missing prerequisites
-/// and failed stages every minute; a named case ends it with exit 4. Returns the exit code.
+/// The controller process: serves the command socket, runs the start until "ready"
+/// (retrying missing prerequisites and failed stages every minute), then reconciles the base
+/// set every five minutes. A named case ends it with exit 4. Returns the exit code.
 pub fn main(cfg: Config) -> i32 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     let out = cfg.out.clone();
-    let retry = cfg.times.retry;
-    let mut ctl = run::Ctl::new(cfg);
+    let times = cfg.times.clone();
+    let ctl = Arc::new(Mutex::new(run::Ctl::new(cfg.clone())));
+    let ready = Arc::new(AtomicBool::new(false));
+    let shared = commands::Shared {
+        cfg: cfg.clone(),
+        ctl: ctl.clone(),
+        ready: ready.clone(),
+    };
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    if let Err(e) = ctlsock::serve(&cfg.paths.ctl_socket(), vec![me, 0], move |r| {
+        shared.handle(r)
+    }) {
+        out.notice(
+            "ctl.socket",
+            &format!("the command socket is not available: {e}"),
+        );
+    }
     loop {
-        match ctl.run() {
+        let r = lock(&ctl).run();
+        match r {
             Ok(_) => break,
             Err(e) => {
                 if report(&out, &e) {
+                    lock(&ctl).release_lock();
                     return stop::EXIT_STOPPED;
                 }
-                std::thread::sleep(retry);
+                std::thread::sleep(times.retry);
             }
         }
     }
+    ready.store(true, Ordering::SeqCst);
     loop {
-        std::thread::sleep(ctl.cfg.times.reconcile);
-        if let Err(e) = ctl.reconcile() {
+        std::thread::sleep(times.reconcile);
+        let r = lock(&ctl).reconcile();
+        if let Err(e) = r {
             if report(&out, &e) {
+                lock(&ctl).release_lock();
                 return stop::EXIT_STOPPED;
             }
         }
     }
+}
+
+fn lock(m: &std::sync::Mutex<run::Ctl>) -> std::sync::MutexGuard<'_, run::Ctl> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }

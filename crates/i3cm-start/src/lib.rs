@@ -4,6 +4,7 @@
 //! through `exec`.
 
 pub mod cli;
+pub mod commands;
 pub mod exit;
 pub mod handover;
 pub mod layout;

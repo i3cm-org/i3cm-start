@@ -55,9 +55,13 @@ fn exit_codes_and_json() {
     }
 
     // Not built yet: 1.
-    let (c, v, _) = run(&["status", "--json"]);
+    let (c, v, _) = run(&["backup", "--json"]);
     assert_eq!(c, 1);
     assert_eq!(v["error"]["id"], "command.not_implemented");
+    // Served by the controller, which does not run here: 1.
+    let (c, v, _) = run(&["status", "--json"]);
+    assert_eq!(c, 1);
+    assert_eq!(v["error"]["id"], "ctl.unavailable");
     assert_eq!(run(&["restore", "P-backup-1", "--confirm"]).0, 1);
 
     // The start and the roles outside PID 1: wrong call, nothing started.

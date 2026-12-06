@@ -1,0 +1,663 @@
+//! The commands the controller serves on the command socket.
+//!
+//! Reading commands (`status`, `check`, `catalog`, `list-certs`) read the state files and ask
+//! the proxy; they never wait for the start. Changing commands (`stop-all`, `start-all`,
+//! `invite`, `repair`) take the operation lock of the controller: while the start or another
+//! operation runs they end with exit 10 (start) or 5 (busy), and each writes one line to
+//! `ctl/log/host-actions.jsonl`.
+
+use crate::basis::Member;
+use crate::config::Config;
+use crate::ctlsock::{Answer, CommandRequest};
+use crate::files;
+use crate::run::{Ctl, Ensured};
+use crate::runtime::Proxy;
+use crate::state::{Operation, StageLog, StartYaml};
+use crate::stop::Stop;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// The commands this build serves; every other command answers `command.not_implemented`.
+pub const SERVED: [&str; 8] = [
+    "status",
+    "check",
+    "invite",
+    "stop-all",
+    "start-all",
+    "catalog",
+    "list-certs",
+    "repair",
+];
+
+/// Exit code of a busy controller.
+pub const EXIT_BUSY: i32 = 5;
+/// Exit code while the start is still running.
+pub const EXIT_IN_STAGE: i32 = 10;
+/// Exit code of a refusal.
+pub const EXIT_REFUSED: i32 = 7;
+/// Exit code of a missing confirmation.
+pub const EXIT_CONFIRMATION: i32 = 8;
+/// Exit code of a missing prerequisite.
+pub const EXIT_PREREQUISITE: i32 = 3;
+/// Grace period for stopping members of the base set.
+pub const STOP_GRACE: u64 = 30;
+/// Longest validity of an invitation (hours).
+pub const MAX_INVITE_HOURS: u32 = 72;
+
+/// What the command handler shares with the controller.
+#[derive(Clone)]
+pub struct Shared {
+    /// Configuration.
+    pub cfg: Config,
+    /// The controller; its lock is the operation lock.
+    pub ctl: Arc<Mutex<Ctl>>,
+    /// The start reached "ready" in this process.
+    pub ready: Arc<AtomicBool>,
+}
+
+fn data_err(e: Stop) -> Answer {
+    Answer::from_stop(&e)
+}
+
+impl Shared {
+    /// Handles one command.
+    pub fn handle(&self, req: CommandRequest) -> Answer {
+        let r = match req.command.as_str() {
+            "status" => self.status(&req),
+            "check" => self.check(),
+            "catalog" => self.catalog(),
+            "list-certs" => self.list_certs(),
+            "stop-all" => self.changing(&req, |c, _| stop_all(c)),
+            "start-all" => self.changing(&req, |c, _| start_all(c)),
+            "invite" => self.changing(&req, invite),
+            "repair" => self.changing(&req, repair),
+            other => Ok(Answer::fail(
+                1,
+                "command.not_implemented",
+                format!("{other}: not implemented yet"),
+                "use a later release of i3cm-start",
+            )),
+        };
+        r.unwrap_or_else(data_err)
+    }
+
+    fn changing(
+        &self,
+        req: &CommandRequest,
+        f: impl FnOnce(&mut Ctl, &CommandRequest) -> Result<Answer, Stop>,
+    ) -> Result<Answer, Stop> {
+        let mut guard = match self.ctl.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Ok(if self.ready.load(Ordering::SeqCst) {
+                    Answer::fail(
+                        EXIT_BUSY,
+                        "ctl.busy",
+                        "another operation runs",
+                        "try again in a moment",
+                    )
+                } else {
+                    Answer::fail(
+                        EXIT_IN_STAGE,
+                        "start.in_stage",
+                        "the start of the instance is still running",
+                        "wait for `i3cm-start: ready` in the log, then try again",
+                    )
+                })
+            }
+        };
+        if !self.ready.load(Ordering::SeqCst) {
+            return Ok(Answer::fail(
+                EXIT_IN_STAGE,
+                "start.in_stage",
+                "the instance is not ready yet",
+                "wait for `i3cm-start: ready` in the log, then try again",
+            ));
+        }
+        let a = f(&mut guard, req).unwrap_or_else(|e| Answer::from_stop(&e));
+        log_action(&self.cfg, req, &a);
+        Ok(a)
+    }
+
+    fn proxy(&self) -> Proxy {
+        let mut p = Proxy::new(&self.cfg.paths.proxy_socket());
+        p.timeout = std::time::Duration::from_secs(30);
+        p
+    }
+
+    fn status(&self, req: &CommandRequest) -> Result<Answer, Stop> {
+        let paths = &self.cfg.paths;
+        let yaml = StartYaml::read(&paths.ctl_file("start.yaml"))?;
+        let log = StageLog::read(&paths.ctl_file("stage.json"))?;
+        let op = Operation::read(&paths.ctl_file("op.json"))?;
+        let proxy = self.proxy();
+        let probe = proxy.probe().ok();
+        let containers = proxy.containers().unwrap_or_default();
+        let prefix = yaml
+            .as_ref()
+            .and_then(|y| policy::names::InstanceName::new(&y.instance).ok())
+            .map(|n| n.prefix())
+            .unwrap_or_else(|| "i3cm".into());
+        let basis: Vec<Value> = [Member::Db, Member::Kernel, Member::Ui]
+            .iter()
+            .filter_map(|m| {
+                let name = m.name(&prefix);
+                containers
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map(|c| json!({"role": m.role().as_str(), "name": c.name, "state": c.state}))
+            })
+            .collect();
+        let secrets: Vec<String> = std::fs::read_dir(paths.secrets())
+            .map(|d| {
+                let mut v: Vec<String> = d
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path().display().to_string())
+                    .filter(|p| !p.contains("/."))
+                    .collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        let lists = org_list(&self.cfg);
+        let mut data = json!({
+            "instance": yaml.as_ref().map(|y| y.instance.clone()),
+            "mode": yaml.as_ref().map(|y| y.mode.clone()),
+            "development": yaml.as_ref().map(|y| y.development),
+            "address": yaml.as_ref().map(|y| y.address()),
+            "stage": log.last_done(),
+            "ready": log.ready,
+            "stopped": yaml.as_ref().map(|y| y.stopped),
+            "release": yaml.as_ref().and_then(|y| y.release.clone()),
+            "runtime": probe.as_ref().map(|p| json!({
+                "kind": if p.podman { "podman" } else { "docker" },
+                "version": p.version, "apiVersion": p.api_version})),
+            "lists": [lists],
+            "basis": basis,
+            "deployments": [],
+            "operation": op.as_ref().map(|o| json!({"op": o.op, "step": o.step, "state": o.state})),
+            "secrets": secrets,
+            "kernel": Member::Kernel.name(&prefix),
+        });
+        if req.has("--resources") {
+            let networks: Vec<String> = proxy
+                .networks()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.name)
+                .collect();
+            let volumes: Vec<String> = proxy
+                .volumes()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.name)
+                .collect();
+            let names: Vec<String> = containers.iter().map(|c| c.name.clone()).collect();
+            data["resources"] =
+                json!({"containers": names, "networks": networks, "volumes": volumes});
+        }
+        let mut text = String::new();
+        let line = |t: &mut String, k: &str, v: &Value| {
+            let v = match v {
+                Value::Null => "-".to_string(),
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            t.push_str(&format!("{k:<12} {v}\n"));
+        };
+        for k in [
+            "instance",
+            "mode",
+            "development",
+            "address",
+            "stage",
+            "ready",
+            "stopped",
+            "release",
+            "kernel",
+        ] {
+            line(&mut text, k, &data[k]);
+        }
+        for b in &basis {
+            text.push_str(&format!(
+                "{:<12} {} {}\n",
+                b["role"].as_str().unwrap_or(""),
+                b["name"].as_str().unwrap_or(""),
+                b["state"].as_str().unwrap_or("")
+            ));
+        }
+        line(&mut text, "list org", &data["lists"][0]["state"]);
+        if let Some(o) = &op {
+            text.push_str(&format!(
+                "{:<12} {} {} {}\n",
+                "operation", o.op, o.step, o.state
+            ));
+        }
+        for s in &secrets {
+            text.push_str(&format!("{:<12} {s}\n", "secret file"));
+        }
+        if let Some(r) = data.get("resources") {
+            line(&mut text, "resources", r);
+        }
+        Ok(Answer::ok(text, data))
+    }
+
+    fn check(&self) -> Result<Answer, Stop> {
+        let proxy = self.proxy();
+        let mut items = Vec::new();
+        let mut missing = false;
+        match proxy.probe() {
+            Ok(p) => {
+                items.push(json!({"id": "runtime.reachable", "state": "ok", "next": ""}));
+                match p.check() {
+                    Ok(()) => {
+                        items.push(json!({"id": "runtime.version", "state": "ok", "next": ""}))
+                    }
+                    Err(e) => {
+                        missing = true;
+                        items.push(json!({"id": e.code(), "state": "missing", "next": e.next()}));
+                    }
+                }
+            }
+            Err(e) => {
+                missing = true;
+                items.push(json!({"id": "runtime.unreachable", "state": "missing",
+                    "next": format!("check the container runtime and its socket ({})", e.detail())}));
+            }
+        }
+        // ASSUMPTION: autostart, the separation of UID blocks, cgroup limits and the port at
+        // 127.0.0.1 cannot be read through the proxy in this build; `check` lists them open.
+        for id in [
+            "host.autostart",
+            "host.isolation",
+            "host.limits",
+            "start.port",
+        ] {
+            items.push(json!({"id": id, "state": "open", "next": "not checked by this build"}));
+        }
+        let text: String = items
+            .iter()
+            .map(|i| {
+                format!(
+                    "{:<20} {:<8} {}\n",
+                    i["id"].as_str().unwrap_or(""),
+                    i["state"].as_str().unwrap_or(""),
+                    i["next"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        let mut a = Answer::ok(text, json!({ "items": items }));
+        if missing {
+            a.code = EXIT_PREREQUISITE;
+            a.id = Some("check.missing".into());
+            a.detail = "a prerequisite is missing".into();
+            a.next = "follow the next step of each missing item".into();
+        }
+        Ok(a)
+    }
+
+    fn catalog(&self) -> Result<Answer, Stop> {
+        let dir = self.cfg.paths.trust_org();
+        let cache = tuf::Cache::load(&dir).map_err(|e| files::unknown_format(&dir, e))?;
+        let yaml = StartYaml::read(&self.cfg.paths.ctl_file("start.yaml"))?;
+        let release = yaml.and_then(|y| y.release).and_then(|set| {
+            let path = format!("releases/{set}.json");
+            match trustcheck::files::parse_target_file(&path, cache.files.get(&path)?) {
+                Ok(trustcheck::files::TargetFile::Release(r)) => Some(r),
+                _ => None,
+            }
+        });
+        let mut entries = Vec::new();
+        for (path, b) in &cache.files {
+            use trustcheck::files::TargetFile;
+            let Ok(t) = trustcheck::files::parse_target_file(path, b) else {
+                continue;
+            };
+            let e = match t {
+                TargetFile::Package(_, p) => {
+                    let in_release = release.as_ref().is_some_and(|r| {
+                        let map = if p.kind == "worker" {
+                            &r.workers
+                        } else {
+                            &r.modules
+                        };
+                        map.get(&p.name) == Some(&p.version)
+                    });
+                    json!({"kind": p.kind, "name": p.name, "version": p.version, "source": "org",
+                           "summary": p.summary, "withdrawn": p.withdrawn, "inRelease": in_release})
+                }
+                TargetFile::Image(i) => {
+                    let in_release = release.as_ref().is_some_and(|r| {
+                        r.images
+                            .values()
+                            .any(|x| x.name == i.name && x.version == i.version)
+                    });
+                    json!({"kind": "image", "name": i.name, "version": i.version, "source": "org",
+                           "imageBytes": i.image_bytes, "withdrawn": i.withdrawn, "inRelease": in_release})
+                }
+                _ => continue,
+            };
+            entries.push(e);
+        }
+        let text: String = entries
+            .iter()
+            .map(|e| {
+                let purpose = e["summary"]["purpose"].as_str().unwrap_or("");
+                format!(
+                    "{:<7} {:<40} {:<12} {}{}\n",
+                    e["kind"].as_str().unwrap_or(""),
+                    e["name"].as_str().unwrap_or(""),
+                    e["version"].as_str().unwrap_or(""),
+                    if e["inRelease"] == true {
+                        "in release "
+                    } else {
+                        ""
+                    },
+                    purpose
+                )
+            })
+            .collect();
+        Ok(Answer::ok(text, json!({ "entries": entries })))
+    }
+
+    fn list_certs(&self) -> Result<Answer, Stop> {
+        let org = org_list(&self.cfg);
+        let mut lists = vec![org];
+        let own = self.cfg.paths.ctl().join("trust").join("lists");
+        if let Ok(d) = std::fs::read_dir(&own) {
+            for e in d.filter_map(|e| e.ok()) {
+                if let Ok((l, _)) = tuf::lists::load_list(&e.path()) {
+                    lists.push(json!({"name": l.name, "url": l.url, "pending": l.pending,
+                                      "registries": l.registries}));
+                }
+            }
+        }
+        let text: String = lists
+            .iter()
+            .map(|l| {
+                format!(
+                    "{:<10} {:<8} targets {} until {}\n",
+                    l["name"].as_str().unwrap_or(""),
+                    if l["pending"] == true {
+                        "pending"
+                    } else {
+                        l["state"].as_str().unwrap_or("trusted")
+                    },
+                    l["version"],
+                    l["expires"].as_str().unwrap_or("-")
+                )
+            })
+            .collect();
+        Ok(Answer::ok(text, json!({ "lists": lists })))
+    }
+}
+
+/// The state of the list of i3cm-org from the controller's cache.
+pub fn org_list(cfg: &Config) -> Value {
+    let dir = cfg.paths.trust_org();
+    let Ok(cache) = tuf::Cache::load(&dir) else {
+        return json!({"name": "org", "state": "unreadable", "pending": false});
+    };
+    let signed = |b: &Option<Vec<u8>>| -> Value {
+        b.as_ref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .map(|v| v["signed"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let t = signed(&cache.targets);
+    let expires = t["expires"].as_str().map(str::to_string);
+    let state = match expires.as_deref().and_then(trustcheck::time::parse) {
+        None => "none",
+        Some(e) if e <= cfg.now() => "expired",
+        Some(e) if e - cfg.now() < 7 * 86_400 => "expiring",
+        Some(_) => "fresh",
+    };
+    json!({
+        "name": "org", "url": tuf::ORG_BASE_URL, "pending": false,
+        "version": t["version"], "expires": expires,
+        "rootVersion": cache.roots.keys().max(),
+        "lastSuccess": cache.last_success.map(files::format_time),
+        "state": state,
+    })
+}
+
+/// One line per changing command in `ctl/log/host-actions.jsonl`.
+pub fn log_action(cfg: &Config, req: &CommandRequest, a: &Answer) {
+    let line = json!({
+        "time": files::format_time(cfg.now()),
+        "command": req.command,
+        "positional": req.positional,
+        "options": req.options.keys().collect::<Vec<_>>(),
+        "code": a.code,
+        "id": a.id,
+    });
+    let p = cfg.paths.log().join("host-actions.jsonl");
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&p)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn set_stopped(c: &mut Ctl, stopped: bool) -> Result<bool, Stop> {
+    let path = c.cfg.paths.ctl_file("start.yaml");
+    let Some(mut y) = StartYaml::read(&path)? else {
+        return Err(Stop::failed("state.missing", "start.yaml is missing"));
+    };
+    let changed = y.stopped != stopped;
+    if changed {
+        y.stopped = stopped;
+        y.write(&path)?;
+    }
+    c.yaml = Some(y);
+    Ok(changed)
+}
+
+/// `stop-all`: `stopped: true` first (so the reconcile starts nothing), then every
+/// container of the base set in order: ui, kernel, database.
+pub fn stop_all(c: &mut Ctl) -> Result<Answer, Stop> {
+    set_stopped(c, true)?;
+    let prefix = c.prefix();
+    let containers = c.proxy.containers()?;
+    let mut lines = Vec::new();
+    for m in [Member::Ui, Member::Kernel, Member::Db] {
+        let name = m.name(&prefix);
+        if let Some(k) = containers.iter().find(|k| k.name == name) {
+            if k.state == "running" {
+                c.proxy.stop(&name, STOP_GRACE)?;
+            }
+            lines.push(json!({"name": name, "state": "stopped"}));
+        }
+    }
+    let text: String = lines
+        .iter()
+        .map(|l| format!("{} stopped\n", l["name"].as_str().unwrap_or("")))
+        .collect();
+    Ok(Answer::ok(text, json!({ "containers": lines })))
+}
+
+/// `start-all`: `stopped` is lifted and the base set is started in order: database,
+/// kernel, ui (missing members come with the next reconcile).
+pub fn start_all(c: &mut Ctl) -> Result<Answer, Stop> {
+    set_stopped(c, false)?;
+    let prefix = c.prefix();
+    let containers = c.proxy.containers()?;
+    let mut lines = Vec::new();
+    for m in [Member::Db, Member::Kernel, Member::Ui] {
+        let name = m.name(&prefix);
+        if let Some(k) = containers.iter().find(|k| k.name == name) {
+            if k.state != "running" {
+                c.proxy.start(&name)?;
+            }
+            lines.push(json!({"name": name, "state": "running"}));
+        }
+    }
+    let text: String = lines
+        .iter()
+        .map(|l| format!("{} running\n", l["name"].as_str().unwrap_or("")))
+        .collect();
+    Ok(Answer::ok(text, json!({ "containers": lines })))
+}
+
+/// `invite [<login>] [--tenant <m>] [--operator] [--ttl <h>] [--print]`.
+pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let (start_tenant, start_login) = c.start_person()?;
+    if req.has("--operator") {
+        // ASSUMPTION: this build stage has no operator tenant (kernel 0.11.3).
+        return Ok(Answer::fail(
+            EXIT_PREREQUISITE,
+            "invite.no_operator_tenant",
+            "this instance has no operator tenant",
+            format!("invite into the working tenant: i3cm-start invite --tenant {start_tenant}"),
+        ));
+    }
+    let tenant = req.value("--tenant").unwrap_or(&start_tenant).to_string();
+    let login = req
+        .positional
+        .first()
+        .cloned()
+        .unwrap_or(start_login.clone());
+    if tenant != start_tenant || login != start_login {
+        // ASSUMPTION: other accounts need the one-time approval at the admin socket of the
+        // proxy, which this build does not use; the command refuses them.
+        return Ok(Answer::fail(
+            EXIT_REFUSED,
+            "invite.not_allowed",
+            format!("this build invites only {start_login} in {start_tenant}"),
+            format!("i3cm-start invite --tenant {start_tenant}"),
+        ));
+    }
+    let ttl = match req.value("--ttl") {
+        None => None,
+        Some(h) => match h.parse::<u32>() {
+            Ok(n)
+                if (1..=MAX_INVITE_HOURS).contains(&n) && h.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Some(n)
+            }
+            _ => {
+                return Ok(Answer::fail(
+                    2,
+                    "call.invalid",
+                    format!("--ttl must be 1 to {MAX_INVITE_HOURS} hours"),
+                    "i3cm-start invite --ttl 24",
+                ))
+            }
+        },
+    };
+    let link = c.invite(&tenant, &login, ttl)?;
+    let path = c.invite_path(&tenant, &login);
+    files::write_state(&path, link.as_bytes(), 0o600)?;
+    let hours = ttl.unwrap_or(MAX_INVITE_HOURS);
+    let mut a = Answer::ok(
+        format!(
+            "invitation for {login} in {tenant}: {} (valid {hours} h, once)\n",
+            path.display()
+        ),
+        json!({"tenant": tenant, "login": login, "file": path.display().to_string(), "hours": hours}),
+    );
+    if req.has("--print") {
+        a.secret = Some(link);
+    }
+    Ok(a)
+}
+
+/// The members of the base set whose hash differs from the container.
+pub fn drifting(c: &Ctl) -> Result<Vec<(Member, String, String)>, Stop> {
+    let prefix = c.prefix();
+    let containers = c.proxy.containers()?;
+    let members = c.with_base(|b| b.members())?;
+    let mut out = Vec::new();
+    for m in members {
+        let (_, hash) = c
+            .with_base(|b| b.render(m))?
+            .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))?;
+        let name = m.name(&prefix);
+        if let Some(k) = containers.iter().find(|k| k.name == name) {
+            let have = k.label(policy::names::LABEL_SPEC).unwrap_or("").to_string();
+            if have != hash {
+                out.push((m, have, hash));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `repair [--confirm]`: shows the drift of the base set; with `--confirm` the drifting
+/// members are created anew from their template (stopped, removed, created, started),
+/// under the operation `repair` in `op.json`.
+pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let drift = drifting(c)?;
+    let prefix = c.prefix();
+    let rows: Vec<Value> = drift
+        .iter()
+        .map(|(m, have, want)| json!({"name": m.name(&prefix), "have": have, "want": want}))
+        .collect();
+    let text: String = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{}: spec {} differs from the template {}\n",
+                r["name"].as_str().unwrap_or(""),
+                short(r["have"].as_str().unwrap_or("")),
+                short(r["want"].as_str().unwrap_or(""))
+            )
+        })
+        .collect();
+    if drift.is_empty() {
+        return Ok(Answer::ok("no drift\n", json!({ "drift": [] })));
+    }
+    if !req.has("--confirm") {
+        let mut a = Answer::fail(
+            EXIT_CONFIRMATION,
+            "confirm.missing",
+            "repair recreates the drifting containers only with --confirm",
+            "i3cm-start repair --confirm",
+        );
+        a.text = text;
+        a.data = json!({ "drift": rows });
+        return Ok(a);
+    }
+    let op_path = c.cfg.paths.ctl_file("op.json");
+    let mut kernel = false;
+    for (m, _, _) in &drift {
+        let name = m.name(&prefix);
+        Operation {
+            format: 1,
+            op: "repair".into(),
+            step: format!("replace {name}"),
+            state: "running".into(),
+            started: files::format_time(c.cfg.now()),
+            params: Default::default(),
+        }
+        .write(&op_path)?;
+        c.proxy.stop(&name, STOP_GRACE)?;
+        c.proxy.remove(&name)?;
+        if c.ensure_member(*m)? != Ensured::Created {
+            return Err(Stop::failed(
+                "repair.failed",
+                format!("{name} was not created anew"),
+            ));
+        }
+        kernel |= *m == Member::Kernel;
+    }
+    Operation::clear(&op_path)?;
+    c.drift_seen.clear();
+    if kernel && !c.yaml.as_ref().is_some_and(|y| y.stopped) {
+        c.wait_kernel()?;
+    }
+    Ok(Answer::ok(
+        format!("{text}recreated\n"),
+        json!({ "drift": rows, "recreated": true }),
+    ))
+}
+
+fn short(h: &str) -> &str {
+    h.get(..12).unwrap_or(h)
+}

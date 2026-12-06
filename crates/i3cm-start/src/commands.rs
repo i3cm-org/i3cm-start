@@ -1,0 +1,125 @@
+//! The `exec` side of the commands the controller serves: the parsed command goes over the
+//! command socket (`/run/i3cm/ctl.sock`, owner 10001, mode 0600); the answer is printed as
+//! text or as one JSON object.
+
+use crate::cli::Command;
+use crate::{exit, output, sys};
+use controld::ctlsock::{Answer, CommandRequest};
+use std::path::Path;
+use std::time::Duration;
+
+/// The command socket.
+pub const CTL_SOCKET: &str = "/run/i3cm/ctl.sock";
+
+/// Whether the controller serves `name`.
+pub fn served(name: &str) -> bool {
+    controld::commands::SERVED.contains(&name)
+}
+
+/// The request for a parsed command.
+pub fn request(c: &Command) -> CommandRequest {
+    CommandRequest {
+        command: c.name.to_string(),
+        positional: c.positional.clone(),
+        options: c
+            .options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    }
+}
+
+/// The socket belongs to the controller's user: an `exec` as user 0 (without the capability
+/// to override file modes) takes that user first.
+fn become_controller() {
+    if sys::euid() == 0 {
+        let _ = sys::set_no_new_privs();
+        let _ = sys::set_identity(
+            crate::layout::CONTROLLER_UID,
+            crate::layout::CONTROLLER_GID,
+            &[],
+        );
+    }
+}
+
+/// Prints an answer and returns the exit code.
+pub fn print(c: &Command, a: &Answer, terminal: bool) -> i32 {
+    if c.json() {
+        let v = if a.code == 0 {
+            output::ok_json(a.data.clone())
+        } else {
+            let mut v = output::error_json(
+                a.code,
+                a.id.as_deref().unwrap_or("error"),
+                &a.detail,
+                &a.next,
+            );
+            v["data"] = a.data.clone();
+            v
+        };
+        println!("{v}");
+    } else {
+        print!("{}", a.text);
+    }
+    // The one secret a command prints: the link of `invite --print`, only to a terminal.
+    if let Some(link) = &a.secret {
+        if terminal && !c.json() {
+            println!("{link}");
+        }
+    }
+    if a.code != 0 {
+        eprintln!(
+            "i3cm-start: {} ({}); next: {}",
+            a.detail,
+            a.id.as_deref().unwrap_or("error"),
+            a.next
+        );
+    }
+    a.code
+}
+
+/// Runs a served command against the controller.
+pub fn run(c: &Command, terminal: bool) -> i32 {
+    become_controller();
+    match controld::ctlsock::call(Path::new(CTL_SOCKET), &request(c), Duration::from_secs(900)) {
+        Ok(a) => print(c, &a, terminal),
+        // ASSUMPTION: a controller that does not answer is an error without a class of its
+        // own (exit 1); its log names the reason (for example a named case).
+        Err(e) => output::fail(
+            exit::ERROR,
+            "ctl.unavailable",
+            &format!("the controller does not answer: {e}"),
+            "read the log of the container i3cm-start",
+            c.json(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{parse, Invocation};
+
+    fn command(args: &[&str]) -> Command {
+        let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        match parse(&a).unwrap() {
+            Invocation::Command(c) => c,
+            _ => panic!("not a command"),
+        }
+    }
+
+    #[test]
+    fn requests_and_answers() {
+        let c = command(&["invite", "admin", "--tenant", "dev", "--json"]);
+        assert!(served(c.name));
+        assert!(!served("backup"));
+        let r = request(&c);
+        assert_eq!(r.command, "invite");
+        assert_eq!(r.positional, ["admin"]);
+        assert_eq!(r.value("--tenant"), Some("dev"));
+        assert!(r.has("--json"));
+        let mut a = Answer::fail(8, "confirm.missing", "d", "n");
+        a.secret = Some("link".into());
+        assert_eq!(print(&c, &a, true), 8);
+    }
+}

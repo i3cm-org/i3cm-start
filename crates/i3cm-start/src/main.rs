@@ -70,6 +70,9 @@ fn main() {
             "run it with exec -it",
             c.json(),
         ),
+        Invocation::Command(c) if i3cm_start::commands::served(c.name) => {
+            i3cm_start::commands::run(&c, terminal())
+        }
         Invocation::Command(c) => output::not_implemented(c.name, c.json()),
     };
     std::process::exit(code)

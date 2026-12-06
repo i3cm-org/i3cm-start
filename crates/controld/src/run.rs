@@ -188,6 +188,11 @@ impl Ctl {
         }
     }
 
+    /// Gives the lock file up (the controller ends).
+    pub fn release_lock(&mut self) {
+        self.lock = None;
+    }
+
     fn yaml(&self) -> &StartYaml {
         self.yaml.as_ref().expect("start.yaml is read in S0")
     }
