@@ -657,12 +657,17 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let path = c.invite_path(&tenant, &login);
     files::write_state(&path, link.as_bytes(), 0o600)?;
     let hours = ttl.unwrap_or(MAX_INVITE_HOURS);
+    // ASSUMPTION: the kernel's `invite` command does not revoke an open earlier invitation of
+    // the same account, and the controller holds no token after the start to revoke it
+    // through the API; the answer says so instead of claiming a revocation.
     let mut a = Answer::ok(
         format!(
-            "invitation for {login} in {tenant}: {} (valid {hours} h, once)\n",
+            "invitation for {login} in {tenant}: {} (valid {hours} h, once)\n\
+             an earlier open invitation of this account stays valid until it is used or expires\n",
             path.display()
         ),
-        json!({"tenant": tenant, "login": login, "file": path.display().to_string(), "hours": hours}),
+        json!({"tenant": tenant, "login": login, "file": path.display().to_string(),
+               "hours": hours, "previousRevoked": false}),
     );
     if req.has("--print") {
         a.secret = Some(link);

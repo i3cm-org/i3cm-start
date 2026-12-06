@@ -166,6 +166,7 @@ fn invite_issues_a_new_link_and_prints_it_only_on_request() {
     assert_eq!(a.code, 0);
     assert!(a.secret.as_deref().unwrap().contains("#invite=secret3"));
     assert_eq!(a.data["hours"], 24);
+    assert_eq!(a.data["previousRevoked"], false);
     assert!(f
         .w()
         .kernel_cli
