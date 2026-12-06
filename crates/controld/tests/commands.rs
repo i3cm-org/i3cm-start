@@ -126,6 +126,15 @@ fn stop_all_and_start_all() {
     assert_eq!(run(&s, "start-all", &[], &[]).code, 0);
     let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 4);
+    let first: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(first["format"], 1);
+    assert_eq!(first["cmd"], "stop-all");
+    assert_eq!(first["args"], serde_json::json!({}));
+    assert_eq!(
+        (first["exit"].as_i64(), first["error"].is_null()),
+        (Some(0), true)
+    );
+    assert!(first["t"].is_string() && first.get("detail").is_some());
     // A rerun of the start after stop-all does not start the base set.
     run(&s, "stop-all", &[], &[]);
     drop(s);
@@ -315,6 +324,76 @@ fn exit_codes_while_the_start_runs_and_unknown_ones_are_not_implemented() {
         (a.code, a.id.as_deref()),
         (1, Some("command.not_implemented"))
     );
+}
+
+#[test]
+fn refusals_are_logged_once_an_hour_with_a_count() {
+    use std::sync::atomic::AtomicI64;
+    let f = Fakes::new("cmd-log");
+    let clock = Arc::new(AtomicI64::new(now()));
+    let mut cfg = f.config();
+    let c2 = clock.clone();
+    cfg.now = Arc::new(move || c2.load(Ordering::SeqCst));
+    let s = Shared::new(
+        cfg.clone(),
+        Arc::new(Mutex::new(Ctl::new(cfg))),
+        Arc::new(AtomicBool::new(false)),
+    );
+    std::fs::create_dir_all(f.ctl("log")).unwrap();
+    for _ in 0..5 {
+        assert_eq!(run(&s, "stop-all", &[], &[]).code, 5);
+    }
+    // Reading commands are not logged.
+    run(&s, "status", &[], &[]);
+    let read = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(f.ctl("log/host-actions.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let lines = read();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["error"], "start.in_stage");
+    assert_eq!(lines[0]["exit"], 5);
+    clock.fetch_add(3600, Ordering::SeqCst);
+    s.flush_actions();
+    let lines = read();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["repeated"], 4);
+    assert_eq!(lines[1]["cmd"], "stop-all");
+    assert_eq!(lines[1]["error"], "start.in_stage");
+    assert_eq!(lines[1]["exit"], 5);
+    // Options keep their values, flags are true.
+    run(
+        &s,
+        "invite",
+        &["admin"],
+        &[("--tenant", "dev"), ("--print", "")],
+    );
+    let last = read().pop().unwrap();
+    assert_eq!(
+        last["args"],
+        serde_json::json!({"tenant": "dev", "print": true, "positional": ["admin"]})
+    );
+    // Above 16 MiB refusals are no longer written; log.full is said once.
+    let p = f.ctl("log/host-actions.jsonl");
+    let big = controld::actions::MAX_BYTES + 1;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(big)
+        .unwrap();
+    run(&s, "repair", &[], &[]);
+    run(&s, "start-all", &[], &[]);
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), big);
+    let full: Vec<_> = f
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("notice log.full"))
+        .collect();
+    assert_eq!(full.len(), 1);
 }
 
 #[test]

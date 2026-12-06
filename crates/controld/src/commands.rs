@@ -18,7 +18,6 @@ use crate::runtime::Proxy;
 use crate::state::{Operation, StageLog, StartYaml};
 use crate::stop::Stop;
 use serde_json::{json, Value};
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +60,8 @@ pub struct Shared {
     pub ready: Arc<AtomicBool>,
     /// The named case the controller rests in, if any.
     pub halted: Arc<Mutex<Option<Stop>>>,
+    /// `ctl/log/host-actions.jsonl`.
+    pub actions: Arc<Mutex<crate::actions::ActionLog>>,
 }
 
 fn data_err(e: Stop) -> Answer {
@@ -75,6 +76,7 @@ impl Shared {
             ctl,
             ready,
             halted: Arc::new(Mutex::new(None)),
+            actions: Default::default(),
         }
     }
 
@@ -189,9 +191,24 @@ impl Shared {
     /// A changing command that was refused before it ran: logged, then answered.
     fn refused(&self, req: &CommandRequest, a: Answer) -> Answer {
         if CHANGING.contains(&req.command.as_str()) {
-            log_action(&self.cfg, req, &a);
+            self.log(req, &a, true);
         }
         a
+    }
+
+    fn log(&self, req: &CommandRequest, a: &Answer, refused: bool) {
+        self.actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .log(&self.cfg, req, a, refused);
+    }
+
+    /// Appends the counts of refusals whose hour has ended.
+    pub fn flush_actions(&self) {
+        self.actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .flush(&self.cfg);
     }
 
     fn changing(
@@ -216,7 +233,7 @@ impl Shared {
             }
         };
         let a = f(&mut guard, req).unwrap_or_else(|e| Answer::from_stop(&e));
-        log_action(&self.cfg, req, &a);
+        self.log(req, &a, false);
         Ok(a)
     }
 
@@ -520,28 +537,6 @@ pub fn org_list(cfg: &Config) -> Value {
         "lastSuccess": cache.last_success.map(files::format_time),
         "state": state,
     })
-}
-
-/// One line per changing command in `ctl/log/host-actions.jsonl`.
-pub fn log_action(cfg: &Config, req: &CommandRequest, a: &Answer) {
-    let line = json!({
-        "time": files::format_time(cfg.now()),
-        "command": req.command,
-        "positional": req.positional,
-        "options": req.options.keys().collect::<Vec<_>>(),
-        "code": a.code,
-        "id": a.id,
-    });
-    let p = cfg.paths.log().join("host-actions.jsonl");
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&p)
-    {
-        let _ = writeln!(f, "{line}");
-    }
 }
 
 fn set_stopped(c: &mut Ctl, stopped: bool) -> Result<bool, Stop> {

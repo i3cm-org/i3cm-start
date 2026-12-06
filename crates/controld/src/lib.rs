@@ -2,6 +2,7 @@
 //! runtime only through the proxy socket and to the kernel over plain HTTP in the internal
 //! network, and owns the state below `ctl/`.
 
+pub mod actions;
 pub mod basis;
 pub mod commands;
 pub mod files;
@@ -112,6 +113,7 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
     ready.store(true, Ordering::SeqCst);
     loop {
         std::thread::sleep(times.reconcile);
+        shared.flush_actions();
         let r = lock(&ctl).reconcile();
         if let Err(e) = r {
             if report(&out, &e) {
