@@ -202,17 +202,27 @@ impl Ctl {
     }
 
     /// The images the current desired state names: those of the base set from the chosen
-    /// release (the pulled references of the start).
-    // ASSUMPTION: the previous release is not recorded in this build (there is no upgrade
-    // yet); only the images of the release in force count as its images.
+    /// release (the pulled references of the start), and every image the choice and the
+    /// previous choice of the proxy name.
     pub fn wanted_images(&self) -> Vec<String> {
         let i = &self.images;
-        [Some(&i.db), Some(&i.kernel), i.ui.as_ref(), Some(&i.drone)]
+        let mut wanted: Vec<String> = [Some(&i.db), Some(&i.kernel), i.ui.as_ref(), Some(&i.drone)]
             .into_iter()
             .flatten()
             .filter(|r| !r.is_empty())
             .cloned()
-            .collect()
+            .collect();
+        if wanted.is_empty() {
+            return wanted;
+        }
+        for c in [&self.choice, &self.previous_choice].into_iter().flatten() {
+            for r in c.images.values() {
+                if !wanted.contains(r) {
+                    wanted.push(r.clone());
+                }
+            }
+        }
+        wanted
     }
 
     /// The cleanup of images: only images in `ctl/images.json` (this instance pulled them),
