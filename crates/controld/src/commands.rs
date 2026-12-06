@@ -586,10 +586,7 @@ impl Shared {
         let (discarded, unused) = crate::reset::set_aside_names(&paths.ctl());
         let running = yaml.as_ref().and_then(|y| y.release.clone());
         // The choice and the previous choice as the proxy holds them.
-        let trust = proxy
-            .trust()
-            .ok()
-            .and_then(|b| tuf::proxy::ProxyTrust::parse(&b).ok());
+        let trust = proxy.trust().ok();
         let brief = |r: &Option<tuf::proxy::ChosenRelease>| {
             r.as_ref()
                 .map(|r| json!({"set": r.set, "serial": r.serial}))
@@ -1168,18 +1165,18 @@ impl Shared {
     /// from `start.yaml`), and the images this instance pulled.
     pub fn version(&self) -> Answer {
         let mut data = json!({"version": self.cfg.version});
-        let release = self.ctl.try_lock().ok().and_then(|c| c.release.clone());
-        match release {
-            Some(r) => {
-                let images: serde_json::Map<String, Value> = r
-                    .images
-                    .iter()
-                    .map(|(role, i)| (role.clone(), json!({"name": i.name, "version": i.version})))
-                    .collect();
+        let held = self
+            .ctl
+            .try_lock()
+            .ok()
+            .and_then(|c| c.choice.clone().map(|ch| (ch, c.release.clone())));
+        match held {
+            Some((r, list)) => {
                 data["release"] = json!({
                     "set": r.set, "serial": r.serial, "verified": true,
-                    "images": images, "features": r.kernel.features,
-                    "modules": r.modules, "workers": r.workers,
+                    "images": r.images, "features": r.features,
+                    "modules": list.as_ref().map(|l| l.modules.clone()),
+                    "workers": list.as_ref().map(|l| l.workers.clone()),
                 });
             }
             None => {

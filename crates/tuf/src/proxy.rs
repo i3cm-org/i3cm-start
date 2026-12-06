@@ -31,14 +31,38 @@ pub struct ProxyTrust {
     pub previous_release: Option<ChosenRelease>,
 }
 
-/// A release the proxy holds as chosen: set and serial.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// A release the proxy holds as chosen: set, serial, the kernel features and the image per
+/// role (`<name>@sha256:<hex>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChosenRelease {
     /// Name of the set.
     pub set: String,
     /// Serial of the release.
     pub serial: u64,
+    /// `kernel.features` of the release.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Image per role.
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+}
+
+impl ChosenRelease {
+    /// Whether the release has the kernel feature.
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+    /// The image for a role, split into name and `sha256:<hex>`.
+    pub fn image(&self, role: &str) -> Option<(String, String)> {
+        let r = self.images.get(role)?;
+        let (n, d) = r.split_once('@')?;
+        Some((n.to_string(), d.to_string()))
+    }
+    /// Whether the reference `<name>@sha256:<hex>` is one of its images.
+    pub fn names(&self, reference: &str) -> bool {
+        self.images.values().any(|r| r == reference)
+    }
 }
 
 #[derive(Deserialize)]

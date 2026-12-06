@@ -86,7 +86,7 @@ impl Ctl {
         // Nothing is created or started before the stages of this process verified the list
         // and handed the choice to the proxy (S1) and took the images (S2): a member
         // rendered without them would look like drift or be created wrongly.
-        if self.release.is_none() || self.view.is_none() || self.images.kernel.is_empty() {
+        if self.choice.is_none() || self.view.is_none() || self.images.kernel.is_empty() {
             pass.skipped = Some("stages");
             return Ok(pass);
         }

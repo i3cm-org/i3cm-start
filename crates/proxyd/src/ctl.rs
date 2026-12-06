@@ -581,9 +581,12 @@ impl Proxy {
                 )
             })
             .collect();
-        // The choice and the previous choice, only set and serial.
+        // The choice and the previous choice: set, serial, features and images, as the state
+        // holds them; the controller renders only from these.
         let brief = |r: &crate::store::ReleaseDoc| {
-            (!r.set.is_empty()).then(|| json!({"set": r.set, "serial": r.serial}))
+            (!r.set.is_empty()).then(|| {
+                json!({"set": r.set, "serial": r.serial, "features": r.features, "images": r.images})
+            })
         };
         Answer::json(
             200,

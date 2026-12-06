@@ -566,11 +566,11 @@ impl Proxy {
         self.json_ok("POST", "/i3cm/self-connect", &[]).map(|_| ())
     }
 
-    /// `GET /i3cm/trust`.
-    pub fn trust(&self) -> Result<Vec<u8>, Stop> {
+    /// `GET /i3cm/trust`: versions of the lists, the choice and the previous choice.
+    pub fn trust(&self) -> Result<tuf::proxy::ProxyTrust, Stop> {
         let r = self.call("GET", "/i3cm/trust", &[])?;
         if r.ok() {
-            Ok(r.body)
+            tuf::proxy::ProxyTrust::parse(&r.body).map_err(|e| Stop::failed(e.code, e.detail))
         } else {
             Err(Proxy::refused("trust", &r))
         }

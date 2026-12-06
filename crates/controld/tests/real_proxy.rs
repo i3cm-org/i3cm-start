@@ -164,7 +164,7 @@ fn a_withdrawn_running_release_stays_and_is_fetched_hourly() {
     let withdrawn = |f: &Fakes| {
         f.lines()
             .iter()
-            .filter(|l| l.contains("basis.withdrawn"))
+            .filter(|l| l.contains("release.withdrawn"))
             .count()
     };
     assert_eq!(withdrawn(&f), 1);
@@ -1072,4 +1072,65 @@ fn the_begin_of_a_reset_and_changing_calls_at_once_never_overlap() {
             .or_default() += 1;
     }
     eprintln!("{seen:?}");
+}
+
+/// The list raises the serial of the chosen set with another kernel image.
+fn raise_serial(f: &mut Fakes, serial: u64) {
+    let mut rel: serde_json::Value =
+        serde_json::from_slice(&release_file("2026.12", serial, &[], false)).unwrap();
+    rel["images"]["kernel"]["version"] = serde_json::json!("0.11.4");
+    f.repo.files.insert(
+        format!("images/{BASE}/0.11.4.json"),
+        trustcheck::testing::image_file(
+            BASE,
+            "0.11.4",
+            &digest(0x99),
+            &["kernel", "kernel-cli", "pkg"],
+            "own",
+        ),
+    );
+    f.repo.files.insert(
+        "releases/2026.12.json".into(),
+        serde_json::to_vec(&rel).unwrap(),
+    );
+}
+
+#[test]
+fn x26_15_a_restart_after_a_higher_serial_renders_from_the_choice() {
+    let mut f = Fakes::with_real_proxy("x26-15-restart");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let serial = f.proxyd.as_ref().unwrap().proxy.latch().release.serial;
+    drop(c);
+    raise_serial(&mut f, serial + 1);
+    f.repo.publish(2);
+    // A new process of the controller.
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let choice = c.choice.clone().unwrap();
+    assert_eq!(choice.serial, serial);
+    assert!(
+        c.images.kernel.ends_with(&digest(0x22)),
+        "{}",
+        c.images.kernel
+    );
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.starts_with("i3cm-start: notice release.newer")));
+    // No drift because of the list, and nothing of the new serial was pulled.
+    c.forget_list_fetch();
+    let pass = c.reconcile().unwrap();
+    assert!(pass.drift.is_empty(), "{pass:?}");
+    assert!(!f.lines().iter().any(|l| l.contains("basis.drift")));
+    assert!(!f.w().images.iter().any(|i| i.contains(&digest(0x99))));
+    // A helper renders with the image of the choice and is taken.
+    let own = f.proxyd.as_ref().unwrap().proxy.latch().persons[0].clone();
+    let free = c
+        .with_base(|b| b.kernel_cli(vec!["invite".into(), own.tenant.clone(), own.login.clone()]))
+        .unwrap();
+    let spec = c.render(&free).unwrap();
+    c.proxy
+        .create("i3cm-basis-kernel-cli-000000e1", &spec)
+        .unwrap_or_else(|e| panic!("{e}"));
 }

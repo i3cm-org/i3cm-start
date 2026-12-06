@@ -65,8 +65,13 @@ pub struct Ctl {
     pub org: Option<OrgNames>,
     /// The notices about the own container (restart rule, hardening) were given.
     pub self_noticed: bool,
-    /// The chosen release.
+    /// The list's copy of the chosen release, only when it is the very one the proxy holds
+    /// (same set and serial): packages and versions for display.
     pub release: Option<ReleaseTarget>,
+    /// The choice of the proxy (`GET /i3cm/trust`): the only source to render from.
+    pub choice: Option<tuf::proxy::ChosenRelease>,
+    /// The previous choice of the proxy.
+    pub previous_choice: Option<tuf::proxy::ChosenRelease>,
     /// Image references of the base set.
     pub images: Images,
     /// An operation that was open when the run began.
@@ -99,6 +104,18 @@ pub enum Ensured {
 
 fn now_text(cfg: &Config) -> String {
     files::format_time(cfg.now())
+}
+
+/// An image of the choice that is neither local nor to be pulled: the stage waits, running
+/// containers stay; the person loads the image with the runtime.
+fn not_available(role: &str, name: &str, digest: &str, why: &str) -> Stop {
+    Stop::waiting(
+        "image.not_available",
+        format!("the image of {role} {name}@{digest} is neither present nor to be pulled ({why})"),
+        format!(
+            "load it with the runtime: <runtime> pull {name}@{digest}; the start goes on by itself"
+        ),
+    )
 }
 
 fn tuf_stop(e: tuf::Error) -> Stop {
@@ -222,6 +239,8 @@ impl Ctl {
             org: None,
             self_noticed: false,
             release: None,
+            choice: None,
+            previous_choice: None,
             images: Images::default(),
             open_op: None,
             drift_seen: Default::default(),
@@ -251,9 +270,9 @@ impl Ctl {
     /// The rendering inputs.
     pub fn inputs(&self) -> Inputs {
         let features = self
-            .release
+            .choice
             .as_ref()
-            .map(|r| r.kernel.features.clone())
+            .map(|r| r.features.clone())
             .unwrap_or_default();
         let kind = self
             .probe
@@ -405,15 +424,37 @@ impl Ctl {
         Ok(e)
     }
 
-    /// The notice for drift of a member.
+    /// The notice for drift of a member. A container whose image neither the choice nor
+    /// the previous choice names is never replaced: the notice says so.
     pub fn drift_notice(&self, m: Member) {
-        self.cfg.out.notice(
-            "basis.drift",
-            &format!(
-                "{} differs from its template; it is left as it is (repair replaces it)",
-                m.name(&self.prefix())
+        let name = m.name(&self.prefix());
+        let text = match self.container_image(&name) {
+            Some(image) if !self.in_choices(&image) => format!(
+                "{name} carries {image}, which neither the chosen release {} nor the previous \
+                 one names; repair does not replace it",
+                self.choice.as_ref().map(|c| c.set.as_str()).unwrap_or("-")
             ),
-        );
+            _ => format!(
+                "{name} differs from its template; it is left as it is (repair replaces it)"
+            ),
+        };
+        self.cfg.out.notice("basis.drift", &text);
+    }
+
+    /// The image a container was created with (`Config.Image`), if it can be read.
+    pub fn container_image(&self, name: &str) -> Option<String> {
+        self.proxy
+            .inspect(name)
+            .ok()
+            .flatten()
+            .and_then(|v| v["Config"]["Image"].as_str().map(str::to_string))
+    }
+
+    /// Whether the choice or the previous choice of the proxy names the image reference.
+    pub fn in_choices(&self, reference: &str) -> bool {
+        [&self.choice, &self.previous_choice]
+            .iter()
+            .any(|c| c.as_ref().is_some_and(|c| c.names(reference)))
     }
 
     /// Waits until the kernel answers `/health`.
@@ -823,7 +864,7 @@ impl Ctl {
         // A retry of the run (the kernel did not answer in S5, say) does not fetch the list
         // again before the period of the list fetch is over.
         if self.view.is_some()
-            && self.release.is_some()
+            && self.choice.is_some()
             && self.list_fetched.is_some_and(|t| t.elapsed() < LIST_PERIOD)
         {
             return Ok(());
@@ -895,8 +936,7 @@ impl Ctl {
         }
         let org = OrgNames::from_view(&view);
         // Hand the list to the proxy.
-        let trust = self.proxy.trust()?;
-        let pt = tuf::proxy::ProxyTrust::parse(&trust).map_err(tuf_stop)?;
+        let pt = self.proxy.trust()?;
         let root_version = pt.root_version("org").map_err(tuf_stop)?;
         let (body, dropped) =
             tuf::trust_update_body("org", None, &cache, &view, &org, root_version)
@@ -909,108 +949,101 @@ impl Ctl {
             return Err(Proxy::refused("trust-update", &r));
         }
         tuf::proxy::check_update_answer("org", &view, &r.body).map_err(tuf_stop)?;
-        // Choose the release. A release chosen earlier (in start.yaml) stays chosen: when the
-        // list withdraws it, it is reported once; when the list no longer names it, the
-        // controller keeps the copy it verified before, if it has one.
+        // Ask the proxy for the release: the set chosen earlier (start.yaml), or the release
+        // of the list for this version. Whatever the proxy answers, the controller renders
+        // only from the choice the proxy holds afterwards; the list gives the notices.
         let yaml = self.yaml().clone();
-        let release = match &yaml.release {
+        let wanted = match &yaml.release {
             Some(set) => match release_by_set(&view, set) {
-                Some(r) => {
-                    if r.withdrawn {
-                        self.report_release_once(
-                            "basis.withdrawn",
-                            set,
-                            &format!("the release {set} is withdrawn; it stays in use"),
-                        );
-                    } else {
-                        self.release_reported = None;
-                    }
-                    r
+                Some(r) if r.withdrawn => {
+                    self.report_release_once(
+                        "release.withdrawn",
+                        set,
+                        &format!("the release {set} is withdrawn; it stays in use"),
+                    );
+                    None
                 }
-                None => match self.release.clone().filter(|r| &r.set == set) {
-                    Some(r) => {
-                        self.report_release_once(
-                            "release.unknown",
-                            set,
-                            &format!("the list no longer names the release {set}; it stays in use"),
-                        );
-                        r
-                    }
-                    None => {
-                        return Err(Stop::failed(
-                            "release.unknown",
-                            format!("the list no longer names the chosen release {set}"),
-                        ))
-                    }
-                },
+                Some(r) => Some(r),
+                None => {
+                    self.report_release_once(
+                        "release.unknown",
+                        set,
+                        &format!("the list no longer names the release {set}; it stays in use"),
+                    );
+                    None
+                }
             },
-            // Nothing was changed, and the remedy can come from outside (a new release in the
-            // list): a missing prerequisite, checked again with the next fetch of the list.
-            None => choose_release(&view, &self.cfg.version).ok_or_else(|| {
-                Stop::waiting(
-                    "start.no_release",
-                    format!(
-                        "the list names no release for i3cm-start {}",
-                        self.cfg.version
-                    ),
-                    "use an image of i3cm-start that a release of the list admits",
-                )
-            })?,
+            None => choose_release(&view, &self.cfg.version),
         };
-        let solo_http = release.kernel.features.iter().any(|f| f == "solo-http");
-        if yaml.mode == SOLO && !yaml.development && !solo_http {
+        if let Some(r) = &wanted {
+            let answer = self.proxy.release(&r.set)?;
+            match answer.code().as_deref() {
+                _ if answer.ok() => {
+                    self.release_newer = None;
+                    self.release_reported = None;
+                }
+                // After "ready" any other choice (also the same set with a higher serial)
+                // needs the approval of a person: no error, the proxy's choice holds.
+                Some("release.not_approved") => {
+                    let key = format!("{} {}", r.set, r.serial);
+                    if self.release_newer.as_deref() != Some(key.as_str()) {
+                        self.cfg.out.notice(
+                            "release.newer",
+                            &format!(
+                                "the list names the release {} serial {}; it is taken only with the approval of a person",
+                                r.set, r.serial
+                            ),
+                        );
+                        self.release_newer = Some(key);
+                    }
+                }
+                Some(code @ ("release.unknown" | "release.withdrawn" | "release.stale")) => {
+                    let code: &'static str = match code {
+                        "release.unknown" => "release.unknown",
+                        "release.withdrawn" => "release.withdrawn",
+                        _ => "release.stale",
+                    };
+                    self.report_release_once(
+                        code,
+                        &r.set,
+                        &format!("the proxy did not take the release {}", r.set),
+                    );
+                }
+                _ => return Err(Proxy::refused("release", &answer)),
+            }
+        }
+        let pt = self.proxy.trust()?;
+        let Some(choice) = pt.release.clone() else {
+            // Nothing was changed, and the remedy can come from outside (a new release in
+            // the list): a missing prerequisite, checked again with the next fetch.
+            return Err(Stop::waiting(
+                "start.no_release",
+                format!(
+                    "the list names no release for i3cm-start {}",
+                    self.cfg.version
+                ),
+                "use an image of i3cm-start that a release of the list admits",
+            ));
+        };
+        if yaml.mode == SOLO && !yaml.development && !choice.has("solo-http") {
             return Err(Stop::halt(
                 "start.no_solo_http",
                 format!(
                     "the kernel of release {} cannot serve a single instance without --development",
-                    release.set
+                    choice.set
                 ),
                 "start with `up single --development`",
             ));
         }
-        let r = self.proxy.release(&release.set)?;
-        // The proxy refuses a withdrawn or unnamed release; for the release chosen earlier it
-        // keeps its earlier choice, which is what holds.
-        let kept = yaml.release.as_deref() == Some(release.set.as_str())
-            && matches!(
-                r.code().as_deref(),
-                Some("release.withdrawn") | Some("release.unknown")
-            );
-        // After "ready" any other choice (also the same set with a higher serial) needs the
-        // approval of a person: no error, the controller keeps the proxy's choice and tells.
-        let newer = r.code().as_deref() == Some("release.not_approved");
-        let mut release = release;
-        if newer {
-            let key = format!("{} {}", release.set, release.serial);
-            if self.release_newer.as_deref() != Some(key.as_str()) {
-                self.cfg.out.notice(
-                    "release.newer",
-                    &format!(
-                        "the list names the release {} serial {}; it is taken only with the approval of a person",
-                        release.set, release.serial
-                    ),
-                );
-                self.release_newer = Some(key);
-            }
-            // ASSUMPTION: the content of the proxy's choice is known to the controller only
-            // from a copy it verified earlier in this process; without one it goes on with
-            // the release of the list, and the proxy refuses images that its choice does not
-            // name (reported by the reconcile).
-            if let Some(old) = self.release.clone().filter(|o| o.set == release.set) {
-                release = old;
-            }
-        } else if r.ok() {
-            self.release_newer = None;
-        }
-        if !r.ok() && !kept && !newer {
-            return Err(Proxy::refused("release", &r));
-        }
         if yaml.release.is_none() {
             let mut y = yaml.clone();
-            y.release = Some(release.set.clone());
+            y.release = Some(choice.set.clone());
             y.write(&paths.ctl_file("start.yaml"))?;
             self.yaml = Some(y);
         }
+        // The list's own copy of the chosen release, only when it is the very one the proxy
+        // holds (same set and serial): packages and versions for display come from it.
+        let list_release = release_by_set(&view, &choice.set).filter(|r| r.serial == choice.serial);
         // The own image, once per process (the hourly fetch does not ask again). Only a proxy
         // that cannot identify the own container makes the image "cannot be checked"; any
         // other error fails the stage, which is repeated.
@@ -1056,87 +1089,113 @@ impl Ctl {
         self.view = Some(view);
         self.list_fetched = Some(Instant::now());
         self.org = Some(org);
-        self.release = Some(release);
+        self.release = list_release;
+        self.choice = Some(choice);
+        self.previous_choice = pt.previous_release;
         Ok(())
     }
 
     // ---------------------------------------------------------------- S2
 
     fn s2(&mut self) -> Result<(), Stop> {
-        let release = self.release.clone().expect("S1");
-        let view = self.view.clone().expect("S1");
-        let org = self.org.clone().expect("S1");
-        let ui_in_kernel = release.kernel.features.iter().any(|f| f == "ui-in-kernel");
+        let choice = self.choice.clone().expect("S1");
         let mut roles = vec!["db", "kernel", "drone"];
-        if !ui_in_kernel {
+        if !choice.has("ui-in-kernel") {
             roles.push("ui");
         }
+        let mut images = Images::default();
+        for role in roles {
+            let Some((name, digest)) = choice.image(role) else {
+                return Err(Stop::failed(
+                    "trust.target_invalid",
+                    format!(
+                        "the chosen release {} names no image for {role}",
+                        choice.set
+                    ),
+                ));
+            };
+            let reference = self.ensure_image(role, &name, &digest)?;
+            match role {
+                "db" => images.db = reference,
+                "kernel" => images.kernel = reference,
+                "ui" => images.ui = Some(reference),
+                _ => images.drone = reference,
+            }
+        }
+        self.images = images;
+        Ok(())
+    }
+
+    /// Makes the image `name@digest` of the choice present: by name and digest in the list
+    /// (signature, then the pull), else the local image with that digest is enough, else a
+    /// pull of `name@digest`; otherwise the stage waits with `image.not_available`. Only
+    /// images of the proxy's choice come here, never those of a serial not taken.
+    pub fn ensure_image(&mut self, role: &str, name: &str, digest: &str) -> Result<String, Stop> {
+        let reference = format!("{name}@{digest}");
+        let present = |c: &Self| -> Result<bool, Stop> {
+            Ok(c.proxy
+                .image(&reference)?
+                .is_some_and(|v| repo_digest_matches(&v, &reference, digest)))
+        };
+        if present(self)? {
+            return Ok(reference);
+        }
+        let view = self.view.clone().expect("S1");
+        let org = self.org.clone().expect("S1");
         let images_path = self.cfg.paths.ctl_file("images.json");
         let mut images_file = match read_optional(&images_path)? {
             Some(b) => tuf::images::ImagesFile::parse(&b)
                 .map_err(|e| files::unknown_format(&images_path, e))?,
             None => tuf::images::ImagesFile::default(),
         };
-        let mut images = Images::default();
-        for role in roles {
-            let Some(r) = release.images.get(role) else {
-                return Err(Stop::failed(
-                    "trust.target_invalid",
-                    format!("release {} names no image for {role}", release.set),
-                ));
-            };
-            let plan = tuf::images::plan_pull(&view, "org", None, &org, &r.name, &r.version)
+        self.cfg.out.stage(2, &format!("Images: {role}"));
+        // In the list by name and digest: the usual way, with the signature.
+        if let Some(version) = tuf::images::version_by_digest(&view, name, digest) {
+            let plan = tuf::images::plan_pull(&view, "org", None, &org, name, &version)
                 .map_err(tuf_stop)?;
-            let present = self
-                .proxy
-                .image(&plan.reference)?
-                .is_some_and(|v| repo_digest_matches(&v, &plan.reference, &plan.digest));
-            if !present {
-                self.cfg.out.stage(2, &format!("Images: {role}"));
-                if let Some(pem) = &plan.cosign_key {
-                    let key = cosign::PublicKey::from_pem(pem)
-                        .map_err(|e| Stop::failed_with("image.signature", e.detail, 7))?;
-                    cosign::registry::verify_image(
-                        self.cfg.sources.registry(),
-                        &key,
-                        &plan.name,
-                        &plan.digest,
-                    )
-                    .map_err(|e| match e.code {
-                        "image.signature_unavailable" => Stop::failed(e.code, e.detail),
-                        _ => Stop::failed_with(
-                            "image.signature",
-                            format!("{}: {}", e.code, e.detail),
-                            7,
-                        ),
-                    })?;
-                }
-                self.proxy.pull(&plan.reference)?;
-                images_file.record_pull(&plan.reference, self.cfg.now());
-                write_state(&images_path, &images_file.render(), 0o600)?;
-                let ok = self
-                    .proxy
-                    .image(&plan.reference)?
-                    .is_some_and(|v| repo_digest_matches(&v, &plan.reference, &plan.digest));
-                if !ok {
-                    return Err(Stop::failed(
-                        "image.digest",
-                        format!(
-                            "{} is not present with the digest of the list",
-                            plan.reference
-                        ),
-                    ));
-                }
-            }
-            match role {
-                "db" => images.db = plan.reference,
-                "kernel" => images.kernel = plan.reference,
-                "ui" => images.ui = Some(plan.reference),
-                _ => images.drone = plan.reference,
+            if let Some(pem) = &plan.cosign_key {
+                let key = cosign::PublicKey::from_pem(pem)
+                    .map_err(|e| Stop::failed_with("image.signature", e.detail, 7))?;
+                cosign::registry::verify_image(
+                    self.cfg.sources.registry(),
+                    &key,
+                    &plan.name,
+                    &plan.digest,
+                )
+                .map_err(|e| match e.code {
+                    "image.signature_unavailable" => Stop::failed(e.code, e.detail),
+                    _ => {
+                        Stop::failed_with("image.signature", format!("{}: {}", e.code, e.detail), 7)
+                    }
+                })?;
             }
         }
-        self.images = images;
-        Ok(())
+        // The digest binds the content; the proxy admits the pull for the choice.
+        match self.proxy.pull(&reference) {
+            Ok(()) => {}
+            Err(e) if e.code() == "image.untrusted_registry" || e.code() == "image.role" => {
+                return Err(e)
+            }
+            Err(e) => {
+                return Err(not_available(
+                    role,
+                    name,
+                    digest,
+                    &format!("{}: {}", e.code(), e.detail()),
+                ))
+            }
+        }
+        if !present(self)? {
+            return Err(not_available(
+                role,
+                name,
+                digest,
+                "the pull did not bring the digest",
+            ));
+        }
+        images_file.record_pull(&reference, self.cfg.now());
+        write_state(&images_path, &images_file.render(), 0o600)?;
+        Ok(reference)
     }
 
     // ---------------------------------------------------------------- S3
@@ -1435,7 +1494,11 @@ impl Ctl {
     }
 
     fn s6(&mut self) -> Result<(), Stop> {
-        let release = self.release.clone().expect("S1");
+        // The packages of the chosen release, from the list's copy of exactly that release;
+        // when the list names another serial, nothing new is installed.
+        let Some(release) = self.release.clone() else {
+            return Ok(());
+        };
         let view = self.view.clone().expect("S1");
         let mut installed = false;
         let kinds = [("module", &release.modules), ("worker", &release.workers)];

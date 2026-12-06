@@ -312,6 +312,8 @@ pub struct World {
     pub volume_in_use: bool,
     /// A started db-cli helper keeps running (a writer of a backup).
     pub db_cli_keeps_running: bool,
+    /// The registry has no image to pull.
+    pub pull_fails: bool,
     /// The runtime fails to start the kernel.
     pub kernel_start_fails: bool,
     pub trust_updates: u32,
@@ -755,6 +757,9 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             w.files.insert((volume, file), (mode, uid, content));
             (200, vec![])
         }
+        ("POST", ["images", "create"]) if w.pull_fails => {
+            (404, br#"{"message":"manifest unknown"}"#.to_vec())
+        }
         ("POST", ["images", "create"]) => {
             w.images.insert(q["fromImage"].clone());
             (200, br#"{"status":"done"}"#.to_vec())
@@ -874,11 +879,19 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
     let path = req.target.split('?').next().unwrap_or("");
     match (req.method.as_str(), path) {
         ("GET", "/i3cm/trust") => {
+            let release = w.release.as_ref().map(|set| {
+                let r = |name: &str, d: u8| format!("{name}@sha256:{}", digest(d));
+                json!({"set": set, "serial": 3, "features": [], "images": {
+                    "db": r(PG, 0x11), "kernel": r(BASE, 0x22), "ui": r(UI, 0x33),
+                    "drone": r(DRONE, 0x44), "proxy": r(PROXY, 0x55), "runner": r(RUNNER, 0x66)}})
+            });
             return ok(json!({
                 "highestTime": format_time(now()),
                 "lists": {"org": {"rootVersion": 1, "targetsVersion": 0,
-                                  "targetsExpires": format_time(now())}}
-            }))
+                                  "targetsExpires": format_time(now())}},
+                "release": release,
+                "previousRelease": null,
+            }));
         }
         ("POST", "/i3cm/trust-update") => {
             w.trust_updates += 1;
@@ -1287,6 +1300,7 @@ impl Fakes {
             db_cli: vec![],
             volume_in_use: false,
             db_cli_keeps_running: false,
+            pull_fails: false,
             kernel_start_fails: false,
             trust_updates: 0,
             release: None,

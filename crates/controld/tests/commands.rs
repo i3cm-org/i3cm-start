@@ -433,7 +433,10 @@ fn version_names_the_release_and_answers_always() {
     assert_eq!(a.code, 0, "{a:?}");
     assert_eq!(a.data["release"]["verified"], true);
     assert!(a.data["release"]["set"].is_string());
-    assert!(a.data["release"]["images"]["kernel"]["version"].is_string());
+    assert!(a.data["release"]["images"]["kernel"]
+        .as_str()
+        .unwrap()
+        .contains("@sha256:"));
     assert!(!a.data["images"].as_array().unwrap().is_empty());
     assert!(a.text.contains("release "));
     // In a halt as well.

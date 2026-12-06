@@ -287,12 +287,12 @@ impl Ctl {
             run(self, DbCommand::RestoreList, "pg_restore --list")?;
             let sums = parse_checksums(&run(self, DbCommand::Checksums, "checksums")?)
                 .ok_or_else(|| Stop::failed("backup.failed", "the checksums could not be read"))?;
-            let release = self.release.clone();
+            // The versions of the chosen images, as the list names their digests.
+            let choice = self.choice.clone();
+            let view = self.view.clone();
             let image_version = |role: &str| {
-                release
-                    .as_ref()
-                    .and_then(|r| r.images.get(role))
-                    .map(|i| i.version.clone())
+                let (name, digest) = choice.as_ref()?.image(role)?;
+                tuf::images::version_by_digest(view.as_ref()?, &name, &digest)
             };
             let y = self.yaml().clone();
             // ASSUMPTION: the fixed db-cli commands read checksums but no lengths; the
@@ -304,7 +304,8 @@ impl Ctl {
                 "mode": y.mode,
                 "development": y.development,
                 "start": self.cfg.version,
-                "release": y.release,
+                "release": choice.as_ref().map(|c| c.set.clone()).or(y.release.clone()),
+                "serial": choice.as_ref().map(|c| c.serial),
                 "kernel": image_version("kernel"),
                 "postgresMajor": image_version("db").as_deref().and_then(postgres_major),
                 "files": sums.iter().map(|(n, h)| json!({"name": n, "length": null, "sha256": h}))

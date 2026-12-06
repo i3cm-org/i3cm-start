@@ -212,8 +212,7 @@ impl Ctl {
 
     /// Whether the proxy trusts the list (it is confirmed at the admin socket).
     fn proxy_trusts(&self, name: &str) -> Result<bool, Stop> {
-        let trust = self.proxy.trust()?;
-        let pt = tuf::proxy::ProxyTrust::parse(&trust).map_err(tuf_failed)?;
+        let pt = self.proxy.trust()?;
         Ok(pt.root_version(name).is_ok())
     }
 
@@ -296,8 +295,7 @@ impl Ctl {
             return Err(tuf_failed(e));
         };
         let org = self.org_names()?;
-        let trust = self.proxy.trust()?;
-        let pt = tuf::proxy::ProxyTrust::parse(&trust).map_err(tuf_failed)?;
+        let pt = self.proxy.trust()?;
         let root_version = pt.root_version(&list.name).map_err(tuf_failed)?;
         let (body, dropped) =
             tuf::trust_update_body(&list.name, Some(list), &cache, &view, &org, root_version)

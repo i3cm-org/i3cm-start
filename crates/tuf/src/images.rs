@@ -73,6 +73,21 @@ pub fn plan_pull(
     })
 }
 
+/// The version under which the verified list names the image `name` with `digest`
+/// (`sha256:<hex>`), if it names it and has not withdrawn it.
+pub fn version_by_digest(view: &TrustedView, name: &str, digest: &str) -> Option<String> {
+    let prefix = format!("images/{name}/");
+    view.files
+        .iter()
+        .filter(|(p, _)| p.starts_with(&prefix) && p.ends_with(".json"))
+        .filter_map(|(p, b)| match parse_target_file(p, b) {
+            Ok(TargetFile::Image(t)) => Some(t),
+            _ => None,
+        })
+        .find(|t| t.name == name && t.digest == digest && !t.withdrawn)
+        .map(|t| t.version)
+}
+
 /// One entry of `ctl/images.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

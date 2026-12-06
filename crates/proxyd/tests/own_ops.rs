@@ -511,8 +511,13 @@ fn the_choice_of_a_release_before_and_after_ready() {
     update(2, &[("2026.10", 6), ("2026.11", 9)], &same);
     assert_eq!(choose(r#"{"set":"2026.10","keepPrevious":true}"#).0, 200);
     let (_, t) = get(&r.controller_socket, "/i3cm/trust");
-    assert_eq!(t["release"], json!({"set": "2026.10", "serial": 6}));
-    assert_eq!(t["previousRelease"], json!({"set": "2026.10", "serial": 4}));
+    let brief = |v: &Value| json!({"set": v["set"], "serial": v["serial"]});
+    assert_eq!(brief(&t["release"]), json!({"set": "2026.10", "serial": 6}));
+    assert_eq!(
+        brief(&t["previousRelease"]),
+        json!({"set": "2026.10", "serial": 4})
+    );
+    assert!(t["release"]["images"]["kernel"].is_string(), "{t}");
     assert_eq!(
         send(&r.controller_socket, "POST", "/i3cm/ready", b"").0,
         200
