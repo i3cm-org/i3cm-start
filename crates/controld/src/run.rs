@@ -1644,8 +1644,9 @@ impl Ctl {
     }
 
     fn s6(&mut self) -> Result<(), Stop> {
-        // The packages of the chosen release, from the list's copy of exactly that release;
-        // when the list names another serial, nothing new is installed.
+        // The packages of the chosen release, from the list's copy of exactly that release.
+        // ASSUMPTION: when the list names another serial of the set (or no longer names it),
+        // nothing new is installed; the packages already in the volume stay.
         let Some(release) = self.release.clone() else {
             return Ok(());
         };
