@@ -125,7 +125,7 @@ approved it for the pages you listed.
 5. Where `import.yaml` is.
 6. Offer: "If this way of working shall become an application: prompt 6,
    `6-wiki-to-application.md`, at the address you got this file from, with the file name
-   replaced (`https://raw.githubusercontent.com/i3cm-org/i3cm-start/v1.0.0/prompts/<file>`)."
+   replaced (`https://raw.githubusercontent.com/i3cm-org/i3cm-start/<tag>/prompts/<file>`)."
 
 ## Stop conditions
 

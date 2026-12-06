@@ -300,7 +300,7 @@ paths and commit only if the workshop's rules allow it.
    next step.
 5. Offer: "To let an agent work in this instance and order your selection, use prompt 3,
    `3-dock-agent.md`: the address you got this file from, with the file name replaced
-   (`https://raw.githubusercontent.com/i3cm-org/i3cm-start/v1.0.0/prompts/3-dock-agent.md`;
+   (`https://raw.githubusercontent.com/i3cm-org/i3cm-start/<tag>/prompts/3-dock-agent.md`;
    release tags of that repository are never moved)."
 
 ## Stop conditions

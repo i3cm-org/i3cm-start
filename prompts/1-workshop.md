@@ -214,7 +214,7 @@ Close with the offer: "Shall I start a test instance now? That is prompt 2, `2-s
 prompt 3, `3-dock-agent.md`, gives me an account in it, and prompt 7, `7-develop-module.md`,
 is for writing a module. Each is at the address you got this
 file from, with the file name replaced
-(`https://raw.githubusercontent.com/i3cm-org/i3cm-start/v1.0.0/prompts/<file>`; release tags of
+(`https://raw.githubusercontent.com/i3cm-org/i3cm-start/<tag>/prompts/<file>`; release tags of
 that repository are never moved)."
 
 ## Stop conditions

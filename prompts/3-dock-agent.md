@@ -274,7 +274,7 @@ revoke it and issue a new one. A token unused for 90 days lapses.
 Then offer what fits the task: "A pile of documents: prompt 4, `4-chaos-to-wiki.md`. An existing
 wiki: prompt 5, `5-import-wiki.md`. A module: prompt 7, `7-develop-module.md`. Each is at the
 address you got this file from, with the file name replaced
-(`https://raw.githubusercontent.com/i3cm-org/i3cm-start/v1.0.0/prompts/<file>`)."
+(`https://raw.githubusercontent.com/i3cm-org/i3cm-start/<tag>/prompts/<file>`)."
 
 ## Stop conditions
 

@@ -176,7 +176,7 @@ to be public, and this file names instances, sessions and open internal question
 5. Offer: "The module's code is prompt 7, `7-develop-module.md`. Give it the path of the
    handover. It is at the address you got this file from, with the
    file name replaced
-   (`https://raw.githubusercontent.com/i3cm-org/i3cm-start/v1.0.0/prompts/<file>`)."
+   (`https://raw.githubusercontent.com/i3cm-org/i3cm-start/<tag>/prompts/<file>`)."
 
 ## Stop conditions
 
