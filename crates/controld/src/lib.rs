@@ -56,6 +56,9 @@ pub fn report(out: &out::Out, e: &Stop) -> bool {
     }
 }
 
+/// The shortest life of the controller before it ends on purpose with 0.
+pub const MIN_RUN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The controller process: serves the command socket, runs the start until "ready"
 /// (retrying missing prerequisites and failed stages every minute), then reconciles the base
 /// set every five minutes. A named case makes it rest while it keeps serving the command
@@ -71,11 +74,16 @@ pub fn main(cfg: Config) -> i32 {
         }
     });
     // After `reset-state` the process ends with 0 (once the answer is out); PID 1 starts the
-    // controller anew.
-    std::thread::spawn(|| loop {
+    // controller anew. It never ends on purpose within its first 2 s, so an intended end
+    // never counts toward `child.crash_loop` (PID 1 counts ends within the first second).
+    let born = std::time::Instant::now();
+    std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         if commands::RESTART_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_secs(1));
+            if let Some(rest) = MIN_RUN.checked_sub(born.elapsed()) {
+                std::thread::sleep(rest);
+            }
             std::process::exit(0);
         }
     });

@@ -28,6 +28,7 @@ mod json;
 pub mod launch;
 pub mod names;
 pub mod net;
+pub mod release;
 pub mod request;
 pub mod role;
 pub mod spec;

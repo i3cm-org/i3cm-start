@@ -390,6 +390,7 @@ impl Env {
             avoid_subnets: vec![],
             block_limit: Some(16),
             clock: Arc::new(move || now),
+            boot_clock: Arc::new(proxyd::boot_seconds),
             highest_time_interval: Duration::from_secs(3600),
             request_deadline: Duration::from_secs(5),
             max_ctl_connections: 64,

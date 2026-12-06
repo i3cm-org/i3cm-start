@@ -747,6 +747,26 @@ impl Proxy {
             );
         }
         let mut inner = self.lock();
+        let current = inner.latch.release.clone();
+        let answer = |d: &crate::store::ReleaseDoc| {
+            Answer::json(
+                200,
+                json!({"set": d.set, "serial": d.serial, "features": d.features}),
+            )
+        };
+        // dropPrevious with the set of the existing choice is decided at the state, before
+        // the table of the list: it holds also when the list has raised, withdrawn or struck
+        // the set meanwhile, and the answer names the choice.
+        if b.drop_previous && !current.set.is_empty() && current.set == b.set {
+            if inner.latch.previous_release.is_some() {
+                let mut latch = inner.latch.clone();
+                latch.previous_release = None;
+                if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
+                    return a;
+                }
+            }
+            return answer(&current);
+        }
         let Some(r) = inner
             .latch
             .releases
@@ -763,13 +783,6 @@ impl Proxy {
         if r.withdrawn {
             return Answer::deny(403, "release.withdrawn", "the release is withdrawn");
         }
-        let current = inner.latch.release.clone();
-        let answer = |d: &crate::store::ReleaseDoc| {
-            Answer::json(
-                200,
-                json!({"set": d.set, "serial": d.serial, "features": d.features}),
-            )
-        };
         // The existing choice itself (same set, same serial): only dropPrevious acts, and an
         // empty images (from an earlier build) is filled once; keepPrevious has no effect.
         if !current.set.is_empty() && current.set == r.set && current.serial == r.serial {
@@ -806,6 +819,28 @@ impl Proxy {
                 "release.not_approved",
                 "after ready another release is chosen only with an approval",
             );
+        }
+        // The first choice after ready is taken without an approval only if it is the one
+        // the shared rule gives for the own version (the controller chooses by the same).
+        if inner.latch.ready {
+            let candidates: Vec<policy::release::Candidate> = inner
+                .latch
+                .releases
+                .iter()
+                .map(|t| policy::release::Candidate {
+                    set: &t.set,
+                    serial: t.serial,
+                    withdrawn: t.withdrawn,
+                    start: t.start.as_ref().map(|s| (s.min.as_str(), s.max.as_str())),
+                })
+                .collect();
+            if policy::release::choose(&candidates, env!("CARGO_PKG_VERSION")) != Some(&r.set) {
+                return Answer::deny(
+                    403,
+                    "release.not_approved",
+                    "the first choice after ready is only the release the list gives for this version",
+                );
+            }
         }
         if r.serial < current.serial
             || (r.serial == current.serial && !current.set.is_empty() && current.set != r.set)
@@ -994,6 +1029,10 @@ impl Proxy {
                         .iter()
                         .map(|(role, (n, d))| (role.clone(), format!("{n}@sha256:{d}")))
                         .collect(),
+                    start: Some(crate::store::StartDoc {
+                        min: r.start.0.clone(),
+                        max: r.start.1.clone(),
+                    }),
                 })
                 .collect();
         }
@@ -1207,6 +1246,7 @@ impl Proxy {
         };
         let mut inner = self.lock();
         let now = inner.approval_now((self.cfg.clock)());
+        let boot = (self.cfg.boot_clock)();
         let mut latch = inner.latch.clone();
         let taken = match &need {
             Need::Invite(p) => {
@@ -1220,7 +1260,7 @@ impl Proxy {
                     .filter(|(_, o)| {
                         o.tenant == p.tenant
                             && o.login == p.login
-                            && crate::admin::entry_live(&o.id, &o.at, now)
+                            && inner.approval_open(&o.id, &o.at, now, boot)
                     })
                     .min_by(|a, b| a.1.at.cmp(&b.1.at))
                     .map(|(i, _)| i);
@@ -1242,7 +1282,7 @@ impl Proxy {
                     .filter(|(_, o)| {
                         &o.file == file
                             && &o.sha256 == hex
-                            && crate::admin::entry_live(&o.id, &o.at, now)
+                            && inner.approval_open(&o.id, &o.at, now, boot)
                     })
                     .min_by(|a, b| a.1.at.cmp(&b.1.at))
                     .map(|(i, _)| i);

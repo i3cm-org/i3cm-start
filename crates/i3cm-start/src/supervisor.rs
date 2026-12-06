@@ -46,8 +46,6 @@ struct Slot {
     started: Option<Instant>,
     failures: u32,
     quick: u32,
-    /// Recent clean ends (exit 0), within [`CLEAN_WINDOW`].
-    clean_ends: Vec<Instant>,
     stopped: bool,
     reminded: Option<Instant>,
     next_start: Instant,
@@ -55,7 +53,6 @@ struct Slot {
 
 /// The pause before the next start after `failures` crashes in a row: 1 s, doubling, at
 /// most 60 s.
-// ASSUMPTION: a child that ran 60 s or longer counts as healthy again.
 pub fn backoff(failures: u32) -> Duration {
     match failures {
         0 => Duration::ZERO,
@@ -63,22 +60,14 @@ pub fn backoff(failures: u32) -> Duration {
     }
 }
 
-/// How long a child must run to reset its count of crashes.
-pub const HEALTHY_AFTER: Duration = Duration::from_secs(60);
-
-/// A run shorter than this counts as a failure at start.
+/// An end within this time after the start counts toward `child.crash_loop`, whatever the
+/// exit code (except exit 4); a longer run resets the count and the pause.
 pub const QUICK: Duration = Duration::from_secs(1);
-/// Failures at start in a row after which a child is reported as `child.crash_loop` and
-/// tried again only every [`SLOW_RETRY`].
-// ASSUMPTION: three; the code `child.crash_loop` is new. Only exit 4 stops a child for good.
+/// Ends within [`QUICK`] in a row after which a child is reported as `child.crash_loop` and
+/// tried again only every [`SLOW_RETRY`]. Only exit 4 stops a child for good.
 pub const MAX_QUICK: u32 = 3;
 /// Pause between tries of a child in `child.crash_loop`.
 pub const SLOW_RETRY: Duration = Duration::from_secs(60);
-/// Clean ends within this window that start a child again at once; the next one waits as
-/// after a crash.
-pub const CLEAN_WINDOW: Duration = Duration::from_secs(10);
-/// How many clean ends within [`CLEAN_WINDOW`] are started again at once.
-pub const MAX_CLEAN: usize = 2;
 /// How often a child stopped for good is reported again.
 pub const REMIND: Duration = Duration::from_secs(600);
 /// Exit code with which a child reports a case a person has to decide (not restarted).
@@ -105,7 +94,6 @@ impl Supervisor {
                     started: None,
                     failures: 0,
                     quick: 0,
-                    clean_ends: Vec::new(),
                     stopped: false,
                     reminded: None,
                     next_start: now,
@@ -203,28 +191,40 @@ impl Supervisor {
             ));
             return true;
         }
-        s.quick = if ran < QUICK { s.quick + 1 } else { 0 };
+        let code = match exit {
+            Exit::Code(c) => format!("exit {c}"),
+            Exit::Signal(n) => format!("signal {n}"),
+        };
+        if ran >= QUICK {
+            // A run of more than a second resets the count and the pause: an intended end
+            // (the controller never ends on purpose within its first 2 s) starts again at
+            // once, even after crashes before it.
+            s.quick = 0;
+            s.failures = 0;
+            if exit == Exit::Code(0) {
+                s.next_start = now;
+                (self.log)(format!(
+                    "notice child.ended {} (exit 0); started again at once",
+                    s.spec.name
+                ));
+                return true;
+            }
+        } else {
+            s.quick += 1;
+        }
         if s.quick >= MAX_QUICK {
             s.next_start = now + SLOW_RETRY;
             (self.log)(format!(
-                "notice child.crash_loop {} ended {} times right after its start ({exit:?}); \
-                 next try in {} s; next: read its last lines and fix the cause",
+                "notice child.crash_loop {} ended {} times within its first second (last: \
+                 {code}); next try in {} s; next: read its last lines and fix the cause",
                 s.spec.name,
                 s.quick,
                 SLOW_RETRY.as_secs()
             ));
             return true;
         }
-        // A clean end is no crash: the child starts again at once (the controller ends with
-        // 0 after its state was set aside). The third within 10 s waits as after a crash.
-        let clean = exit == Exit::Code(0);
-        if clean {
-            s.clean_ends
-                .retain(|t| now.duration_since(*t) < CLEAN_WINDOW);
-            s.clean_ends.push(now);
-        }
-        if clean && s.clean_ends.len() <= MAX_CLEAN {
-            s.failures = 0;
+        // A clean end starts again without a pause until the count reaches three.
+        if exit == Exit::Code(0) {
             s.next_start = now;
             (self.log)(format!(
                 "notice child.ended {} (exit 0); started again at once",
@@ -232,13 +232,12 @@ impl Supervisor {
             ));
             return true;
         }
-        if ran >= HEALTHY_AFTER {
-            s.failures = 0;
-        }
+        // ASSUMPTION: an end with another code waits as after a crash; after a run of more
+        // than a second the pause starts over at its first step (1 s).
         s.failures += 1;
         s.next_start = now + backoff(s.failures);
         (self.log)(format!(
-            "notice child.ended {} ({exit:?}); next start in {} s",
+            "notice child.ended {} ({code}); next start in {} s",
             s.spec.name,
             backoff(s.failures).as_secs()
         ));

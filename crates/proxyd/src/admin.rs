@@ -226,12 +226,14 @@ impl Proxy {
             Err(a) => return a,
         };
         let mut inner = self.lock();
-        // ASSUMPTION: an approval is written at the same moment it is measured against
-        // (the clock, or the highest time when the clock lags behind); otherwise a lagging
-        // clock would let it expire at once.
+        // An approval is written at the moment it is measured against (the clock, or the
+        // highest time when the clock lags behind), and marked with the monotonic clock.
         let now = inner.approval_now((self.cfg.clock)());
+        let boot = (self.cfg.boot_clock)();
         let mut latch = inner.latch.clone();
-        latch.invite_once.retain(|o| entry_live(&o.id, &o.at, now));
+        latch
+            .invite_once
+            .retain(|o| inner.approval_open(&o.id, &o.at, now, boot));
         if latch.invite_once.len() >= MAX_APPROVALS {
             return too_many();
         }
@@ -242,7 +244,10 @@ impl Proxy {
             at: format_time(now),
         });
         match self.persist(&mut inner, None, Some(latch), None) {
-            Ok(()) => Answer::json(200, json!({ "id": id })),
+            Ok(()) => {
+                inner.approval_marks.insert(id.clone(), boot);
+                Answer::json(200, json!({ "id": id }))
+            }
             Err(a) => a,
         }
     }
@@ -291,6 +296,7 @@ impl Proxy {
         };
         let mut inner = self.lock();
         let now = inner.approval_now((self.cfg.clock)());
+        let boot = (self.cfg.boot_clock)();
         let mut latch = inner.latch.clone();
         if !latch.development {
             return Answer::deny(403, "admin.not_development", "not a development instance");
@@ -309,7 +315,9 @@ impl Proxy {
         {
             return Answer::deny(403, "admin.reserved", "the name lies under a module prefix");
         }
-        latch.dev_packages.retain(|o| entry_live(&o.id, &o.at, now));
+        latch
+            .dev_packages
+            .retain(|o| inner.approval_open(&o.id, &o.at, now, boot));
         if latch.dev_packages.len() >= MAX_APPROVALS {
             return too_many();
         }
@@ -320,7 +328,10 @@ impl Proxy {
             at: format_time(now),
         });
         match self.persist(&mut inner, None, Some(latch), None) {
-            Ok(()) => Answer::json(200, json!({ "id": id })),
+            Ok(()) => {
+                inner.approval_marks.insert(id.clone(), boot);
+                Answer::json(200, json!({ "id": id }))
+            }
             Err(a) => a,
         }
     }
@@ -370,7 +381,7 @@ impl Proxy {
             ready: latch.ready,
             persons: latch.persons.clone(),
             host: latch.host.clone(),
-            release: latch.release.clone(),
+            release: Some(latch.release.clone()),
             previous_release: latch.previous_release.clone(),
         });
         latch.ready = false;
@@ -407,8 +418,10 @@ impl Proxy {
         latch.ready = r.ready;
         latch.persons = r.persons;
         latch.host = r.host;
-        latch.release = r.release;
-        latch.previous_release = r.previous_release;
+        if let Some(release) = r.release {
+            latch.release = release;
+            latch.previous_release = r.previous_release;
+        }
         latch.reset = None;
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;

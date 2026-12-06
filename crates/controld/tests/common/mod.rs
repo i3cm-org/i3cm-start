@@ -1371,6 +1371,7 @@ impl Fakes {
                     let ahead = proxy_ahead.clone();
                     Arc::new(move || now() + ahead.load(std::sync::atomic::Ordering::SeqCst))
                 },
+                boot_clock: std::sync::Arc::new(proxyd::boot_seconds),
                 highest_time_interval: Duration::from_secs(3600),
                 request_deadline: Duration::from_secs(10),
                 max_ctl_connections: 64,

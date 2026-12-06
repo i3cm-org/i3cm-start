@@ -134,6 +134,9 @@ pub struct Config {
     pub block_limit: Option<u32>,
     /// Clock, Unix seconds.
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// Monotonic clock that counts while the host sleeps (`CLOCK_BOOTTIME`), seconds; see
+    /// [`boot_seconds`].
+    pub boot_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Interval of writing `highestTime` (one hour).
     pub highest_time_interval: Duration,
     /// Time a client has for one request.
@@ -165,6 +168,9 @@ pub(crate) struct Inner {
     /// One-shot containers whose create took a one-time approval: container id and the time
     /// of the approval (in memory only; gone with a restart of the proxy).
     pub(crate) once_approved: BTreeMap<String, String>,
+    /// The monotonic time (`CLOCK_BOOTTIME`) of every open one-time approval, by its id;
+    /// in memory only, so after a restart of the proxy open approvals are expired.
+    pub(crate) approval_marks: BTreeMap<String, i64>,
     /// Memory holds a closed backup that latch.json does not yet (its write failed).
     pub(crate) latch_unwritten: bool,
     /// What the runtime said about the own container and its image, read once per process
@@ -203,7 +209,42 @@ pub struct Proxy {
     pub(crate) started: i64,
 }
 
+/// Seconds of `CLOCK_BOOTTIME`: monotonic, and it counts while the host sleeps.
+pub fn boot_seconds() -> i64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock: i32, tp: *mut Timespec) -> i32;
+    }
+    const CLOCK_BOOTTIME: i32 = 7;
+    let mut t = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid, writable timespec for the duration of the call.
+    let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &mut t) };
+    if rc == 0 {
+        t.tv_sec
+    } else {
+        // No such clock: no approval can be measured, so none is open.
+        i64::MIN
+    }
+}
+
 impl Inner {
+    /// Whether an approval is open by both measurements: its time against
+    /// `max(clock, highestTime)`, and its monotonic mark against `boot`.
+    pub(crate) fn approval_open(&self, id: &str, at: &str, now: i64, boot: i64) -> bool {
+        admin::entry_live(id, at, now)
+            && self
+                .approval_marks
+                .get(id)
+                .is_some_and(|m| boot != i64::MIN && boot >= *m && boot - *m < admin::APPROVAL_TTL)
+    }
+
     /// The moment approvals are written at and measured against: the clock, or the highest
     /// time seen when the clock lags behind it.
     pub(crate) fn approval_now(&self, clock: i64) -> i64 {
@@ -562,6 +603,7 @@ impl Proxy {
                 deployments: Vec::new(),
                 logs_taken: BTreeSet::new(),
                 once_approved: BTreeMap::new(),
+                approval_marks: BTreeMap::new(),
                 own_self: None,
                 latch_unwritten: false,
                 probe: None,
@@ -697,6 +739,7 @@ impl Proxy {
             .map(|c| (bounded(&c.module_prefix), c.name))
             .collect();
         let now = inner.approval_now((self.cfg.clock)());
+        let boot = (self.cfg.boot_clock)();
         let person = |p: &PersonDoc| Person {
             tenant: p.tenant.clone(),
             login: p.login.clone(),
@@ -746,7 +789,7 @@ impl Proxy {
             invite_once: l
                 .invite_once
                 .iter()
-                .filter(|o| admin::entry_live(&o.id, &o.at, now))
+                .filter(|o| inner.approval_open(&o.id, &o.at, now, boot))
                 .map(|o| Person {
                     tenant: o.tenant.clone(),
                     login: o.login.clone(),
@@ -806,7 +849,7 @@ impl Proxy {
             dev_packages: l
                 .dev_packages
                 .iter()
-                .filter(|d| admin::entry_live(&d.id, &d.at, now))
+                .filter(|d| inner.approval_open(&d.id, &d.at, now, boot))
                 .map(|d| DevPackage {
                     file: d.file.clone(),
                     sha256: d.sha256.clone(),
@@ -879,6 +922,11 @@ impl Proxy {
         }
         if let Some(mut l) = latch {
             l.sha256 = store::checksum(&l).unwrap_or_default();
+            // The mark of an approval goes with the approval.
+            inner.approval_marks.retain(|id, _| {
+                l.invite_once.iter().any(|o| &o.id == id)
+                    || l.dev_packages.iter().any(|d| &d.id == id)
+            });
             inner.latch = l;
         }
         if let Some(mut p) = pulled {

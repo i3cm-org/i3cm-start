@@ -100,7 +100,7 @@ fn pid1_behaviour() {
         sup.reap(Instant::now());
     }
     assert!(sup.pid_of("controld").is_none());
-    assert!(log.lock().unwrap().iter().any(|l| l.contains("Code(7)")));
+    assert!(log.lock().unwrap().iter().any(|l| l.contains("exit 7")));
     sup.start_due(Instant::now());
     assert!(
         sup.pid_of("controld").is_none(),
@@ -169,7 +169,7 @@ fn pid1_behaviour() {
         .lock()
         .unwrap()
         .iter()
-        .any(|l| l.contains("child.crash_loop")));
+        .any(|l| l.contains("child.crash_loop") && l.contains("last: exit 1")));
     // Within the minute nothing starts; after it, the next try.
     sup.start_due(t);
     assert!(sup.pid_of("loop").is_none());
@@ -222,19 +222,17 @@ fn pid1_behaviour() {
         sup.pid_of("clean").is_some(),
         "started again without a pause"
     );
-    // The second clean end within 10 s starts it again at once, the third waits as after a
-    // crash.
+    // Every clean end after more than a second starts it again at once, however many come
+    // in a row (no second limit for clean ends).
     let mut now = later;
-    for (n, at_once) in [(2, true), (3, false)] {
+    for n in 2..=4 {
         let pid = sup.pid_of("clean").unwrap();
         let e = reap_until(pid as u32, Duration::from_secs(5)).unwrap();
-        now += Duration::from_secs(3);
+        now += Duration::from_secs(2);
         sup.ended(pid, e, now);
         sup.start_due(now);
-        assert_eq!(sup.pid_of("clean").is_some(), at_once, "clean end {n}");
+        assert!(sup.pid_of("clean").is_some(), "clean end {n}");
     }
-    sup.start_due(now + Duration::from_secs(2));
-    assert!(sup.pid_of("clean").is_some(), "started after the pause");
     let log = log.lock().unwrap();
     assert!(log
         .iter()

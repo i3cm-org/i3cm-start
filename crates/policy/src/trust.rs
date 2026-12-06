@@ -67,6 +67,8 @@ pub struct ReleaseInfo {
     pub features: Vec<String>,
     /// Withdrawn.
     pub withdrawn: bool,
+    /// `start.min` and `start.max`.
+    pub start: (String, String),
     /// The image per role: canonical name and digest (64 hex digits), from the image targets
     /// of the same state.
     pub images: BTreeMap<String, (String, String)>,
@@ -390,6 +392,7 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                     serial: r.serial,
                     features: r.kernel.features.clone(),
                     withdrawn: r.withdrawn,
+                    start: (r.start.min.clone(), r.start.max.clone()),
                     images,
                 });
             }

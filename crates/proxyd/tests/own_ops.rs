@@ -555,4 +555,69 @@ fn the_choice_of_a_release_before_and_after_ready() {
     let l = r.proxy.latch();
     assert_eq!((l.release.set.as_str(), l.release.serial), ("2026.10", 6));
     assert!(l.previous_release.is_none());
+    // dropPrevious with the existing choice is decided at the state: raised, withdrawn or
+    // struck by the list, the answer is 200 with the choice.
+    for (n, rels, withdrawn) in [
+        (5, &[("2026.10", 8), ("2026.11", 9)][..], false),
+        (6, &[("2026.10", 8), ("2026.11", 9)][..], true),
+        (7, &[("2026.11", 9)][..], false),
+    ] {
+        update(n, rels, &|v| {
+            if v["set"] == "2026.10" {
+                v["withdrawn"] = json!(withdrawn);
+            }
+        });
+        let (s, b) = choose(r#"{"set":"2026.10","dropPrevious":true}"#);
+        assert_eq!(s, 200, "{n}: {b}");
+        assert_eq!(
+            (b["set"].as_str(), b["serial"].as_u64()),
+            (Some("2026.10"), Some(6))
+        );
+    }
+}
+
+#[test]
+fn the_first_choice_after_ready_is_only_the_release_for_the_own_version() {
+    let e = env("release-first");
+    let r = e.start();
+    let mut files = org_files_for_releases();
+    for (set, serial, min, max) in [
+        ("2026.10", 4, "0.1.0", "0.9.0"),
+        // The highest serial does not admit this version.
+        ("2026.12", 9, "9.0.0", "9.9.9"),
+    ] {
+        let mut v: Value = serde_json::from_slice(&release_file(set, serial, &[], false)).unwrap();
+        v["start"] = json!({"min": min, "max": max});
+        files.insert(
+            format!("releases/{set}.json"),
+            serde_json::to_vec(&v).unwrap(),
+        );
+    }
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/trust-update",
+        &org_update(1, &files),
+    );
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        send(&r.controller_socket, "POST", "/i3cm/ready", b"").0,
+        200
+    );
+    let choose = |set: &str| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            format!(r#"{{"set":"{set}"}}"#).as_bytes(),
+        )
+    };
+    let (s, b) = choose("2026.12");
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("release.not_approved")),
+        "{b}"
+    );
+    let (s, b) = choose("2026.10");
+    assert_eq!(s, 200, "{b}");
 }

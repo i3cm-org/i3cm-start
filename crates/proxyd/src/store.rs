@@ -244,9 +244,10 @@ pub struct ResetDoc {
     pub persons: Vec<PersonDoc>,
     /// `host` before.
     pub host: String,
-    /// `release` before.
-    #[serde(default)]
-    pub release: ReleaseDoc,
+    /// `release` before; missing in a snapshot of an earlier build, which then leaves the
+    /// choice as it is at `reset-abort` (and `previousRelease` too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseDoc>,
     /// `previousRelease` before.
     #[serde(default, rename = "previousRelease")]
     pub previous_release: Option<ReleaseDoc>,
@@ -282,6 +283,20 @@ pub struct ReleaseTableDoc {
     /// The image per role: `<name>@sha256:<hex>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub images: BTreeMap<String, String>,
+    /// `start.min` and `start.max` (missing in a table of an earlier build: matches no
+    /// version until the next trust update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartDoc>,
+}
+
+/// The versions of i3cm-start a release admits, both included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartDoc {
+    /// Lowest version.
+    pub min: String,
+    /// Highest version.
+    pub max: String,
 }
 
 /// One list in `trust.json`.
@@ -482,6 +497,16 @@ pub fn format_time(t: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_snapshot_of_an_earlier_build_names_no_release() {
+        let old: super::ResetDoc = serde_json::from_str(
+            r#"{"id":"abcdef12abcdef12abcdef12abcdef12","at":"2026-12-01T00:00:00Z",
+                "ready":true,"persons":[],"host":"h"}"#,
+        )
+        .unwrap();
+        assert!(old.release.is_none() && old.previous_release.is_none());
+    }
+
     use super::*;
 
     #[test]

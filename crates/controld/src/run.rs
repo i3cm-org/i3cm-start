@@ -124,21 +124,24 @@ fn tuf_stop(e: tuf::Error) -> Stop {
 
 /// Whether version `v` lies within `min ..= max`.
 pub fn version_in(v: &str, min: &str, max: &str) -> bool {
-    let p = |s: &str| {
-        let mut x = crate::runtime::version_parts(s);
-        x.resize(3, 0);
-        x
-    };
-    p(min) <= p(v) && p(v) <= p(max)
+    policy::release::admits(min, max, v)
 }
 
 /// The release S1 chooses: the highest `serial` that is not withdrawn and whose
 /// `start.min <= version <= start.max`.
 pub fn choose_release(view: &TrustedView, version: &str) -> Option<ReleaseTarget> {
-    valid_releases(view)
-        .into_iter()
-        .filter(|r| !r.withdrawn && version_in(version, &r.start.min, &r.start.max))
-        .max_by_key(|r| r.serial)
+    let all = valid_releases(view);
+    let candidates: Vec<policy::release::Candidate> = all
+        .iter()
+        .map(|r| policy::release::Candidate {
+            set: &r.set,
+            serial: r.serial,
+            withdrawn: r.withdrawn,
+            start: Some((r.start.min.as_str(), r.start.max.as_str())),
+        })
+        .collect();
+    let set = policy::release::choose(&candidates, version)?.to_string();
+    all.into_iter().find(|r| r.set == set)
 }
 
 /// The releases of a verified state whose references hold (a release that names a missing,
@@ -1040,6 +1043,22 @@ impl Ctl {
             y.release = Some(choice.set.clone());
             y.write(&paths.ctl_file("start.yaml"))?;
             self.yaml = Some(y);
+        }
+        // The controller forms release.newer itself from the comparison with the list.
+        if let Some(listed) =
+            release_by_set(&view, &choice.set).filter(|r| !r.withdrawn && r.serial > choice.serial)
+        {
+            let key = format!("{} {}", listed.set, listed.serial);
+            if self.release_newer.as_deref() != Some(key.as_str()) {
+                self.cfg.out.notice(
+                    "release.newer",
+                    &format!(
+                        "the list names the release {} serial {}; it is taken only with the approval of a person",
+                        listed.set, listed.serial
+                    ),
+                );
+                self.release_newer = Some(key);
+            }
         }
         // The list's own copy of the chosen release, only when it is the very one the proxy
         // holds (same set and serial): packages and versions for display come from it.
@@ -2202,7 +2221,8 @@ mod tests {
     #[test]
     fn helpers() {
         assert!(version_in("0.1.0", "0.1.0", "0.9.0"));
-        assert!(version_in("0.9", "0.1.0", "0.9.0"));
+        assert!(version_in("0.1.0-rc1", "0.1.0-rc1", "0.9.0"));
+        assert!(!version_in("0.1.0-rc1", "0.1.0", "0.9.0"));
         assert!(!version_in("1.0.0", "0.1.0", "0.9.0"));
         assert_eq!(
             token_from_init(b"{\n  \"tenant\": \"dev\",\n  \"token\": \"abc.def\"\n}\n").as_deref(),

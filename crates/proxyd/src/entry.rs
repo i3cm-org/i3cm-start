@@ -72,6 +72,7 @@ pub fn run(path: &str) -> ! {
         own_container: own,
         socket_mount: s.runtime_socket.to_string_lossy().into_owned(),
         block_limit: None,
+        boot_clock: Arc::new(crate::boot_seconds),
         clock: Arc::new(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

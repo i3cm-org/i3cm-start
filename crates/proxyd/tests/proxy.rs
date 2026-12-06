@@ -1499,3 +1499,48 @@ fn one_time_approvals_have_an_id_a_limit_and_an_expiry() {
         403
     );
 }
+
+#[test]
+fn approvals_expire_by_the_monotonic_clock_as_well_and_with_a_restart() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let e = env("approvals-boot");
+    let boot = Arc::new(AtomicI64::new(1_000));
+    let config = || {
+        let mut cfg = e.config(true);
+        let b = boot.clone();
+        cfg.boot_clock = Arc::new(move || b.load(Ordering::SeqCst));
+        cfg
+    };
+    let r = proxyd::start(config()).unwrap();
+    let invite = br#"{"tenant":"main","login":"eve"}"#;
+    for _ in 0..8 {
+        assert_eq!(
+            send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+            200
+        );
+    }
+    let (s, v) = send(&r.admin_socket, "POST", "/admin/invite", invite);
+    assert_eq!((s, v["code"].as_str()), (403, Some("admin.too_many")));
+    // The wall clock stands (behind the highest time, say), the monotonic one runs on:
+    // after 10 minutes they are gone.
+    boot.store(1_600, Ordering::SeqCst);
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+        200
+    );
+    assert_eq!(r.proxy.latch().invite_once.len(), 1);
+    // After a restart of the proxy open approvals are expired.
+    for _ in 0..7 {
+        assert_eq!(
+            send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+            200
+        );
+    }
+    drop(r);
+    let r = proxyd::start(config()).unwrap();
+    assert_eq!(
+        send(&r.admin_socket, "POST", "/admin/invite", invite).0,
+        200
+    );
+    assert_eq!(r.proxy.latch().invite_once.len(), 1);
+}
