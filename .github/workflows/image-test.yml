@@ -94,7 +94,7 @@ jobs:
           a=$(podman image inspect --format '{{.Id}}' localhost/i3cm-start:test1)
           b=$(podman image inspect --format '{{.Id}}' localhost/i3cm-start:test2)
           echo "$a $b"
-          [ "$a" = "$b" ] || echo "::warning::the two builds differ ($a, $b)"
+          [ "$a" = "$b" ] || { echo "the two builds differ ($a, $b)" >&2; exit 1; }
       - name: A bypass of the anchor check stops the build
         run: |
           set -eu
