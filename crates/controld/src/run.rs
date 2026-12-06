@@ -190,12 +190,19 @@ pub fn link_from_invite(out: &[u8]) -> Option<String> {
 
 /// File name of the invitation link of a tenant and login below `ctl/secrets/`.
 pub fn invite_file(tenant: &str, login: &str) -> Result<FileName, Stop> {
-    FileName::new(format!("invite-{tenant}-{login}.txt"))
+    let (t, l) = (
+        crate::names::person_part(tenant)?,
+        crate::names::person_part(login)?,
+    );
+    FileName::new(format!("invite-{t}-{l}.txt"))
 }
 
 /// File name of the start token of a tenant below `ctl/secrets/`.
 pub fn bootstrap_file(tenant: &str) -> Result<FileName, Stop> {
-    FileName::new(format!("bootstrap-{tenant}.token"))
+    FileName::new(format!(
+        "bootstrap-{}.token",
+        crate::names::person_part(tenant)?
+    ))
 }
 
 impl Ctl {

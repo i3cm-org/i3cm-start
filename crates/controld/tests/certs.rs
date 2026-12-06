@@ -507,6 +507,14 @@ fn another_account_is_invited_after_a_one_time_approval() {
     assert!(a.data["previousValidUntil"].is_string(), "{a:?}");
     assert!(a.text.contains("at the latest until"), "{}", a.text);
     // Names that are not simple are refused before anything is approved.
+    let long = "b".repeat(57);
+    for name in ["Bob!", long.as_str(), "../x"] {
+        let mut bad = bob();
+        bad.positional = vec![name.into()];
+        let a = controld::hostcmd::run(&h, &bad);
+        assert_eq!(a.code, 2, "{name}: {a:?}");
+        assert_eq!(shared.handle(bad).code, 2, "{name}");
+    }
     let mut bad = bob();
     bad.positional = vec!["Bob!".into()];
     let a = controld::hostcmd::run(&h, &bad);

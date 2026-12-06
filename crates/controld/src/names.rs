@@ -96,6 +96,26 @@ impl fmt::Display for FileName {
     }
 }
 
+/// Longest tenant or login that goes into a file name (`invite-<tenant>-<login>.txt` stays
+/// below 128 bytes).
+pub const MAX_PERSON_PART: usize = 56;
+
+/// A tenant or login for a file name: a plain file name of at most 56 bytes.
+pub fn person_part(s: &str) -> Result<&str, Stop> {
+    if s.len() <= MAX_PERSON_PART && is_file_name(s) {
+        Ok(s)
+    } else {
+        Err(Stop::failed_with(
+            "call.invalid",
+            format!(
+                "{:?} is not a tenant or login of at most {MAX_PERSON_PART} bytes",
+                printable(s)
+            ),
+            EXIT_USAGE,
+        ))
+    }
+}
+
 /// A value for a message: control characters replaced, at most 64 characters.
 fn printable(s: &str) -> String {
     s.chars()
@@ -132,6 +152,9 @@ mod tests {
             assert!(ShortName::new(bad).is_err(), "{bad:?}");
         }
         assert!(ShortName::new("acme").is_ok());
+        assert!(person_part(&"a".repeat(56)).is_ok());
+        assert!(person_part(&"a".repeat(57)).is_err());
+        assert!(person_part("../x").is_err());
         assert!(ShortName::new("abcdefghijkl").is_ok());
     }
 }

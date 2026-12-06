@@ -431,6 +431,17 @@ fn reserved_by(name: &str, prefix: &str) -> bool {
 /// "ready for approval" after all its checks, the exec side approves the pair of the
 /// person's call once and the controller is called again (commit).
 fn invite(host: &dyn Host, req: &CommandRequest) -> Answer {
+    // Tenant and login go into a file name: their form is checked before anything is sent.
+    for part in req
+        .positional
+        .first()
+        .into_iter()
+        .chain(req.options.get("--tenant").into_iter().flatten())
+    {
+        if let Err(e) = crate::names::person_part(part) {
+            return Answer::from_stop(&e);
+        }
+    }
     let a = host.controller(&req.at_step("prepare", &[]));
     if a.id.as_deref() != Some("invite.not_allowed") || a.data["approvable"] != true {
         return a;
