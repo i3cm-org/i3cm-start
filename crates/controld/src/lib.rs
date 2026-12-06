@@ -16,6 +16,7 @@ pub(crate) mod testutil;
 
 pub mod config;
 pub mod kernel;
+pub mod operator;
 pub mod run;
 
 use config::Config;
