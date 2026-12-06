@@ -1422,6 +1422,30 @@ impl Ctl {
         }
     }
 
+    /// Whether S1 and S2 of this process are through (the choice and its images known);
+    /// otherwise exit 3 with the code the start waits with.
+    pub fn images_ready(&self) -> Result<(), Stop> {
+        let Some(choice) = &self.choice else {
+            // ASSUMPTION: without the choice of this process the code is start.no_release,
+            // the case S1 waits with when the proxy holds no choice.
+            return Err(Stop::waiting(
+                "start.no_release",
+                "the list and the choice of the release are not taken in this process yet",
+                "wait for the start (i3cm-start status), then repeat",
+            ));
+        };
+        let i = &self.images;
+        let ui_missing = !choice.has("ui-in-kernel") && i.ui.as_deref().unwrap_or("").is_empty();
+        if i.db.is_empty() || i.kernel.is_empty() || i.drone.is_empty() || ui_missing {
+            return Err(Stop::waiting(
+                "image.not_available",
+                "the images of the chosen release are not all present yet (stage Images waits)",
+                "load the missing image with the runtime (see the waiting line), then repeat",
+            ));
+        }
+        Ok(())
+    }
+
     /// The checks before `repair` stops or deletes anything, for every name: the image of
     /// the present container is named by the choice or the previous choice; the image of
     /// the new one is present on the host; the proxy would admit the create
@@ -1511,6 +1535,9 @@ impl Ctl {
     /// When the runtime refuses the create of a container already deleted, `op.json`
     /// stays open and the call ends with exit 1 `repair.incomplete`.
     pub fn repair_members(&mut self, names: &[String]) -> Result<(), Stop> {
+        // Nothing is rendered before S1 and S2 of this process took the choice and its
+        // images: a member rendered with an empty image would look like drift.
+        self.images_ready()?;
         let op_path = self.cfg.paths.ctl_file("op.json");
         let open = Operation::read(&op_path)?.filter(|o| o.op == "repair");
         let continuing = open.is_some();

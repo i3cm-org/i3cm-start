@@ -1420,3 +1420,82 @@ fn x26_15_repair_replaces_database_kernel_and_ui_without_role_exists() {
     }
     assert!(!f.lines().iter().any(|l| l.contains("role.exists")));
 }
+
+#[test]
+fn repair_before_the_images_are_taken_renders_nothing() {
+    let mut f = Fakes::with_real_proxy("repair-early");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    drop(c);
+    spoil_kernel(&f);
+    let before = f.w().container("i3cm-basis-kernel").unwrap().id.clone();
+    // A process that has not taken the list yet.
+    let s = shared_of(&f, Ctl::new(f.config()));
+    let a = s.handle(confirm("repair"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("start.no_release")),
+        "{a:?}"
+    );
+    drop(s);
+    // A process whose stage Images waits: the list no longer names the kernel image, the
+    // host lost it and the registry has it no more.
+    f.repo.files.remove(&format!("images/{BASE}/0.11.3.json"));
+    raise_serial(&mut f, 4);
+    f.repo.publish(2);
+    f.w()
+        .images
+        .remove(&format!("{BASE}@sha256:{}", digest(0x22)));
+    f.w().pull_fails = true;
+    let mut c = Ctl::new(f.config());
+    assert_eq!(c.run().unwrap_err().code(), "image.not_available");
+    let s = shared_of(&f, c);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("image.not_available")),
+        "{a:?}"
+    );
+    assert_eq!(
+        f.w().container("i3cm-basis-kernel").map(|c| c.id.clone()),
+        Some(before)
+    );
+    assert!(!f.ctl("op.json").exists());
+}
+
+#[test]
+fn a_second_repair_continues_the_open_one_without_widening_it() {
+    let f = Fakes::with_real_proxy("repair-keep-names");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let s = shared_of(&f, c);
+    spoil_kernel(&f);
+    f.w().fail_create.insert("i3cm-basis-kernel".into());
+    assert_eq!(s.handle(confirm("repair")).code, 1);
+    // Meanwhile the database drifts as well; the next call finishes the open repair only.
+    {
+        let mut w = f.w();
+        let k = w
+            .view
+            .containers
+            .iter_mut()
+            .find(|c| c.name == "i3cm-basis-db")
+            .unwrap();
+        k.labels.insert("i3cm.spec".into(), "0".repeat(64));
+    }
+    let db = f.w().container("i3cm-basis-db").unwrap().id.clone();
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        a.data["containers"],
+        serde_json::json!(["i3cm-basis-kernel"])
+    );
+    assert_eq!(
+        f.w().container("i3cm-basis-db").map(|c| c.id.clone()),
+        Some(db)
+    );
+    // The next call takes the remaining drift.
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["containers"], serde_json::json!(["i3cm-basis-db"]));
+}

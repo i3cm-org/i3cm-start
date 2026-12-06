@@ -1697,6 +1697,8 @@ pub fn drifting(c: &Ctl) -> Result<Vec<(Member, String, String)>, Stop> {
 /// under the operation `repair` in `op.json`. An open `repair` (a step failed, or the
 /// controller ended in it) is continued by the same command, also when no drift is left.
 pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    // Before S1 and S2 of this process nothing is rendered: exit 3 with the waiting code.
+    c.images_ready()?;
     // With --confirm an open restart of the kernel is finished before anything else.
     if req.has("--confirm") && c.continue_kernel_restart()? {
         c.cfg.out.notice(
@@ -1726,10 +1728,12 @@ pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         .as_ref()
         .map(crate::run::repair_names)
         .unwrap_or_default();
-    if !names.is_empty() {
+    // An open repair keeps its names: a second call continues it and does not widen it.
+    let continuing = !names.is_empty();
+    if continuing {
         text.push_str(&format!("open repair of {}\n", names.join(", ")));
     }
-    for (m, _, _) in &drift {
+    for (m, _, _) in drift.iter().filter(|_| !continuing) {
         let n = m.name(&prefix);
         if !names.contains(&n) {
             names.push(n);
