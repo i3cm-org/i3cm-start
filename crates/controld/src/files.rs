@@ -146,10 +146,63 @@ pub fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+/// Reads a file of `ctl/incoming/`, at most `max` bytes: only a regular file, never a link,
+/// a FIFO or a device, and without hanging in `open` (checked before with `lstat`, opened
+/// without following a link and without blocking, confirmed after with `fstat`).
+pub fn read_regular(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let before = std::fs::symlink_metadata(path)?;
+    if !before.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() || md.ino() != before.ino() || md.dev() != before.dev() {
+        return Err(std::io::Error::other(
+            "not the regular file that was checked",
+        ));
+    }
+    if md.len() > max {
+        return Err(std::io::Error::other(format!("larger than {max} bytes")));
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, max + 1), &mut out)?;
+    if out.len() as u64 > max {
+        return Err(std::io::Error::other(format!("larger than {max} bytes")));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn only_regular_files_are_read_and_never_a_fifo() {
+        let dir = std::env::temp_dir().join(format!("controld-regular-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"abc").unwrap();
+        assert_eq!(read_regular(&dir.join("a"), 3).unwrap(), b"abc");
+        assert!(read_regular(&dir.join("a"), 2).is_err());
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("l")).unwrap();
+        assert!(read_regular(&dir.join("l"), 10).is_err());
+        let c = std::ffi::CString::new(dir.join("f").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo with a valid, NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = dir.join("f");
+        std::thread::spawn(move || {
+            let _ = tx.send(read_regular(&p, 10).is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+        assert!(read_regular(&dir, 10).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[derive(Deserialize, Debug)]
     #[serde(deny_unknown_fields)]

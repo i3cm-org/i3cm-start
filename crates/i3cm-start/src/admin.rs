@@ -213,26 +213,10 @@ pub fn feed_limited(input: &mut dyn Read, out: &mut dyn Write, max: u64) -> Resu
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reads a file of `ctl/incoming/` without following a link, at most `max` bytes.
+/// Reads a file of `ctl/incoming/`, at most `max` bytes: only a regular file, never a link,
+/// a FIFO or a device, and without hanging in `open`.
 pub fn read_limited(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let md = f.metadata()?;
-    if !md.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    if md.len() > max {
-        return Err(std::io::Error::other(format!("larger than {max} bytes")));
-    }
-    let mut out = Vec::new();
-    f.take(max + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > max {
-        return Err(std::io::Error::other(format!("larger than {max} bytes")));
-    }
-    Ok(out)
+    controld::files::read_regular(path, max)
 }
 
 /// A file name in `ctl/incoming/` for a hint like `root.json`.
@@ -414,6 +398,24 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("a.json"), dir.join("link.json")).unwrap();
         assert!(read_limited(&dir.join("link.json"), 10).is_err());
         assert!(read_limited(&dir, 10).is_err());
+        // A FIFO under the name is refused at once, without waiting for a writer.
+        let fifo = dir.join("fifo.json");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo with a valid, NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_limited(&p, 10).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "a FIFO must be refused without hanging"
+        );
+        // A link to a FIFO as well.
+        std::os::unix::fs::symlink(&fifo, dir.join("fifo-link.json")).unwrap();
+        assert!(read_limited(&dir.join("fifo-link.json"), 10).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

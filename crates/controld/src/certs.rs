@@ -461,7 +461,11 @@ pub fn take_incoming(paths: &crate::config::Paths, name: &str, max: u64) -> Resu
             EXIT_USAGE,
         ));
     }
-    let b = std::fs::read(&path).map_err(|e| files::write_failed(&path, e))?;
+    // Opened without following a link and without blocking; only the file checked above.
+    let b = files::read_regular(&path, max).map_err(|e| {
+        let _ = std::fs::remove_file(&path);
+        Stop::failed_with("call.invalid", format!("{name}: {e}"), EXIT_USAGE)
+    })?;
     let _ = std::fs::remove_file(&path);
     Ok(b)
 }
