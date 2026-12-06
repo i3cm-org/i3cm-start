@@ -865,23 +865,14 @@ fn calls_whose_body_arrives_after_the_begin_of_a_reset_are_refused() {
 
 #[test]
 fn a_waiting_reset_turns_new_changing_calls_away_and_the_admin_socket_keeps_the_window() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let slow = Arc::new(AtomicBool::new(false));
-    let s2 = slow.clone();
-    let handler: Handler = Arc::new(move |r: &Recorded| {
-        if r.method == "GET" && r.path() == "/v1.44/containers/json" && s2.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1500));
-        }
-        None
-    });
+    let (hold, handler) = Hold::new();
     let e = env_with("gate-wait", Some(handler));
     let r = e.start();
     let sock = r.controller_socket.clone();
     let admin = r.admin_socket.clone();
-    slow.store(true, Ordering::SeqCst);
-    // A changing call holds the gate while the runtime is slow.
+    // A changing call holds the gate while the runtime is held.
     let s1 = sock.clone();
-    let first = std::thread::spawn(move || {
+    let first = hold.hold(move || {
         send(
             &s1,
             "POST",
@@ -889,7 +880,6 @@ fn a_waiting_reset_turns_new_changing_calls_away_and_the_admin_socket_keeps_the_
             br#"{"Image":"x"}"#,
         )
     });
-    std::thread::sleep(Duration::from_millis(300));
     // R2 waits for the gate ...
     let a2 = admin.clone();
     let reset = std::thread::spawn(move || {
@@ -900,11 +890,18 @@ fn a_waiting_reset_turns_new_changing_calls_away_and_the_admin_socket_keeps_the_
             br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
         )
     });
-    std::thread::sleep(Duration::from_millis(300));
-    // ... and a new changing call is turned away at once, at either socket.
+    // ... and as soon as it waits, a new changing call is turned away at once, at either
+    // socket.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (s, v) = send(&sock, "POST", "/i3cm/host", br#"{"host":"h1"}"#);
+        if (s, v["code"].as_str()) == (409, Some("reset.busy")) {
+            break;
+        }
+        assert!(Instant::now() < until, "R2 never waited: {s} {v}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let t = Instant::now();
-    let (s, v) = send(&sock, "POST", "/i3cm/host", br#"{"host":"h1"}"#);
-    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
     let (s, v) = send(
         &admin,
         "POST",
@@ -913,7 +910,7 @@ fn a_waiting_reset_turns_new_changing_calls_away_and_the_admin_socket_keeps_the_
     );
     assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
     assert!(t.elapsed() < Duration::from_millis(1000));
-    slow.store(false, Ordering::SeqCst);
+    hold.let_go();
     first.join().unwrap();
     assert_eq!(reset.join().unwrap().0, 200);
     // In the window the admin socket takes only the calls of the reset.
@@ -971,4 +968,188 @@ fn an_admin_invite_begun_before_a_reset_is_refused_after_it() {
         "{v}"
     );
     assert!(r.proxy.latch().invite_once.is_empty());
+}
+
+/// A fake runtime whose container list waits, once switched on, until the test lets it go;
+/// `entered` tells the test that a call reached it (and so holds the gate).
+struct Hold {
+    on: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Hold {
+    fn new() -> (Hold, Handler) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let h = Hold {
+            on: Arc::new(AtomicBool::new(false)),
+            entered: Arc::new(AtomicBool::new(false)),
+            release: Arc::new(AtomicBool::new(false)),
+        };
+        let (on, entered, release) = (h.on.clone(), h.entered.clone(), h.release.clone());
+        let handler: Handler = Arc::new(move |r: &Recorded| {
+            if r.method == "GET"
+                && r.path() == "/v1.44/containers/json"
+                && on.load(Ordering::SeqCst)
+            {
+                entered.store(true, Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(20);
+                while !release.load(Ordering::SeqCst) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            None
+        });
+        (h, handler)
+    }
+
+    /// Switches the hold on and starts `call` in a thread; returns once it holds the gate.
+    fn hold<T: Send + 'static>(
+        &self,
+        call: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        use std::sync::atomic::Ordering;
+        self.entered.store(false, Ordering::SeqCst);
+        self.release.store(false, Ordering::SeqCst);
+        self.on.store(true, Ordering::SeqCst);
+        let t = std::thread::spawn(call);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !self.entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "the call never reached the runtime");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        t
+    }
+
+    fn let_go(&self) {
+        use std::sync::atomic::Ordering;
+        self.on.store(false, Ordering::SeqCst);
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn the_wait_for_the_gate_ends_in_reset_busy_for_each_writer() {
+    let (hold, handler) = Hold::new();
+    let e = env_with("gate-expiry", Some(handler));
+    let mut cfg = e.config(true);
+    cfg.gate_wait = Duration::from_millis(300);
+    let r = proxyd::start(cfg).unwrap();
+    let (sock, admin) = (r.controller_socket.clone(), r.admin_socket.clone());
+    let id = br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#;
+    let busy = |path: &str| {
+        let t = Instant::now();
+        let (s, v) = send(&admin, "POST", path, id);
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (409, Some("reset.busy")),
+            "{path}: {v}"
+        );
+        assert!(t.elapsed() >= Duration::from_millis(300), "{path}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{path}");
+    };
+    // R2 against a changing call under way: refused after the wait, nothing recorded.
+    let s1 = sock.clone();
+    let holder = hold.hold(move || {
+        send(
+            &s1,
+            "POST",
+            "/v1.44/containers/create?name=i3cm-basis-kernel",
+            br#"{"Image":"x"}"#,
+        )
+    });
+    busy("/admin/reset-state");
+    assert!(r.proxy.latch().reset.is_none());
+    hold.let_go();
+    holder.join().unwrap();
+    assert_eq!(send(&admin, "POST", "/admin/reset-state", id).0, 200);
+    // In the window a stop holds the gate; reset-abort and reset-done wait and give up.
+    for path in ["/admin/reset-abort", "/admin/reset-done"] {
+        let s2 = sock.clone();
+        let holder = hold.hold(move || send(&s2, "POST", "/v1.44/containers/abc/stop", b""));
+        busy(path);
+        assert!(r.proxy.latch().reset.is_some(), "{path}");
+        hold.let_go();
+        holder.join().unwrap();
+    }
+    assert_eq!(send(&admin, "POST", "/admin/reset-abort", id).0, 200);
+    assert!(r.proxy.latch().reset.is_none());
+}
+
+#[test]
+fn the_data_volumes_are_read_within_their_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let slow = Arc::new(AtomicBool::new(false));
+    let s2 = slow.clone();
+    let handler: Handler = Arc::new(move |r: &Recorded| {
+        if r.method == "GET" && r.path() == "/v1.44/volumes" && s2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        None
+    });
+    let e = env_with("gate-volumes", Some(handler));
+    let mut cfg = e.config(true);
+    cfg.gate_runtime_deadline = Duration::from_millis(200);
+    let r = proxyd::start(cfg).unwrap();
+    slow.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let (s, v) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/reset-state",
+        br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
+    );
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (502, Some("runtime.unavailable")),
+        "{v}"
+    );
+    assert!(t.elapsed() < Duration::from_millis(700));
+    assert!(r.proxy.latch().reset.is_none());
+    slow.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn an_answer_nobody_takes_is_dropped_after_its_deadline() {
+    let e = env("answer-deadline");
+    // A long list of containers of the instance: more than the socket buffers hold.
+    let many: Vec<Value> = (0..300)
+        .map(|i| {
+            json!({"Id": format!("{i:064x}"), "Names": [format!("/i3cm-x-{i}")],
+                   "State": "running",
+                   "Labels": {"i3cm.instance": "i3cm", "i3cm.note": "x".repeat(8 * 1024)}})
+        })
+        .collect();
+    *e.runtime.containers.lock().unwrap() = Value::Array(many);
+    let mut cfg = e.config(true);
+    cfg.answer_timeout = Duration::from_millis(200);
+    let r = proxyd::start(cfg).unwrap();
+    let mut s = UnixStream::connect(&r.controller_socket).unwrap();
+    write!(
+        s,
+        "GET /v1.44/containers/json?all=1 HTTP/1.1\r\nHost: x\r\n\r\n"
+    )
+    .unwrap();
+    // Nobody reads for a while: the proxy gives up the write and closes.
+    std::thread::sleep(Duration::from_millis(1500));
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut got = Vec::new();
+    let _ = s.read_to_end(&mut got);
+    let text = String::from_utf8_lossy(&got);
+    let length: usize = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Content-Length: ")
+                .or(l.strip_prefix("content-length: "))
+        })
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(usize::MAX);
+    let body = got
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| got.len() - p - 4)
+        .unwrap_or(0);
+    assert!(body < length, "the whole answer of {length} bytes arrived");
+    // The proxy serves the next caller.
+    assert_eq!(send(&r.controller_socket, "GET", "/i3cm/trust", b"").0, 200);
 }

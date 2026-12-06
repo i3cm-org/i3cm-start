@@ -2,7 +2,7 @@
 
 use crate::http::{error_body, read_head, write_response, Deadline};
 use crate::store::StoreError;
-use crate::{Answer, Config, Proxy, ADMIN_SOCKET, ANSWER_TIMEOUT, CLIENT_TIMEOUT, PROXY_SOCKET};
+use crate::{Answer, Config, Proxy, ADMIN_SOCKET, CLIENT_TIMEOUT, PROXY_SOCKET};
 use std::io::{BufReader, Read};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -152,7 +152,7 @@ fn bind(path: &Path, mode: u32, gid: Option<u32>) -> std::io::Result<UnixListene
 impl Proxy {
     fn serve_connection(&self, stream: &UnixStream, admin: bool) {
         let socket = if admin { "admin" } else { "ctl" };
-        stream.set_write_timeout(Some(ANSWER_TIMEOUT)).ok();
+        stream.set_write_timeout(Some(self.cfg.answer_timeout)).ok();
         let expected = if admin {
             self.cfg.admin_uid
         } else {

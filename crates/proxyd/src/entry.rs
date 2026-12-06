@@ -73,6 +73,9 @@ pub fn run(path: &str) -> ! {
         socket_mount: s.runtime_socket.to_string_lossy().into_owned(),
         block_limit: None,
         boot_clock: Arc::new(crate::boot_seconds),
+        gate_wait: crate::GATE_WAIT,
+        gate_runtime_deadline: crate::GATE_RUNTIME_DEADLINE,
+        answer_timeout: crate::ANSWER_TIMEOUT,
         clock: Arc::new(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

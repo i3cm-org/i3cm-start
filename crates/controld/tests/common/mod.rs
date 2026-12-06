@@ -1372,6 +1372,9 @@ impl Fakes {
                     Arc::new(move || now() + ahead.load(std::sync::atomic::Ordering::SeqCst))
                 },
                 boot_clock: std::sync::Arc::new(proxyd::boot_seconds),
+                gate_wait: proxyd::GATE_WAIT,
+                gate_runtime_deadline: proxyd::GATE_RUNTIME_DEADLINE,
+                answer_timeout: proxyd::ANSWER_TIMEOUT,
                 highest_time_interval: Duration::from_secs(3600),
                 request_deadline: Duration::from_secs(10),
                 max_ctl_connections: 64,

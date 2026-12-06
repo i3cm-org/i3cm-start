@@ -141,6 +141,13 @@ pub struct Config {
     pub highest_time_interval: Duration,
     /// Time a client has for one request.
     pub request_deadline: Duration,
+    /// Longest wait of `reset-state`, `reset-abort` and `reset-done` for the gate
+    /// ([`GATE_WAIT`]).
+    pub gate_wait: Duration,
+    /// Deadline for reading the data volumes under the gate ([`GATE_RUNTIME_DEADLINE`]).
+    pub gate_runtime_deadline: Duration,
+    /// Time a client has to take one write of an answer ([`ANSWER_TIMEOUT`]).
+    pub answer_timeout: Duration,
     /// Connections at `proxy.sock`.
     pub max_ctl_connections: usize,
     /// Connections at `proxy-admin.sock`.
@@ -353,11 +360,11 @@ impl Proxy {
         Ok(self.gate.read().unwrap_or_else(|p| p.into_inner()))
     }
 
-    /// The write side of the gate, waited for at most [`GATE_WAIT`]; otherwise
+    /// The write side of the gate, waited for at most `gate_wait`; otherwise
     /// `409 reset.busy` and nothing changed.
     pub(crate) fn write_gate(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>, Answer> {
         self.writers_waiting.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + GATE_WAIT;
+        let deadline = Instant::now() + self.cfg.gate_wait;
         let got = loop {
             match self.gate.try_write() {
                 Ok(g) => break Ok(g),

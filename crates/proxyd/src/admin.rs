@@ -67,8 +67,6 @@ struct RevokeBody {
 /// Lifetime of a one-time approval (seconds).
 pub const APPROVAL_TTL: i64 = 600;
 
-/// How long `reset-state` waits for changing calls of the controller under way.
-pub const RESET_GATE_WAIT: std::time::Duration = crate::GATE_WAIT;
 /// Most open approvals of one kind.
 pub const MAX_APPROVALS: usize = 8;
 
@@ -483,7 +481,7 @@ impl Proxy {
         let r = crate::runtime::get_within(
             &self.cfg.runtime_socket,
             "/v1.44/volumes",
-            crate::GATE_RUNTIME_DEADLINE,
+            self.cfg.gate_runtime_deadline,
         )
         .map_err(|e| Answer::runtime(&e))?;
         if r.status != 200 {
