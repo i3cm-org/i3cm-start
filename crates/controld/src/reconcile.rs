@@ -88,6 +88,13 @@ impl Ctl {
         if !self.kernel().healthy() {
             self.ensure_objects()?;
         }
+        // One-shot containers and helpers that do not run are left-overs: deleted, never
+        // started.
+        for c in self.proxy.containers()? {
+            if crate::basis::is_one_shot(&prefix, &c.name) && c.state != "running" {
+                self.proxy.remove(&c.name)?;
+            }
+        }
         let before: Vec<(String, String)> = self
             .proxy
             .containers()?

@@ -108,6 +108,12 @@ impl Role {
         matches!(self, Role::Pkg | Role::Secret)
     }
 
+    /// One-shot roles: their admissibility depends on the state of the proxy, so a start
+    /// repeats the checks of the create against the state of now, and they start only once.
+    pub fn once(self) -> bool {
+        matches!(self, Role::KernelCli | Role::DbCli)
+    }
+
     /// One-shot roles whose logs may carry a token: small log file.
     pub fn small_log(self) -> bool {
         matches!(self, Role::KernelCli | Role::DbCli)

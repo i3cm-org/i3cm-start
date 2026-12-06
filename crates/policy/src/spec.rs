@@ -348,6 +348,20 @@ impl ContainerSpec {
             if let Some(m) = &mut hc.mounts {
                 m.sort_by(|a, b| a.target.cmp(&b.target));
             }
+            // An empty restart policy is "no".
+            let empty = hc
+                .restart_policy
+                .as_ref()
+                .is_none_or(|r| r.name.as_deref().is_none_or(str::is_empty));
+            if empty {
+                hc.restart_policy = Some(RestartPolicy {
+                    name: Some("no".into()),
+                    maximum_retry_count: hc
+                        .restart_policy
+                        .as_ref()
+                        .and_then(|r| r.maximum_retry_count),
+                });
+            }
         }
         serde_json::to_value(&s).expect("serializing a ContainerSpec cannot fail")
     }

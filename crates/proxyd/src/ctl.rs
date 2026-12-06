@@ -1001,7 +1001,7 @@ impl Proxy {
         method: &str,
         segs: &[&str],
         body: &[u8],
-    ) -> Result<(), Answer> {
+    ) -> Result<Option<String>, Answer> {
         enum Need {
             Invite(PersonDoc),
             Dev(String, String),
@@ -1009,7 +1009,7 @@ impl Proxy {
         let need = if method == "POST" && segs == ["containers", "create"] {
             let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             if v["Labels"][LABEL_ROLE].as_str() != Some(Role::KernelCli.as_str()) {
-                return Ok(());
+                return Ok(None);
             }
             let args: Vec<String> = v["Cmd"]
                 .as_array()
@@ -1021,7 +1021,7 @@ impl Proxy {
                 Ok(policy::commands::KernelCommand::Invite { tenant, login, .. }) => {
                     Need::Invite(PersonDoc { tenant, login })
                 }
-                _ => return Ok(()),
+                _ => return Ok(None),
             }
         } else if method == "PUT"
             && segs.len() == 3
@@ -1032,14 +1032,14 @@ impl Proxy {
                 .is_some_and(|c| c.role() == Some(Role::Pkg))
         {
             let Some((name, content)) = archive_entry(body) else {
-                return Ok(());
+                return Ok(None);
             };
             if name == TRUSTED_KEYS {
-                return Ok(());
+                return Ok(None);
             }
             Need::Dev(name, trustcheck::hex::encode(&Sha256::digest(&content)))
         } else {
-            return Ok(());
+            return Ok(None);
         };
         let now = (self.cfg.clock)();
         let mut inner = self.lock();
@@ -1047,7 +1047,7 @@ impl Proxy {
         let taken = match &need {
             Need::Invite(p) => {
                 if !latch.ready || latch.persons.contains(p) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let at = latch
                     .invite_once
@@ -1060,7 +1060,8 @@ impl Proxy {
                     })
                     .min_by(|a, b| a.1.at.cmp(&b.1.at))
                     .map(|(i, _)| i);
-                at.map(|i| latch.invite_once.remove(i)).is_some()
+                at.map(|i| latch.invite_once.remove(i))
+                    .map(|o| o.at.clone())
             }
             Need::Dev(file, hex) => {
                 if latch
@@ -1068,7 +1069,7 @@ impl Proxy {
                     .iter()
                     .any(|p| &p.file == file && &p.sha256 == hex)
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let at = latch
                     .dev_packages
@@ -1081,10 +1082,11 @@ impl Proxy {
                     })
                     .min_by(|a, b| a.1.at.cmp(&b.1.at))
                     .map(|(i, _)| i);
-                at.map(|i| latch.dev_packages.remove(i)).is_some()
+                at.map(|i| latch.dev_packages.remove(i))
+                    .map(|o| o.at.clone())
             }
         };
-        if !taken {
+        let Some(at) = taken else {
             return Err(match need {
                 Need::Invite(_) => Answer::deny(
                     403,
@@ -1097,8 +1099,9 @@ impl Proxy {
                     "the file is neither listed nor approved once",
                 ),
             });
-        }
-        self.persist(&mut inner, None, Some(latch), None)
+        };
+        self.persist(&mut inner, None, Some(latch), None)?;
+        Ok(matches!(need, Need::Invite(_)).then_some(at))
     }
 
     fn forward(
@@ -1146,8 +1149,22 @@ impl Proxy {
         }
         // A one-time approval the call needs is taken before the runtime sees the call, and
         // it is not put back if the call fails.
-        if let Err(a) = self.take_approval(view, &method, &segs, &body) {
-            return a;
+        let approved_at = match self.take_approval(view, &method, &segs, &body) {
+            Ok(a) => a,
+            Err(a) => return a,
+        };
+        // A start: one-shot containers start once and pass the checks of the create again,
+        // against the state of now; every role's image is checked against the choice. The
+        // check and the start run under the lock that also guards opening and closing a
+        // backup.
+        let mut start_guard = None;
+        let mut started_once: Option<String> = None;
+        if method == "POST" && segs.len() == 3 && segs[0] == "containers" && segs[2] == "start" {
+            start_guard = Some(self.backup_lock.lock().unwrap_or_else(|p| p.into_inner()));
+            match self.check_start(state, view, segs[1]) {
+                Ok(id) => started_once = id,
+                Err(a) => return a,
+            }
         }
         // Logs of kernel-cli: never for containers created before this proxy started, and
         // only once (the slot is taken before the call).
@@ -1276,6 +1293,28 @@ impl Proxy {
                 return a;
             }
         }
+        if let Some(id) = started_once {
+            self.lock().once_approved.remove(&id);
+        }
+        // The create took a one-time approval: exactly this container passes the check for
+        // its pair at its start, once and until the approval expires.
+        if ok && method == "POST" && path == "/v1.44/containers/create" {
+            if let Some(at) = approved_at {
+                let name = parse_query(target.split_once('?').map(|(_, q)| q))
+                    .ok()
+                    .and_then(|q| q.get("name").cloned())
+                    .unwrap_or_default();
+                if let Ok(v) = crate::view::get(
+                    &self.cfg.runtime_socket,
+                    &format!("/v1.44/containers/{}/json", percent(&name)),
+                ) {
+                    if let Some(id) = v["Id"].as_str() {
+                        self.lock().once_approved.insert(id.to_string(), at);
+                    }
+                }
+            }
+        }
+        drop(start_guard);
         let resp = match resp {
             Reply::Whole(r) => r,
             Reply::Stream(st) => {
@@ -1329,6 +1368,81 @@ impl Proxy {
             code: String::new(),
             stream: None,
         }
+    }
+
+    /// The check of a start, read with `inspect`: the id of a one-shot container that may
+    /// start (its approval is used up by the start), or `None` for other roles.
+    fn check_start(
+        &self,
+        state: &ProxyState,
+        view: &RuntimeView,
+        id: &str,
+    ) -> Result<Option<String>, Answer> {
+        let Some((cid, role)) = view
+            .container(id)
+            .and_then(|c| c.role().map(|r| (c.id.clone(), r)))
+        else {
+            return Ok(None);
+        };
+        let v = crate::view::get(
+            &self.cfg.runtime_socket,
+            &format!("/v1.44/containers/{cid}/json"),
+        )
+        .map_err(|e| Answer::deny(502, "runtime.inspect", &e.0))?;
+        let strings = |x: &Value| -> Vec<String> {
+            x.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_string))
+                .collect()
+        };
+        let started_at = v["State"]["StartedAt"].as_str().unwrap_or("");
+        let facts = policy::create::StartFacts {
+            // ASSUMPTION: a start time that is missing, empty or of the year 1 is the zero
+            // time (Docker writes 0001-01-01T00:00:00Z, Podman the same in its compatible
+            // answer).
+            never_started: started_at.is_empty() || started_at.starts_with("0001-01-01"),
+            status: v["State"]["Status"].as_str().unwrap_or("").to_string(),
+            image: v["Config"]["Image"].as_str().unwrap_or("").to_string(),
+            cmd: strings(&v["Config"]["Cmd"]),
+            mounts: v["Mounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| m["Type"].as_str() == Some("volume"))
+                .map(|m| {
+                    (
+                        m["Name"].as_str().unwrap_or("").to_string(),
+                        m["Destination"].as_str().unwrap_or("").to_string(),
+                        !m["RW"].as_bool().unwrap_or(false),
+                    )
+                })
+                .collect(),
+        };
+        let now = (self.cfg.clock)();
+        let mut st = state.clone();
+        {
+            let inner = self.lock();
+            st.ready = inner.latch.ready;
+            st.backup_open = inner.latch.backup_open.clone();
+            if role.once() {
+                // Only the approval this container took at its create counts.
+                st.invite_once.clear();
+                let approved = inner
+                    .once_approved
+                    .get(&cid)
+                    .is_some_and(|at| crate::admin::approval_live(at, now));
+                if approved {
+                    if let Ok(policy::commands::KernelCommand::Invite { tenant, login, .. }) =
+                        policy::commands::parse_kernel_command(&facts.cmd)
+                    {
+                        st.invite_once.push(policy::state::Person { tenant, login });
+                    }
+                }
+            }
+        }
+        policy::create::check_start(&st, role, &facts).map_err(|d| Answer::from_denial(&d))?;
+        Ok(role.once().then_some(cid))
     }
 
     /// Records a backup volume as open: the runtime must not know the name, the name must be

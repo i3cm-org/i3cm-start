@@ -1585,3 +1585,51 @@ fn roles_of_a_release_take_only_the_image_it_names() {
     let (name, body) = valid(&s, Role::DbCli);
     assert_allow(&create(&s, &view(&s), &name, &body));
 }
+
+#[test]
+fn one_shots_take_only_the_restart_policy_no_and_an_empty_one_counts_as_no() {
+    let s = solo_dev();
+    let v = view(&s);
+    for role in [Role::KernelCli, Role::DbCli] {
+        let (name, mut body) = valid(&s, role);
+        assert_allow(&create(&s, &v, &name, &body));
+        set(&mut body, "/HostConfig/RestartPolicy", json!({"Name": ""}));
+        assert_allow(&create(&s, &v, &name, &body));
+        body["HostConfig"]
+            .as_object_mut()
+            .unwrap()
+            .remove("RestartPolicy");
+        assert_allow(&create(&s, &v, &name, &body));
+        set(
+            &mut body,
+            "/HostConfig/RestartPolicy",
+            json!({"Name": "always"}),
+        );
+        assert_deny(&create(&s, &v, &name, &body), "template.mismatch");
+    }
+}
+
+#[test]
+fn a_start_checks_once_and_against_the_state_of_now() {
+    use policy::create::{check_start, StartFacts};
+    let mut s = solo_dev();
+    let (_, body) = valid(&s, Role::KernelCli);
+    let facts = |cmd: &[&str], never: bool, status: &str| StartFacts {
+        never_started: never,
+        status: status.into(),
+        image: body["Image"].as_str().unwrap().into(),
+        cmd: cmd.iter().map(|a| a.to_string()).collect(),
+        mounts: vec![],
+    };
+    let init = ["init-tenant", "acme", "--admin", "alice"];
+    assert!(check_start(&s, Role::KernelCli, &facts(&init, true, "created")).is_ok());
+    // Podman names the same state "configured".
+    assert!(check_start(&s, Role::KernelCli, &facts(&init, true, "configured")).is_ok());
+    for (never, status) in [(false, "exited"), (true, "exited"), (false, "created")] {
+        let e = check_start(&s, Role::KernelCli, &facts(&init, never, status)).unwrap_err();
+        assert_eq!(e.code, "start.once");
+    }
+    s.ready = true;
+    let e = check_start(&s, Role::KernelCli, &facts(&init, true, "created")).unwrap_err();
+    assert_eq!(e.code, "cli.after_ready");
+}

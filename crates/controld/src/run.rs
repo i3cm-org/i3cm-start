@@ -297,7 +297,8 @@ impl Ctl {
         Ok(f(&b))
     }
 
-    fn render(&self, f: &FreeValues) -> Result<policy::ContainerSpec, Stop> {
+    /// Renders free values to the body of a create.
+    pub fn render(&self, f: &FreeValues) -> Result<policy::ContainerSpec, Stop> {
         basis::render(&self.inputs(), f)
             .map(|(s, _)| s)
             .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))

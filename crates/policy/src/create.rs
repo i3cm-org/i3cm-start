@@ -558,8 +558,17 @@ fn check_image(
             format!("image {} may not take the role {role}", image.name),
         );
     }
-    // The roles a release names take only the image of the chosen release or of the
-    // previous choice, not any image of the list with that role.
+    check_role_image(state, role, &image)?;
+    Ok(image)
+}
+
+/// The roles a release names take only the image of the chosen release or of the previous
+/// choice, not any image of the list with that role.
+pub(crate) fn check_role_image(
+    state: &ProxyState,
+    role: Role,
+    image: &crate::image::PinnedImage,
+) -> Check {
     // ASSUMPTION: the helpers (kernel-cli, db-cli, pkg, secret) and the roles of a
     // deployment besides drone and runner are not bound to the release in this build.
     let bound = matches!(
@@ -580,7 +589,69 @@ fn check_image(
             );
         }
     }
-    Ok(image)
+    Ok(())
+}
+
+/// What the proxy read with `inspect` before a start.
+#[derive(Debug, Clone, Default)]
+pub struct StartFacts {
+    /// `State.StartedAt` is the zero time (or missing).
+    pub never_started: bool,
+    /// `State.Status`.
+    pub status: String,
+    /// `Config.Image`, the reference given at the create.
+    pub image: String,
+    /// `Config.Cmd`.
+    pub cmd: Vec<String>,
+    /// Volume mounts: source, target, read only.
+    pub mounts: Vec<(String, String, bool)>,
+}
+
+/// The check of a start (`POST /containers/{id}/start`), after the request rules: for every
+/// role the image against the choice and the previous choice; for one-shot roles also never
+/// started (`start.once`) and the checks of the create against the state of now (command and
+/// pair, writable backup volume).
+pub fn check_start(state: &ProxyState, role: Role, facts: &StartFacts) -> Check {
+    if role.once()
+        && !(facts.never_started && (facts.status == "created" || facts.status == "configured"))
+    {
+        return deny(
+            "start.once",
+            format!("a container of role {role} starts only once"),
+        );
+    }
+    let image = parse_pinned(&facts.image)?;
+    check_released(state, &image)?;
+    check_role_image(state, role, &image)?;
+    match role {
+        Role::KernelCli => {
+            let parsed = parse_kernel_command(&facts.cmd)?;
+            check_kernel_command(state, &parsed)?;
+        }
+        Role::DbCli => {
+            let p = state.prefix();
+            let Some(cmd) = DbCommand::from_argv(&p, &facts.cmd) else {
+                return deny(
+                    "cli.command_not_allowed",
+                    "db-cli command is not in the fixed list",
+                );
+            };
+            for (src, _, _) in &facts.mounts {
+                if let Some(VolumeKind::Backup(_)) = classify_volume(&p, src) {
+                    if cmd.backup_access() == BackupAccess::Write
+                        && state.backup_open.as_deref() != Some(src.as_str())
+                    {
+                        return deny(
+                            "backup.not_open",
+                            "only the open backup volume may be written",
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Block 0 carries the base set; block 1 the fillers `runner` and `assets`.

@@ -627,11 +627,30 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             (201, json!({"Id": id}).to_string().into_bytes())
         }
         ("GET", ["containers", id, "json"]) => {
-            let c = w.view.container(id).unwrap().id.clone();
+            let info = w.view.container(id).unwrap().clone();
+            let c = info.id.clone();
             let b = &w.boxes[&c];
-            ok(
-                json!({"Id": c, "State": {"Status": b.status, "ExitCode": b.exit, "OOMKilled": false}}),
-            )
+            let started = if info.never_started {
+                "0001-01-01T00:00:00Z"
+            } else {
+                "2026-12-05T12:00:00Z"
+            };
+            let mounts: Vec<Value> = b
+                .spec
+                .host()
+                .mounts
+                .iter()
+                .flatten()
+                .map(|m| {
+                    json!({"Type": "volume", "Name": m.source, "Destination": m.target,
+                           "RW": !m.read_only.unwrap_or(false)})
+                })
+                .collect();
+            ok(json!({"Id": c,
+                "State": {"Status": b.status, "ExitCode": b.exit, "OOMKilled": false,
+                          "StartedAt": started},
+                "Config": {"Image": b.spec.image, "Cmd": b.spec.cmd},
+                "Mounts": mounts}))
         }
         ("POST", ["containers", id, "start"]) => {
             let name = w.container_name(id).unwrap();
@@ -930,6 +949,8 @@ pub struct Fakes {
     pub out: Out,
     /// The real proxy, when the test runs against it.
     pub proxyd: Option<proxyd::Running>,
+    /// The configuration of the real proxy (for a restart of it).
+    pub proxy_cfg: Option<proxyd::Config>,
     /// Seconds the real proxy's clock runs ahead of `now()`.
     pub proxy_ahead: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -1327,11 +1348,13 @@ impl Fakes {
                 max_admin_connections: 8,
                 log: Arc::new(Mutex::new(Box::new(NoLog))),
             };
-            Some(proxyd::start(cfg).unwrap())
+            Some(cfg)
         } else {
             serve_proxy(world.clone(), &dir.join("run/proxy.sock"));
             None
         };
+        let proxy_cfg = proxyd.clone();
+        let proxyd = proxyd.map(|cfg| proxyd::start(cfg).unwrap());
         let kernel_addr = serve_kernel(world.clone());
         let mut downloads = BTreeMap::new();
         downloads.insert(
@@ -1350,6 +1373,7 @@ impl Fakes {
             own: Mutex::new(BTreeMap::new()),
         });
         let f = Fakes {
+            proxy_cfg,
             proxy_ahead,
             world,
             dir,
@@ -1361,6 +1385,36 @@ impl Fakes {
         };
         f.write_args(start_args(Some("solo")));
         f
+    }
+
+    /// Puts a never started container into the runtime directly (as if it were created
+    /// earlier, under another state of the proxy); its id.
+    pub fn put_container(&self, name: &str, spec: ContainerSpec) -> String {
+        let mut w = self.w();
+        let id = w.id();
+        w.view.containers.push(policy::state::ContainerInfo {
+            id: id.clone(),
+            name: name.into(),
+            labels: spec.labels.clone().unwrap_or_default(),
+            never_started: true,
+            ..Default::default()
+        });
+        w.boxes.insert(
+            id.clone(),
+            Box_ {
+                status: "created".into(),
+                exit: 0,
+                logs: vec![],
+                spec,
+            },
+        );
+        id
+    }
+
+    /// Starts the real proxy anew (what it keeps only in memory is gone).
+    pub fn restart_proxy(&mut self) {
+        let cfg = self.proxy_cfg.clone().expect("a real proxy");
+        self.proxyd = Some(proxyd::start(cfg).unwrap());
     }
 
     pub fn write_args(&self, v: Value) {

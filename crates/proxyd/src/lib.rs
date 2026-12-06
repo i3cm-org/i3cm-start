@@ -155,6 +155,9 @@ pub(crate) struct Inner {
     pub(crate) lists: BTreeMap<String, ListTrust>,
     pub(crate) deployments: Vec<KnownDeployment>,
     pub(crate) logs_taken: BTreeSet<String>,
+    /// One-shot containers whose create took a one-time approval: container id and the time
+    /// of the approval (in memory only; gone with a restart of the proxy).
+    pub(crate) once_approved: BTreeMap<String, String>,
     probe: Option<Probe>,
 }
 
@@ -480,6 +483,7 @@ impl Proxy {
                 lists,
                 deployments: Vec::new(),
                 logs_taken: BTreeSet::new(),
+                once_approved: BTreeMap::new(),
                 probe: None,
             }),
             take_lock: Mutex::new(()),

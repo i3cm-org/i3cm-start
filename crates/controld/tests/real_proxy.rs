@@ -532,3 +532,97 @@ fn an_open_kernel_restart_is_continued_only_by_the_commands_that_may() {
         assert!(f.w().kernel_up, "{how}");
     }
 }
+
+fn admin_call(f: &Fakes, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    use controld::http::{self, Endpoint, Request};
+    let b = body.to_string();
+    let r = http::send(
+        &Endpoint::Unix(f.dir.join("run").join(proxyd::ADMIN_SOCKET)),
+        &Request::new("POST", path)
+            .body(b.as_bytes())
+            .timeout(std::time::Duration::from_secs(10)),
+    )
+    .unwrap();
+    (r.status, r.json().unwrap_or(serde_json::Value::Null))
+}
+
+fn proxy_call(f: &Fakes, method: &str, path: &str) -> (u16, serde_json::Value) {
+    use controld::http::{self, Endpoint, Request};
+    let r = http::send(
+        &Endpoint::Unix(f.dir.join("run").join(proxyd::PROXY_SOCKET)),
+        &Request::new(method, path).timeout(std::time::Duration::from_secs(10)),
+    )
+    .unwrap();
+    (r.status, r.json().unwrap_or(serde_json::Value::Null))
+}
+
+#[test]
+fn one_shot_containers_start_once_and_are_checked_again_at_the_start() {
+    let mut f = Fakes::with_real_proxy("once");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let latch = f.proxyd.as_ref().unwrap().proxy.latch();
+    assert!(latch.ready);
+    let own = latch.persons[0].clone();
+    let kernel_cli = |c: &Ctl, args: &[&str]| {
+        let free = c
+            .with_base(|b| b.kernel_cli(args.iter().map(|a| a.to_string()).collect()))
+            .unwrap();
+        c.render(&free).unwrap()
+    };
+    let code = |e: controld::stop::Stop| {
+        e.detail()
+            .split_whitespace()
+            .nth(3)
+            .map(|s| s.trim_end_matches(':').to_string())
+    };
+    // init-tenant and an invite for a foreign pair, created before "ready", started after.
+    let spec = kernel_cli(&c, &["init-tenant", "other", "--admin", "root"]);
+    f.put_container("i3cm-basis-kernel-cli-0000000a", spec);
+    let e = c.proxy.start("i3cm-basis-kernel-cli-0000000a").unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("cli.after_ready"));
+    let spec = kernel_cli(&c, &["invite", &own.tenant, "stranger"]);
+    f.put_container("i3cm-basis-kernel-cli-0000000b", spec);
+    let e = c.proxy.start("i3cm-basis-kernel-cli-0000000b").unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("cli.foreign_person"));
+    // The same helper twice: the second start is refused.
+    let name = "i3cm-basis-kernel-cli-0000000c";
+    c.proxy
+        .create(name, &kernel_cli(&c, &["invite", &own.tenant, &own.login]))
+        .unwrap();
+    c.proxy.start(name).unwrap();
+    let e = c.proxy.start(name).unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("start.once"));
+    // restart is no call of the controller.
+    let (s, _) = proxy_call(&f, "POST", &format!("/v1.44/containers/{name}/restart"));
+    assert_eq!(s, 403);
+    // A helper with an approval: its create takes it, it starts once.
+    let pair = serde_json::json!({"tenant": own.tenant, "login": "guest"});
+    assert_eq!(admin_call(&f, "/admin/invite", &pair).0, 200);
+    let name = "i3cm-basis-kernel-cli-0000000d";
+    c.proxy
+        .create(name, &kernel_cli(&c, &["invite", &own.tenant, "guest"]))
+        .unwrap();
+    c.proxy.start(name).unwrap();
+    let e = c.proxy.start(name).unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("start.once"));
+    // A restart of the proxy between create and start: the approval is gone with it.
+    assert_eq!(admin_call(&f, "/admin/invite", &pair).0, 200);
+    let name = "i3cm-basis-kernel-cli-0000000e";
+    c.proxy
+        .create(name, &kernel_cli(&c, &["invite", &own.tenant, "guest"]))
+        .unwrap();
+    f.restart_proxy();
+    let e = c.proxy.start(name).unwrap_err();
+    assert_eq!(code(e).as_deref(), Some("cli.foreign_person"));
+    // The command that ran the helper reports the failure (the invite command runs it as a
+    // one-shot): see the tests of invite; here the reconcile removes the left-over.
+    let s = shared_of(&f, c);
+    s.ctl.lock().unwrap().reconcile().unwrap();
+    assert!(f
+        .w()
+        .view
+        .containers
+        .iter()
+        .all(|x| !x.name.starts_with("i3cm-basis-kernel-cli-")));
+}
