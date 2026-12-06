@@ -105,10 +105,12 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))
     };
     let (a, b) = (c(from)?, c(to)?);
+    // The system call itself: musl has no wrapper for renameat2.
     // SAFETY: both arguments are valid NUL-terminated paths; AT_FDCWD resolves them
     // relative to the working directory like rename(2).
     let r = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             a.as_ptr(),
             libc::AT_FDCWD,
