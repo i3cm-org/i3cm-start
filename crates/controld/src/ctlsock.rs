@@ -31,9 +31,9 @@ pub struct CommandRequest {
     /// `rollback`, `log`); never from the command line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
-    /// What the `exec` side hands over to a step: the name of a file in `ctl/incoming/`
-    /// (`rootFile`, `packageFile`), its SHA-256 (`sha256`), the id of an operation (`id`).
-    // ASSUMPTION: these values travel in a field of their own beside `step`.
+    /// What the `exec` side hands over to a step, with fixed keys per command: the name of a
+    /// file in `ctl/incoming/` (`rootFile`, `packageFile`), its SHA-256 (`sha256`), and for
+    /// `reset-state` the id, `abort` and `fresh`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub handover: BTreeMap<String, String>,
 }

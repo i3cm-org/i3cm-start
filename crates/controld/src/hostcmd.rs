@@ -24,9 +24,16 @@ pub trait Host {
     fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>>;
     /// Shows `text` at the terminal and reads one line typed by the person.
     fn ask(&self, text: &str) -> Option<String>;
-    /// R3 of `reset-state`, as user 0: renames `ctl/` beside itself if `ctl/reset.id` carries
-    /// `id`, or finds the directory another call of the same reset set aside; its name.
+    /// The lock of `reset-state` for the whole command (`/run/i3cm/reset.lock`); `Ok(None)`
+    /// when another call holds it. The lock falls with the returned value.
+    fn lock_reset(&self) -> Result<Option<Box<dyn std::any::Any>>, String>;
+    /// R3 of `reset-state`, as user 0: renames `ctl/` to `ctl.discarded-<time>-<id>/`, or
+    /// finds a directory set aside under the id; its name.
     fn set_aside_ctl(&self, id: &str) -> Result<String, String>;
+    /// A2 of `reset-state --abort`, as user 0: puts the directory set aside under the id
+    /// back as `ctl/` (a newer `ctl/` goes to `ctl.unused-…`); `None` when nothing was set
+    /// aside under the id.
+    fn put_back_ctl(&self, id: &str) -> Result<Option<crate::reset::PutBack>, String>;
     /// A short wait between two looks at the controller.
     fn pause(&self) {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -124,9 +131,27 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
 }
 
-/// `reset-state --confirm`: the controller checks that no data volume exists, the proxy goes
-/// back to "before ready", then the controller sets `ctl/` aside and begins again.
+/// `reset-state --confirm` (R1 to R6) and `--abort` (A1 to A4), under one lock.
 fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let _lock = match host.lock_reset() {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            return Answer::fail(
+                5,
+                "reset.busy",
+                "another reset-state runs",
+                "wait for it to end, then repeat the command",
+            )
+        }
+        Err(e) => {
+            return Answer::fail(
+                1,
+                "reset.lock",
+                format!("the lock of reset-state cannot be taken: {e}"),
+                "check /run/i3cm",
+            )
+        }
+    };
     // The id of a reset the proxy has begun holds (also for `--abort`).
     let state = match host.admin("GET", "/admin/state", b"") {
         Ok((200, v)) => v,
@@ -136,8 +161,8 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     if req.has("--abort") {
         return reset_abort(host, req, begun);
     }
-    // R1.
-    let mut hand: Vec<(&str, &str)> = vec![];
+    // R1. The holder of the lock hands over `fresh`: a count from a call that died is reset.
+    let mut hand: Vec<(&str, &str)> = vec![("fresh", "1")];
     if let Some(id) = &begun {
         hand.push(("id", id));
     }
@@ -147,6 +172,7 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
     // The process that rested under the id: after R4 only another one counts as new.
     let rested = a.data["run"].clone();
+    let finishing = a.data["state"] == "finishing";
     let Some(id) = a.data["id"].as_str().map(str::to_string) else {
         return Answer::fail(
             1,
@@ -156,7 +182,9 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
         );
     };
     let rollback = || {
-        let _ = host.controller(&req.at_step("rollback", &[("id", &id)]));
+        if begun.is_none() {
+            let _ = host.controller(&req.at_step("rollback", &[("id", &id)]));
+        }
     };
     // R2.
     let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
@@ -171,6 +199,11 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
                 _ if s >= 500 => 1,
                 _ => EXIT_USAGE,
             };
+            let next = if begun.is_some() {
+                "the begun reset stays open; end it with reset-state --abort"
+            } else {
+                "nothing was changed"
+            };
             return Answer::fail(
                 exit,
                 &code,
@@ -178,7 +211,7 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
                     "the proxy refused reset-state: {}",
                     v["message"].as_str().unwrap_or("")
                 ),
-                "nothing was changed",
+                next,
             );
         }
         Err(e) => {
@@ -186,8 +219,8 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
             return admin_failed("reset-state", Err(e));
         }
     }
-    // R3, as user 0: done by this call, or by another call of the same reset; anything
-    // else means nothing was set aside.
+    // R3, as user 0: done by this call, or a directory set aside under the id exists;
+    // anything else means nothing was set aside.
     let aside =
         match host.set_aside_ctl(&id) {
             Ok(a) => a,
@@ -199,42 +232,65 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
                  or end it with reset-state --abort",
             ),
         };
-    // R4. It is done only when a controller other than the one that rested under the id
-    // answers "done" (the old one, no longer resting, would answer the same).
-    // ASSUMPTION: the new controller is recognised by a random id of its process in the
-    // answer, not by `state.json`, which carries no count of starts.
-    let commit = req.at_step("commit", &[("id", &id)]);
-    let a = host.controller(&commit);
-    if a.code != 0 {
-        return a;
-    }
-    let new_one = |b: &Answer| b.code == 0 && b.data["done"] == true && b.data["run"] != rested;
-    let mut restarted = new_one(&a);
-    for _ in 0..RESTART_LOOKS {
-        if restarted {
-            break;
+    // R4, unless the controller waits for the end already. It is done only when a
+    // controller other than the one that rested under the id answers "done" (the old one,
+    // no longer resting, would answer the same); at most 30 s.
+    if !finishing {
+        let commit = req.at_step("commit", &[("id", &id)]);
+        let a = host.controller(&commit);
+        let new_one = |b: &Answer| b.code == 0 && b.data["done"] == true && b.data["run"] != rested;
+        let mut restarted = new_one(&a);
+        if a.code != 0 && a.data["run"] == rested {
+            return a;
         }
-        host.pause();
-        restarted = new_one(&host.controller(&commit));
+        for _ in 0..RESTART_LOOKS {
+            if restarted {
+                break;
+            }
+            host.pause();
+            restarted = new_one(&host.controller(&commit));
+        }
+        if !restarted {
+            return Answer::fail(
+                1,
+                "reset.controller_alive",
+                "the controller did not begin again after the state was set aside",
+                "repeat reset-state --confirm, or restart the container of i3cm-start",
+            );
+        }
     }
-    if !restarted {
-        return Answer::fail(
-            1,
-            "reset.controller_alive",
-            "the controller did not begin again after the state was set aside",
-            "restart the container of i3cm-start",
-        );
+    // R6: the proxy checks the data volumes again and ends the window.
+    match host.admin("POST", "/admin/reset-done", &body) {
+        Ok((200, _)) => {}
+        Ok((_, v)) if v["code"] == "reset.data_present" => {
+            return Answer::fail(
+                EXIT_PREREQUISITE,
+                "reset.data_present",
+                format!(
+                    "the proxy refused to end the reset: {}",
+                    v["message"].as_str().unwrap_or("")
+                ),
+                "data volumes exist again: go back with reset-state --abort",
+            )
+        }
+        other => return admin_failed("reset-done", other),
     }
-    // R6; without it, "ready" ends the reset.
-    let _ = host.admin("POST", "/admin/reset-done", &body);
     let text = format!("state set aside as {aside}; the start begins again\n");
     Answer::ok(text, json!({"id": id, "setAside": aside}))
 }
 
-/// `reset-state --abort`: the proxy restores `ready`, `persons` and `host` from its own
-/// snapshot; then the controller drops the id and begins again.
+/// `reset-state --abort` (A1 to A4): the set-aside state comes back, and the proxy restores
+/// its own snapshot; the controller ends and begins again on the `ctl/` that is there.
 fn reset_abort(host: &dyn Host, req: &CommandRequest, begun: Option<String>) -> Answer {
+    // A1: without a reset at the proxy, only the controller's halt can be lifted.
     let Some(id) = begun else {
+        let a = host.controller(&req.at_step("rollback", &[("abort", "1")]));
+        if a.code == 0 && a.data["lifted"] == true {
+            return Answer::ok(
+                "no reset-state is open; the halt is lifted\n",
+                json!({"lifted": true}),
+            );
+        }
         return Answer::fail(
             EXIT_PREREQUISITE,
             "reset.not_applicable",
@@ -242,19 +298,53 @@ fn reset_abort(host: &dyn Host, req: &CommandRequest, begun: Option<String>) -> 
             "i3cm-start status",
         );
     };
+    // A2, as user 0: only if the state was set aside under the id.
+    let back = match host.put_back_ctl(&id) {
+        Ok(b) => b,
+        Err(e) => {
+            return Answer::fail(
+                1,
+                "reset.rename",
+                format!("the set-aside state directory was not put back: {e}"),
+                "repeat reset-state --abort",
+            )
+        }
+    };
+    // A3: the proxy restores its snapshot and closes the window.
     let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
     match host.admin("POST", "/admin/reset-abort", &body) {
         Ok((200, _)) => {}
+        Ok((409, v)) => {
+            return Answer::fail(
+                5,
+                "reset.in_progress",
+                format!(
+                    "the proxy refused reset-abort: {}",
+                    v["message"].as_str().unwrap_or("")
+                ),
+                "repeat reset-state --abort",
+            )
+        }
         other => return admin_failed("reset-abort", other),
     }
-    let a = host.controller(&req.at_step("rollback", &[("id", &id), ("abort", "1")]));
-    if a.code != 0 {
-        return a;
+    // A4: the controller checks the proxy itself and ends; without this step it ends within
+    // 5 s on its own.
+    let _ = host.controller(&req.at_step("rollback", &[("id", &id), ("abort", "1")]));
+    let mut data = json!({"id": id, "aborted": true});
+    let mut text =
+        String::from("the begun reset-state is ended; the proxy holds its earlier state again\n");
+    if let Some(b) = back {
+        text.push_str(&format!(
+            "the state directory {} is ctl/ again\n",
+            b.restored
+        ));
+        data["restored"] = json!(b.restored);
+        if let Some(u) = &b.unused {
+            text.push_str(&format!("a newer ctl/ was moved aside as {u}\n"));
+            data["unused"] = json!(u);
+        }
     }
-    Answer::ok(
-        "the begun reset-state is ended; the proxy holds its earlier state again\n",
-        json!({"id": id, "aborted": true}),
-    )
+    Answer::ok(text, data)
 }
 
 /// `list-certs`: what the proxy trusts is the source; the controller's lists are laid

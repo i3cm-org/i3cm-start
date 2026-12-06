@@ -118,6 +118,13 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
         report(&out, &stop);
         return Err(stop::EXIT_STOPPED);
     }
+    // While the controller rests, halts or waits because of a reset, it checks every 5 s
+    // whether the situation changed, and then ends with 0.
+    let watched = shared.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        watched.reset_watch_tick();
+    });
     let rest = |e: Stop| {
         *shared.halted.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
         Ok(shared.clone())
@@ -131,7 +138,9 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
         match r {
             Ok(_) => break,
             Err(e) => {
-                if report(&out, &e) {
+                // The new controller after a set-aside state waits for the end of the reset
+                // without passes; the check every 5 s ends it.
+                if report(&out, &e) || e.code() == "reset.finishing" {
                     return rest(e);
                 }
                 std::thread::sleep(times.retry);
@@ -147,7 +156,7 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
         }
         let r = lock(&ctl).reconcile();
         if let Err(e) = r {
-            if report(&out, &e) {
+            if report(&out, &e) || e.code() == "reset.finishing" {
                 return rest(e);
             }
         }

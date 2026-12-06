@@ -97,6 +97,15 @@ impl Host for TestHost<'_> {
     fn ask(&self, _text: &str) -> Option<String> {
         self.typed.borrow_mut().pop()
     }
+    fn lock_reset(&self) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        controld::reset::take_lock(&self.f.dir.join("run").join("reset.lock"))
+            .map(|l| l.map(|f| Box::new(f) as Box<dyn std::any::Any>))
+            .map_err(|e| e.to_string())
+    }
+    fn put_back_ctl(&self, id: &str) -> Result<Option<controld::reset::PutBack>, String> {
+        controld::reset::put_back(&self.f.dir.join("state").join("ctl"), id, now())
+            .map_err(|e| e.to_string())
+    }
     fn set_aside_ctl(&self, id: &str) -> Result<String, String> {
         if let Some(hook) = self.before_r3 {
             hook(self);
@@ -679,10 +688,11 @@ fn reset_state_sets_the_state_aside_only_without_data() {
     assert!(aside.contains("ctl.discarded-"), "{aside}");
     let aside = std::path::Path::new(&aside);
     assert!(aside.join("start.yaml").exists());
-    assert_eq!(
-        std::fs::read_to_string(aside.join("reset.id")).unwrap(),
-        a.data["id"].as_str().unwrap()
-    );
+    assert!(aside
+        .to_str()
+        .unwrap()
+        .ends_with(&format!("-{}", a.data["id"].as_str().unwrap())));
+    assert!(!f.ctl("reset.id").exists() && !aside.join("reset.id").exists());
     assert!(!f.ctl("start.yaml").exists());
     assert!(controld::commands::RESTART_ASKED.load(Ordering::SeqCst));
     assert_eq!(
@@ -699,7 +709,7 @@ fn a_reset_that_stopped_after_the_proxy_is_continued_or_ended() {
     let mut h = host(&f, &shared, b"");
     h.fail_rename = true;
     halt_without_data(&f, &shared);
-    // R3 fails: exit 1, the proxy holds the reset, ctl/ stays with reset.id.
+    // R3 fails: exit 1, the proxy holds the reset, ctl/ stays.
     let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
     assert_eq!(
         (a.code, a.id.as_deref()),
@@ -708,7 +718,7 @@ fn a_reset_that_stopped_after_the_proxy_is_continued_or_ended() {
     );
     let id = proxy.latch().reset.unwrap().id;
     assert!(!proxy.latch().ready);
-    assert!(f.ctl("reset.id").exists() && f.ctl("start.yaml").exists());
+    assert!(f.ctl("start.yaml").exists());
     // Every pass now halts with the begun reset first (also a new controller).
     let fresh = restarted_controller(&f);
     halt_by_reconcile(&fresh, "state.reset_incomplete");
@@ -719,7 +729,6 @@ fn a_reset_that_stopped_after_the_proxy_is_continued_or_ended() {
     let l = proxy.latch();
     assert!(l.ready && l.reset.is_none());
     assert_eq!(l.persons, persons);
-    assert!(!f.ctl("reset.id").exists());
     assert!(f.ctl("start.yaml").exists(), "--abort touches no state");
     // Again without data: this time it is continued with the proxy's id.
     let mut h3 = host(&f, &fresh, b"");
@@ -1144,9 +1153,10 @@ fn a_reset_whose_directory_is_no_longer_the_checked_one_fails() {
     halt_without_data(&f, &shared);
     let mut h = host(&f, &shared, b"");
     h.restart_with = Some(restarted_controller);
-    // Just before R3, ctl/ carries another id and nothing is set aside under this one.
+    // Just before R3, ctl/ is gone and nothing is set aside under the id.
     h.before_r3 = Some(|h| {
-        std::fs::write(h.f.ctl("reset.id"), "0123456789abcdef0123456789abcdef").unwrap();
+        let state = h.f.dir.join("state");
+        std::fs::rename(state.join("ctl"), state.join("elsewhere")).unwrap();
     });
     let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
     assert_eq!(
@@ -1154,8 +1164,10 @@ fn a_reset_whose_directory_is_no_longer_the_checked_one_fails() {
         (1, Some("reset.rename")),
         "{a:?}"
     );
+    let state = f.dir.join("state");
+    std::fs::rename(state.join("elsewhere"), state.join("ctl")).unwrap();
     assert!(f.ctl("start.yaml").exists());
-    // The proxy holds the reset; ctl/ has a reset.id: every pass halts with the case.
+    // The proxy holds the reset, nothing is set aside under it: every pass halts.
     let fresh = restarted_controller(&f);
     halt_by_reconcile(&fresh, "state.reset_incomplete");
 }
@@ -1245,4 +1257,234 @@ fn abort_brings_back_what_the_proxy_recorded() {
     // A second --abort finds nothing to end.
     let a = controld::hostcmd::run(&h, &req("reset-state", &[("--abort", "")]));
     assert_ne!(a.code, 0, "{a:?}");
+}
+
+/// R1 and R2 by hand; the id.
+fn begin_reset(h: &TestHost<'_>, shared: &Shared) -> String {
+    let a = shared.handle(req("reset-state", &[("--confirm", "")]).at_step("prepare", &[]));
+    assert_eq!(
+        (a.code, a.data["state"].as_str()),
+        (0, Some("resting")),
+        "{a:?}"
+    );
+    let id = a.data["id"].as_str().unwrap().to_string();
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+    assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
+    id
+}
+
+/// PID 1 makes a new ctl/ and starts a controller; it runs S0.
+fn new_controller_on_new_ctl(f: &Fakes) -> (Shared, controld::stop::Stop) {
+    std::fs::create_dir_all(f.dir.join("state").join("ctl")).unwrap();
+    let s = restarted_controller(f);
+    let e = s.ctl.lock().unwrap().run().unwrap_err();
+    controld::report(&f.out, &e);
+    *s.halted.lock().unwrap() = Some(e.clone());
+    (s, e)
+}
+
+#[test]
+fn x26_a_whole_reset_leaves_a_proxy_before_ready_and_a_new_start() {
+    let (f, shared, _) = started("x26-whole");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    halt_without_data(&f, &shared);
+    let mut h = host(&f, &shared, b"");
+    h.restart_with = Some(restarted_controller);
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let id = a.data["id"].as_str().unwrap();
+    assert!(a.data["setAside"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("-{id}")));
+    let l = proxy.latch();
+    assert!(!l.ready && l.reset.is_none());
+    // PID 1 makes ctl/ anew: the new controller starts at S0 and reaches "ready".
+    std::fs::create_dir_all(f.dir.join("state").join("ctl")).unwrap();
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(proxy.latch().ready);
+}
+
+#[test]
+fn x26_abort_after_the_state_was_set_aside_puts_it_back() {
+    let (f, shared, _) = started("x26-abort-r3");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let before = proxy.latch();
+    halt_without_data(&f, &shared);
+    let h = host(&f, &shared, b"");
+    // After R3.
+    let id = begin_reset(&h, &shared);
+    h.set_aside_ctl(&id).unwrap();
+    assert!(!f.ctl("start.yaml").exists());
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--abort", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(a.data["unused"].is_null());
+    assert!(f.ctl("start.yaml").exists(), "the old ctl/ is back");
+    let l = proxy.latch();
+    assert!(l.ready && l.reset.is_none());
+    assert_eq!(
+        (&l.persons, &l.host, &l.release, &l.previous_release),
+        (
+            &before.persons,
+            &before.host,
+            &before.release,
+            &before.previous_release
+        )
+    );
+    // After R4: a new ctl/ and a controller waiting for the end.
+    let id = begin_reset(&h, &shared);
+    h.set_aside_ctl(&id).unwrap();
+    let (fresh, e) = new_controller_on_new_ctl(&f);
+    assert_eq!(e.code(), "reset.finishing", "{e}");
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.starts_with("i3cm-start: waiting reset.finishing")));
+    // R1 on the waiting controller reports "finishing" with the proxy's id.
+    let a =
+        fresh.handle(req("reset-state", &[("--confirm", "")]).at_step("prepare", &[("id", &id)]));
+    assert_eq!(
+        (a.data["state"].as_str(), a.data["id"].as_str()),
+        (Some("finishing"), Some(id.as_str())),
+        "{a:?}"
+    );
+    let h2 = host(&f, &fresh, b"");
+    let a = controld::hostcmd::run(&h2, &req("reset-state", &[("--abort", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let unused = a.data["unused"].as_str().unwrap().to_string();
+    assert!(
+        unused.starts_with("ctl.unused-") && unused.ends_with(&id),
+        "{unused}"
+    );
+    assert!(f.ctl("start.yaml").exists());
+    assert!(f.dir.join("state").join(&unused).is_dir());
+    assert!(proxy.latch().ready && proxy.latch().reset.is_none());
+    // The next start writes a line for the unused directory into the restored log (the
+    // controller that holds the lock of the restored ctl/ runs it here).
+    let _ = shared.ctl.lock().unwrap().run();
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    assert!(log.contains(&unused), "{log}");
+    // status names both kinds of directories.
+    let s = restarted_controller(&f);
+    let st = s.handle(req("status", &[("--json", "")]));
+    assert_eq!(st.data["unused"][0], unused.as_str(), "{st:?}");
+}
+
+#[test]
+fn x26_crashes_during_abort_and_abort_on_a_healthy_instance() {
+    let (f, shared, _) = started("x26-abort-crash");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    // On a healthy instance: exit 3, the controller keeps running.
+    let h = host(&f, &shared, b"");
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--abort", "")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("reset.not_applicable")),
+        "{a:?}"
+    );
+    assert!(shared.halt().is_none());
+    let a = shared.handle(req("reset-state", &[]).at_step("rollback", &[("abort", "1")]));
+    assert_eq!(a.data["lifted"], false, "{a:?}");
+    // A crash between A2 and A3: the state is back, the proxy still holds the reset.
+    halt_without_data(&f, &shared);
+    let id = begin_reset(&h, &shared);
+    h.set_aside_ctl(&id).unwrap();
+    assert!(h.put_back_ctl(&id).unwrap().is_some());
+    let fresh = restarted_controller(&f);
+    halt_by_reconcile(&fresh, "state.reset_incomplete");
+    let h2 = host(&f, &fresh, b"");
+    let a = controld::hostcmd::run(&h2, &req("reset-state", &[("--abort", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(proxy.latch().reset.is_none() && proxy.latch().ready);
+    // A crash between A3 and A4: the controller that halts for the reset sees the proxy
+    // without it at its next check and ends; --abort then lifts nothing more or the halt.
+    let again = restarted_controller(&f);
+    halt_without_data(&f, &again);
+    let h3 = host(&f, &again, b"");
+    let id = begin_reset(&h3, &again);
+    let watcher = restarted_controller(&f);
+    halt_by_reconcile(&watcher, "state.reset_incomplete");
+    assert!(!watcher.reset_watch_tick(), "the situation began here");
+    let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+    assert_eq!(
+        h3.admin("POST", "/admin/reset-abort", &body).unwrap().0,
+        200
+    );
+    assert!(
+        watcher.reset_watch_tick(),
+        "the proxy no longer names the id"
+    );
+    let a = controld::hostcmd::run(
+        &host(&f, &watcher, b""),
+        &req("reset-state", &[("--abort", "")]),
+    );
+    assert!(a.code == 0 || a.code == 3, "{a:?}");
+}
+
+#[test]
+fn x26_a_second_reset_at_once_is_busy() {
+    let (f, shared, _) = started("x26-busy");
+    halt_without_data(&f, &shared);
+    let h = host(&f, &shared, b"");
+    let held = controld::reset::take_lock(&f.dir.join("run").join("reset.lock"))
+        .unwrap()
+        .unwrap();
+    for args in [[("--confirm", "")], [("--abort", "")]] {
+        let a = controld::hostcmd::run(&h, &req("reset-state", &args));
+        assert_eq!((a.code, a.id.as_deref()), (5, Some("reset.busy")), "{a:?}");
+    }
+    assert!(f.proxyd.as_ref().unwrap().proxy.latch().reset.is_none());
+    drop(held);
+}
+
+#[test]
+fn x26_data_restored_before_r6_keep_the_window_closed() {
+    let (f, shared, _) = started("x26-r6-data");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    halt_without_data(&f, &shared);
+    let mut h = host(&f, &shared, b"");
+    h.restart_with = Some(restarted_controller);
+    // The data volumes come back between R2 and R6.
+    h.before_r3 = Some(|h| {
+        let labels = h.f.w().view.volumes[0].labels.clone();
+        h.f.w().view.volumes.push(policy::state::VolumeInfo {
+            name: "i3cm_pgdata".into(),
+            labels,
+        });
+    });
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("reset.data_present")),
+        "{a:?}"
+    );
+    assert!(proxy.latch().reset.is_some(), "the window stays closed");
+    // --abort leads back: the old ctl/ and the proxy as before.
+    let (fresh, _) = new_controller_on_new_ctl(&f);
+    let a = controld::hostcmd::run(
+        &host(&f, &fresh, b""),
+        &req("reset-state", &[("--abort", "")]),
+    );
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(proxy.latch().reset.is_none() && proxy.latch().ready);
+    assert!(f.ctl("start.yaml").exists());
+}
+
+#[test]
+fn handover_takes_only_the_keys_of_its_command() {
+    let (_f, shared, _) = started("handover-keys");
+    for (cmd, key) in [
+        ("reset-state", "rootFile"),
+        ("invite", "id"),
+        ("add-cert", "sha256"),
+    ] {
+        let a = shared.handle(req(cmd, &[]).at_step("prepare", &[(key, "x")]));
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (2, Some("call.invalid")),
+            "{cmd} {key}: {a:?}"
+        );
+        assert_eq!(a.data["run"], shared.run_id.as_str());
+    }
 }

@@ -238,6 +238,17 @@ impl Host for ExecHost {
             .map_err(|e| e.to_string())
     }
 
+    fn lock_reset(&self) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        controld::reset::take_lock(&self.paths.run.join("reset.lock"))
+            .map(|l| l.map(|f| Box::new(f) as Box<dyn std::any::Any>))
+            .map_err(|e| e.to_string())
+    }
+
+    fn put_back_ctl(&self, id: &str) -> Result<Option<controld::reset::PutBack>, String> {
+        controld::reset::put_back(&self.paths.ctl(), id, controld::config::system_now())
+            .map_err(|e| e.to_string())
+    }
+
     fn ask(&self, text: &str) -> Option<String> {
         print!("{text}");
         std::io::stdout().flush().ok()?;

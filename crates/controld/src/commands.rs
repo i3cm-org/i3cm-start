@@ -103,6 +103,30 @@ pub struct Shared {
     pub reset_before: Arc<Mutex<Option<Stop>>>,
     /// A random id of this process, so that the `exec` side sees a new controller.
     pub run_id: String,
+    /// The situation of a reset when the controller began to rest, halt or wait for it: the
+    /// proxy's id and whether a directory set aside under it exists.
+    pub reset_watch: Arc<Mutex<Option<ResetSituation>>>,
+}
+
+/// The proxy's reset id and whether a directory set aside under it exists.
+pub type ResetSituation = (Option<String>, bool);
+
+/// The named cases in which the controller rests, halts or waits because of a reset.
+pub const RESET_CASES: [&str; 3] = [
+    "state.reset_pending",
+    "state.reset_incomplete",
+    "reset.finishing",
+];
+
+/// The keys of `handover` each command may receive; any other is refused.
+fn handover_keys(command: &str) -> &'static [&'static str] {
+    match command {
+        "add-cert" => &["rootFile"],
+        "dev-install" => &["packageFile", "sha256"],
+        "reset-state" => &["id", "abort", "fresh"],
+        "trust-reset" => &["previous", "exit", "error"],
+        _ => &[],
+    }
 }
 
 fn data_err(e: Stop) -> Answer {
@@ -120,6 +144,7 @@ impl Shared {
             actions: Default::default(),
             reset_pending: Arc::new(Mutex::new(None)),
             reset_before: Arc::new(Mutex::new(None)),
+            reset_watch: Arc::new(Mutex::new(None)),
             run_id: crate::files::random_hex(32).unwrap_or_else(|_| {
                 format!("{}-{}", std::process::id(), crate::config::system_now())
             }),
@@ -134,8 +159,128 @@ impl Shared {
             .clone()
     }
 
-    /// Handles one command.
+    /// Handles one command. Every answer to an internal step names this process (`run`).
     pub fn handle(&self, req: CommandRequest) -> Answer {
+        let step = req.step.is_some();
+        let mut a = self.handle_inner(req);
+        if step {
+            if a.data.is_null() {
+                a.data = json!({});
+            }
+            if let Some(o) = a.data.as_object_mut() {
+                o.insert("run".into(), json!(self.run_id));
+            }
+        }
+        a
+    }
+
+    /// The id a `reset-state` rests under, since when, and how many calls took it.
+    pub fn pending(&self) -> Option<(String, i64, u32)> {
+        self.reset_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Resting is the named case `state.reset_pending` in memory; ending it brings back the
+    /// case it replaced.
+    pub fn set_pending(&self, v: Option<(String, i64, u32)>) {
+        let mut halted = self.halted.lock().unwrap_or_else(|p| p.into_inner());
+        let mut before = self.reset_before.lock().unwrap_or_else(|p| p.into_inner());
+        match &v {
+            Some((id, _, _)) => {
+                if halted
+                    .as_ref()
+                    .is_some_and(|h| h.code() != "state.reset_pending")
+                {
+                    *before = halted.clone();
+                }
+                *halted = Some(Stop::halt(
+                    "state.reset_pending",
+                    format!("reset-state {id} is under way"),
+                    "let the command end, or wait ten minutes",
+                ));
+            }
+            None => {
+                if halted
+                    .as_ref()
+                    .is_some_and(|h| h.code() == "state.reset_pending")
+                {
+                    *halted = before.take();
+                }
+            }
+        }
+        drop((halted, before));
+        *self.reset_pending.lock().unwrap_or_else(|p| p.into_inner()) = v;
+    }
+
+    /// Before the proxy recorded it (R2), the rest ends after ten minutes; judged at each
+    /// step of a reset-state and at each `status`.
+    pub fn expire_pending(&self, now: i64, proxy_reset: Option<&str>) {
+        if let Some((id, since, _)) = self.pending() {
+            if now - since >= crate::reset::PENDING_SECONDS && proxy_reset != Some(id.as_str()) {
+                self.set_pending(None);
+            }
+        }
+    }
+
+    /// The check every 5 s while the controller rests, halts or waits because of a reset:
+    /// it ends the process with 0 (PID 1 starts it at once) as soon as the situation is no
+    /// longer the one it began in: the proxy no longer names the id, or the directory set
+    /// aside under it appeared or went. Before the proxy recorded a resting reset nothing is
+    /// watched. `true` when the end was asked for.
+    pub fn reset_watch_tick(&self) -> bool {
+        let case = self.halt().map(|h| h.code().to_string());
+        let Some(case) = case.filter(|c| RESET_CASES.contains(&c.as_str())) else {
+            *self.reset_watch.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            return false;
+        };
+        let Ok(c) = self.ctl.try_lock() else {
+            return false;
+        };
+        let Ok((_, proxy_reset)) = c.proxy.reset_of_proxy() else {
+            return false;
+        };
+        let ctl_dir = c.cfg.paths.ctl();
+        drop(c);
+        let mut watch = self.reset_watch.lock().unwrap_or_else(|p| p.into_inner());
+        let end = || {
+            RESTART_ASKED.store(true, Ordering::SeqCst);
+            true
+        };
+        // The id the situation is about: the one the controller rests under, or the one the
+        // proxy named when the watch began, or the proxy's now.
+        let id = if case == "state.reset_pending" {
+            self.pending().map(|p| p.0)
+        } else {
+            watch
+                .as_ref()
+                .and_then(|(i, _)| i.clone())
+                .or_else(|| proxy_reset.clone())
+        };
+        let Some(id) = id else {
+            // Halted or waiting because of a reset the proxy no longer names.
+            return case != "state.reset_pending" && end();
+        };
+        if proxy_reset.as_deref() != Some(id.as_str()) {
+            // Resting before the proxy recorded the reset is no situation to leave yet.
+            if case == "state.reset_pending" && watch.is_none() {
+                return false;
+            }
+            return end();
+        }
+        let now = (proxy_reset, crate::reset::aside_of(&ctl_dir, &id).is_some());
+        match watch.as_ref() {
+            None => {
+                *watch = Some(now);
+                false
+            }
+            Some(began) if *began == now => false,
+            Some(_) => end(),
+        }
+    }
+
+    fn handle_inner(&self, req: CommandRequest) -> Answer {
         let name = req.command.as_str();
         // `version` always answers: in a halt, during the start, during an operation.
         if name == "version" {
@@ -157,6 +302,15 @@ impl Shared {
             if !["prepare", "commit", "rollback", "log"].contains(&st.as_str()) {
                 return Answer::fail(2, "call.invalid", format!("unknown step {st}"), "");
             }
+        }
+        let keys = handover_keys(name);
+        if let Some(k) = req.handover.keys().find(|k| !keys.contains(&k.as_str())) {
+            return Answer::fail(
+                2,
+                "call.invalid",
+                format!("{k} is not handed over to {name}"),
+                "",
+            );
         }
         if !SERVED.contains(&name) {
             return Answer::fail(
@@ -208,7 +362,7 @@ impl Shared {
                 if !resting {
                     return Answer::ok(
                         "the reset is done; this controller began afresh\n",
-                        json!({"id": req.handed("id"), "done": true, "run": self.run_id}),
+                        json!({"id": req.handed("id"), "done": true}),
                     );
                 }
             }
@@ -216,6 +370,12 @@ impl Shared {
             return r.unwrap_or_else(data_err);
         }
         let status = name == "status";
+        // A rest before the proxy recorded the reset ends after ten minutes, also at status.
+        if status && self.pending().is_some() {
+            if let Ok((_, r)) = self.proxy().reset_of_proxy() {
+                self.expire_pending(self.cfg.now(), r.as_deref());
+            }
+        }
         // 1. A named case.
         if let Some(h) = self.halt() {
             if status {
@@ -406,21 +566,9 @@ impl Shared {
             })
             .unwrap_or_default();
         let lists = org_list(&self.cfg);
-        // State directories set aside by reset-state, beside ctl/.
-        let ctl_dir = paths.ctl();
-        let discarded: Vec<String> = ctl_dir
-            .parent()
-            .and_then(|p| std::fs::read_dir(p).ok())
-            .map(|d| {
-                let mut v: Vec<String> = d
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                    .filter(|n| n.starts_with("ctl.discarded-"))
-                    .collect();
-                v.sort();
-                v
-            })
-            .unwrap_or_default();
+        // State directories set aside by reset-state and moved out of the way by --abort,
+        // beside ctl/.
+        let (discarded, unused) = crate::reset::set_aside_names(&paths.ctl());
         let running = yaml.as_ref().and_then(|y| y.release.clone());
         // The chosen release is the one the controller handed to the proxy; until `upgrade`
         // exists it is the running one.
@@ -442,6 +590,7 @@ impl Shared {
             "releaseChosen": chosen,
             "previousRelease": yaml.as_ref().and_then(|y| y.previous_release.as_ref().map(|p| p.set.clone())),
             "discarded": discarded,
+            "unused": unused,
             "runtime": probe.as_ref().map(|p| json!({
                 "kind": if p.podman { "podman" } else { "docker" },
                 "version": p.version, "apiVersion": p.api_version})),
@@ -494,6 +643,9 @@ impl Shared {
         }
         for d in &discarded {
             text.push_str(&format!("{:<12} {d}\n", "set aside"));
+        }
+        for d in &unused {
+            text.push_str(&format!("{:<12} {d}\n", "unused"));
         }
         for b in &basis {
             text.push_str(&format!(
@@ -1287,71 +1439,18 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
 const DATA_VOLUMES: [&str; 3] = ["_pgdata", "_modules", "_data"];
 
 /// `reset-state`, the controller's steps around the admin socket (see [`crate::reset`]).
-/// `prepare` (R1): only in the named cases it is the way out of; writes `ctl/reset.id` and
-/// rests under the id. `commit` (R4): ends the process with 0, writing nothing, when the
-/// proxy is not ready and the controller rests under the id; a controller that does not know
-/// the id answers "done". `rollback`: the rest ends before the proxy recorded the reset, or
-/// after `--abort` once the proxy holds no reset any more.
+/// `prepare` (R1): only in the named cases it is the way out of; the controller rests under
+/// the id (`state: resting`), or reports that it waits for the end of the reset
+/// (`state: finishing`). `commit` (R4): ends the process with 0, writing nothing, when the
+/// proxy names the id and the controller rests under it; a controller that does not rest
+/// under the id answers "done". `rollback`: the rest ends before the proxy recorded the
+/// reset, once every call that took the id rolled back; with `abort` the controller ends
+/// only if the proxy holds no reset and it rests, halts or waits because of one (`lifted`).
 fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Answer, Stop> {
     let paths = c.cfg.paths.clone();
     let now = c.cfg.now();
-    let pending = || {
-        shared
-            .reset_pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    };
-    // Resting is the named case `state.reset_pending` in memory; ending it brings back the
-    // case it replaced.
-    let set_pending = |v: Option<(String, i64, u32)>| {
-        let mut halted = shared.halted.lock().unwrap_or_else(|p| p.into_inner());
-        let mut before = shared
-            .reset_before
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        match &v {
-            Some((id, _, _)) => {
-                if halted
-                    .as_ref()
-                    .is_some_and(|h| h.code() != "state.reset_pending")
-                {
-                    *before = halted.clone();
-                }
-                *halted = Some(Stop::halt(
-                    "state.reset_pending",
-                    format!("reset-state {id} is under way"),
-                    "let the command end, or wait ten minutes",
-                ));
-            }
-            None => {
-                if halted
-                    .as_ref()
-                    .is_some_and(|h| h.code() == "state.reset_pending")
-                {
-                    *halted = before.take();
-                }
-            }
-        }
-        drop((halted, before));
-        *shared
-            .reset_pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = v;
-    };
-    let drop_id_file = || {
-        let _ = std::fs::remove_file(paths.ctl_file(crate::reset::ID_FILE));
-    };
     let (ready, proxy_reset) = c.proxy.reset_of_proxy()?;
-    // Before the proxy recorded it, the rest ends after ten minutes.
-    // ASSUMPTION: the ten minutes are judged at the next step of a reset-state, not by a
-    // clock of their own; until then `status` shows `state.reset_pending`.
-    if let Some((id, since, _)) = pending() {
-        if now - since >= crate::reset::PENDING_SECONDS && proxy_reset.as_deref() != Some(&id) {
-            set_pending(None);
-            drop_id_file();
-        }
-    }
+    shared.expire_pending(now, proxy_reset.as_deref());
     let handed = req.handed("id").map(str::to_string);
     if handed
         .as_deref()
@@ -1364,15 +1463,15 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
             "",
         ));
     }
+    let case = shared.halt().map(|h| h.code().to_string());
     match req.step.as_deref() {
         Some("prepare") => {
-            // Two calls at once: the second finds the first resting and takes the same id.
-            let case = shared.halt().map(|h| h.code().to_string());
             if !matches!(
                 case.as_deref(),
                 Some("state.state_without_data")
                     | Some("state.reset_incomplete")
                     | Some("state.reset_pending")
+                    | Some("reset.finishing")
             ) {
                 return Ok(Answer::fail(
                     EXIT_PREREQUISITE,
@@ -1380,6 +1479,21 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                     "reset-state is the way out of state.state_without_data and \
                      state.reset_incomplete only",
                     "i3cm-start status",
+                ));
+            }
+            // The new controller after R5 waits for R6: only the proxy's id holds.
+            if case.as_deref() == Some("reset.finishing") {
+                let Some(id) = proxy_reset.or(handed) else {
+                    return Ok(Answer::fail(
+                        EXIT_PREREQUISITE,
+                        "reset.not_applicable",
+                        "the proxy holds no begun reset-state",
+                        "i3cm-start status",
+                    ));
+                };
+                return Ok(Answer::ok(
+                    String::new(),
+                    json!({ "id": id, "state": "finishing" }),
                 ));
             }
             let args = crate::state::StartArgs::read(&paths.start_args())?;
@@ -1401,35 +1515,35 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                      reset-state --abort",
                 ));
             }
-            // The proxy's id holds when it has begun one; then the id this controller rests
-            // under (a second call at the same time takes the same one); otherwise a new one.
-            let resting = pending();
-            let id = match handed
-                .or(proxy_reset)
-                .or_else(|| resting.as_ref().map(|(i, _, _)| i.clone()))
-            {
+            // The handed id (the proxy's) holds; then the id this controller rests under (a
+            // call that died after R1 left it); otherwise a new one.
+            let resting = shared.pending();
+            if let (Some(h), Some((r, _, _))) = (&handed, &resting) {
+                if h != r {
+                    return Ok(Answer::fail(
+                        EXIT_BUSY,
+                        "reset.in_progress",
+                        "the controller rests under another reset-state",
+                        "wait ten minutes, or end the other call",
+                    ));
+                }
+            }
+            let id = match handed.or_else(|| resting.as_ref().map(|(i, _, _)| i.clone())) {
                 Some(id) => id,
                 None => crate::reset::new_id()?,
             };
-            let takers = match &resting {
-                Some((i, _, n)) if *i == id => n + 1,
-                _ => 1,
+            // The holder of the lock hands over `fresh`: any other count comes from a call
+            // that died.
+            let (since, takers) = match &resting {
+                Some((i, since, n)) if *i == id && req.handed("fresh").is_none() => (*since, n + 1),
+                Some((i, since, _)) if *i == id => (*since, 1),
+                _ => (now, 1),
             };
-            if !paths.ctl().exists() {
-                return Ok(Answer::fail(
-                    EXIT_PREREQUISITE,
-                    "reset.not_applicable",
-                    "there is no state directory to set aside",
-                    "i3cm-start status",
-                ));
-            }
-            files::write_state(&paths.ctl_file(crate::reset::ID_FILE), id.as_bytes(), 0o600)?;
-            set_pending(Some((id.clone(), now, takers)));
+            shared.set_pending(Some((id.clone(), since, takers)));
             // The controller rests in its named case already: no stage and no reconcile runs.
-            // The answer names this process, so that the exec side knows a new one after R4.
             Ok(Answer::ok(
                 String::new(),
-                json!({ "id": id, "run": shared.run_id }),
+                json!({ "id": id, "state": "resting" }),
             ))
         }
         Some("commit") => {
@@ -1441,12 +1555,12 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                     "",
                 ));
             };
-            let resting = pending().is_some_and(|(p, _, _)| p == id);
+            let resting = shared.pending().is_some_and(|(p, _, _)| p == id);
             if !resting {
                 // Not the controller that rested under this id (a new one after R5).
                 return Ok(Answer::ok(
                     "the reset is done; this controller began afresh\n",
-                    json!({"id": id, "done": true, "run": shared.run_id}),
+                    json!({"id": id, "done": true}),
                 ));
             }
             if ready || proxy_reset.as_deref() != Some(&id) {
@@ -1466,42 +1580,31 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
             RESTART_ASKED.store(true, Ordering::SeqCst);
             Ok(Answer::ok(
                 String::new(),
-                json!({"id": id, "done": false, "ending": true, "run": shared.run_id}),
+                json!({"id": id, "done": false, "ending": true}),
             ))
         }
         Some("rollback") => {
             if req.handed("abort").is_some() {
-                // After `--abort`: the proxy restored its snapshot. Only then the id goes and
-                // the controller begins again (S0 judges anew).
-                // ASSUMPTION: the controller lifts the halt by ending with 0 (PID 1 starts it
-                // at once), told by the exec side with a rollback step after the admin call.
-                if proxy_reset.is_some() {
-                    return Ok(Answer::fail(
-                        EXIT_PREREQUISITE,
-                        "state.reset_incomplete",
-                        "the proxy still holds the reset",
-                        "i3cm-start reset-state --abort",
-                    ));
-                }
-                set_pending(None);
-                drop_id_file();
-                if shared.halt().is_some_and(|h| {
-                    h.code() == "state.reset_incomplete" || h.code() == "state.reset_pending"
-                }) {
+                // The controller ends (PID 1 starts it at once, S0 judges anew) only if the
+                // proxy holds no reset and it rests, halts or waits because of one; on a
+                // healthy instance, in another halt or in an operation nothing changes.
+                let lifted = proxy_reset.is_none()
+                    && case.as_deref().is_some_and(|c| RESET_CASES.contains(&c));
+                if lifted {
+                    shared.set_pending(None);
                     RESTART_ASKED.store(true, Ordering::SeqCst);
                 }
-                return Ok(Answer::ok(String::new(), json!({"aborted": true})));
+                return Ok(Answer::ok(String::new(), json!({ "lifted": lifted })));
             }
             // Before R2 the rest ends, once every call that took the id rolled back; after R2
             // it stays (the proxy holds the reset).
-            if let Some((id, since, takers)) = pending() {
+            if let Some((id, since, takers)) = shared.pending() {
                 let mine = handed.as_deref().is_none_or(|h| h == id);
                 if mine && proxy_reset.as_deref() != Some(&id) {
                     if takers > 1 {
-                        set_pending(Some((id, since, takers - 1)));
+                        shared.set_pending(Some((id, since, takers - 1)));
                     } else {
-                        set_pending(None);
-                        drop_id_file();
+                        shared.set_pending(None);
                     }
                 }
             }

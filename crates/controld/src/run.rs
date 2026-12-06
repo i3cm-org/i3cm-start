@@ -543,35 +543,39 @@ impl Ctl {
 
     // ---------------------------------------------------------------- S0
 
-    /// A reset-state that stopped between R2 and R4: the proxy names a reset, is not ready,
-    /// and `ctl/` is still the directory that was checked (it carries `reset.id`). Returns
-    /// the id of a reset the proxy holds otherwise (`ctl/` is new: the start goes on, and
-    /// "ready" ends the reset).
-    // ASSUMPTION: `ctl/reset.id` tells the checked directory from the new one; R1 writes it
-    // before R2 in every case, and a new `ctl/` never has it.
-    pub fn check_reset_incomplete(&self) -> Result<Option<String>, Stop> {
-        let (ready, reset) = self.proxy.reset_of_proxy()?;
+    /// A begun reset-state, judged by the proxy's id and the root of the state volume: a
+    /// directory set aside under the id means this `ctl/` is new (R5), and the controller
+    /// waits for the end of the reset (`reset.finishing`); otherwise `ctl/` is the old one,
+    /// and the named case is `state.reset_incomplete`. Without a reset at the proxy nothing.
+    pub fn check_reset_incomplete(&self) -> Result<(), Stop> {
+        let (_, reset) = self.proxy.reset_of_proxy()?;
         let Some(id) = reset else {
-            return Ok(None);
+            return Ok(());
         };
-        if !ready && self.cfg.paths.ctl_file(crate::reset::ID_FILE).exists() {
-            return Err(Stop::halt(
+        match crate::reset::aside_of(&self.cfg.paths.ctl(), &id) {
+            Some(aside) => {
+                self.first_line_after_reset(&id, &aside);
+                Err(Stop::waiting(
+                    "reset.finishing",
+                    format!("the state was set aside as {aside}; the reset {id} is not ended yet"),
+                    "end it with `reset-state --confirm`, or go back with `reset-state --abort`",
+                ))
+            }
+            None => Err(Stop::halt(
                 "state.reset_incomplete",
                 format!("a reset-state ({id}) stopped after the proxy was set back"),
                 "continue it with `reset-state --confirm`, or end it with `reset-state --abort`",
-            ));
+            )),
         }
-        Ok(Some(id))
     }
 
     /// After R5 the first line of the new `host-actions.jsonl` names the reset-state and the
     /// set-aside directory.
-    fn first_line_after_reset(&self, id: &str) {
+    fn first_line_after_reset(&self, id: &str, aside: &str) {
         let log = self.cfg.paths.log().join("host-actions.jsonl");
         if log.exists() {
             return;
         }
-        let aside = crate::reset::aside_of(&self.cfg.paths.ctl(), id);
         let a = crate::ctlsock::Answer::ok("", serde_json::json!({"id": id, "setAside": aside}));
         let v = crate::actions::line(
             self.cfg.now(),
@@ -581,6 +585,31 @@ impl Ctl {
             None,
         );
         crate::actions::write_line(&self.cfg, &v);
+    }
+
+    /// After `--abort` put a set-aside `ctl/` back: one line `reset-state --abort` per
+    /// `ctl.unused-…` that `host-actions.jsonl` does not name yet.
+    fn note_unused_dirs(&self) {
+        let (_, unused) = crate::reset::set_aside_names(&self.cfg.paths.ctl());
+        if unused.is_empty() {
+            return;
+        }
+        let log = self.cfg.paths.log().join("host-actions.jsonl");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        for name in unused {
+            if text.contains(&format!("\"{name}\"")) {
+                continue;
+            }
+            let a = crate::ctlsock::Answer::ok("", serde_json::json!({"unused": name}));
+            let v = crate::actions::line(
+                self.cfg.now(),
+                "reset-state",
+                serde_json::json!({"abort": true}),
+                &a,
+                None,
+            );
+            crate::actions::write_line(&self.cfg, &v);
+        }
     }
 
     fn s0(&mut self) -> Result<(), Stop> {
@@ -611,10 +640,8 @@ impl Ctl {
         probe.check()?;
         self.probe = Some(probe);
         // A begun reset-state is checked first, before anything else about the state.
-        let reset = self.check_reset_incomplete()?;
-        if let Some(id) = reset {
-            self.first_line_after_reset(&id);
-        }
+        self.check_reset_incomplete()?;
+        self.note_unused_dirs();
         self.open_op = Operation::read(&paths.ctl_file("op.json"))?;
         // An interrupted backup is never continued: its volume (without `complete`) goes.
         if self.open_op.as_ref().is_some_and(|o| o.op == "backup") {

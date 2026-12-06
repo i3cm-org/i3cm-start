@@ -205,29 +205,37 @@ fn state_without_data_halts() {
 
 #[test]
 fn a_begun_reset_halts_only_in_the_checked_directory() {
+    const ID: &str = "abcdef0123456789abcdef0123456789";
     let f = Fakes::new("reset-incomplete");
     ready(&f);
-    // The proxy holds a reset and is not ready; ctl/ still carries reset.id.
-    f.w().reset = Some("abcdef0123456789abcdef0123456789".into());
+    // The proxy holds a reset, and nothing is set aside under its id: ctl/ is the old one.
+    f.w().reset = Some(ID.into());
     f.w().state.ready = false;
-    std::fs::write(f.ctl("reset.id"), "abcdef0123456789abcdef0123456789").unwrap();
     assert_eq!(run(&f).unwrap_err().code(), "state.reset_incomplete");
-    // A new ctl/ (no reset.id): the start goes on, and "ready" ends the reset; the first
-    // line of the new log names the reset and the set-aside directory.
-    let aside = f.dir.join("state/ctl.discarded-20261205T120000Z");
-    std::fs::rename(f.dir.join("state/ctl"), &aside).unwrap();
+    // Set aside under the id, and a new ctl/ (R5): the controller waits for the end; the
+    // first line of the new log names the reset and the set-aside directory.
+    let aside = format!("ctl.discarded-20261205T120000Z-{ID}");
+    std::fs::rename(f.dir.join("state/ctl"), f.dir.join("state").join(&aside)).unwrap();
+    std::fs::create_dir_all(f.dir.join("state/ctl")).unwrap();
     f.w()
         .view
         .volumes
         .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
-    run(&f).unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
-    assert!(f.w().reset.is_none());
+    let e = run(&f).unwrap_err();
+    assert_eq!((e.code(), e.exit_code()), ("reset.finishing", 3), "{e}");
     let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
     let first: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     assert_eq!(first["cmd"], "reset-state");
-    assert_eq!(
-        first["detail"]["setAside"],
-        "ctl.discarded-20261205T120000Z"
+    assert_eq!(first["detail"]["setAside"], aside.as_str());
+    // R6 ended it: the start begins at S0 on the new ctl/.
+    f.w().reset = None;
+    run(&f).unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(
+        std::fs::read_to_string(f.ctl("log/host-actions.jsonl"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 1
     );
 }
 
