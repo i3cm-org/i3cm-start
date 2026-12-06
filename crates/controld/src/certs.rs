@@ -425,16 +425,26 @@ fn remove_dir(dir: &Path) -> Result<(), Stop> {
 // ASSUMPTION: input larger than a command request (a root, a package) is copied by the
 // `exec` side as the controller's user into `ctl/incoming/` on the state volume (never a
 // shared temporary directory) and removed once read; the start removes leftovers.
+/// Removes a handed-over file that will not be used.
+pub fn discard_incoming(paths: &crate::config::Paths, name: &str) {
+    if valid_incoming(name) {
+        let _ = std::fs::remove_file(paths.incoming().join(name));
+    }
+}
+
+fn valid_incoming(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
 /// Reads a file handed over in `ctl/incoming/` (at most `max` bytes) and removes it. The
 /// name is a plain file name made by the `exec` side.
 pub fn take_incoming(paths: &crate::config::Paths, name: &str, max: u64) -> Result<Vec<u8>, Stop> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-    {
+    if !valid_incoming(name) {
         return Err(Stop::failed_with(
             "call.invalid",
             "invalid name of a handed-over file",
@@ -455,4 +465,104 @@ pub fn take_incoming(paths: &crate::config::Paths, name: &str, max: u64) -> Resu
     let b = std::fs::read(&path).map_err(|e| files::write_failed(&path, e))?;
     let _ = std::fs::remove_file(&path);
     Ok(b)
+}
+
+// ------------------------------------------------------------ development packages
+
+/// `ctl/dev-installed.json`: the development packages installed on this instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevInstalled {
+    /// Always 1.
+    pub format: u32,
+    /// One entry per file name; a new content replaces the entry.
+    pub packages: Vec<DevPackage>,
+}
+
+/// One installed development package.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevPackage {
+    /// `<name>-<version>.tar.gz`.
+    pub file: String,
+    /// SHA-256 of the content.
+    pub sha256: String,
+    /// Length in bytes.
+    pub size: u64,
+    /// Time of the installation (RFC 3339).
+    pub installed: String,
+}
+
+impl DevInstalled {
+    /// Reads the file strictly; a missing file is an empty list.
+    pub fn read(path: &Path) -> Result<DevInstalled, Stop> {
+        Ok(files::read_json(path)?.unwrap_or(DevInstalled {
+            format: 1,
+            packages: vec![],
+        }))
+    }
+
+    /// Writes the file (temporary name, fsync, rename; mode 0600).
+    pub fn write(&self, path: &Path) -> Result<(), Stop> {
+        files::write_state(path, &files::to_json(self), 0o600)
+    }
+
+    /// Whether exactly this content is installed under this name.
+    pub fn has(&self, file: &str, sha256: &str) -> bool {
+        self.packages
+            .iter()
+            .any(|p| p.file == file && p.sha256 == sha256)
+    }
+}
+
+impl Ctl {
+    /// `dev-install` on the controller's side, after the proxy approved the file once: the
+    /// package goes into the package volume, the kernel installs it and restarts.
+    pub fn dev_install(
+        &mut self,
+        file: &str,
+        sha256: &str,
+        content: &[u8],
+    ) -> Result<DevPackage, Stop> {
+        if files::sha256_hex(content) != sha256 {
+            return Err(Stop::failed_with(
+                "dev.sha256",
+                format!("{file}: the handed-over content changed"),
+                EXIT_REFUSED,
+            ));
+        }
+        let path = self.cfg.paths.ctl_file("dev-installed.json");
+        let mut installed = DevInstalled::read(&path)?;
+        let helper = self.with_base(|b| b.pkg_helper())?;
+        self.with_helper(
+            helper,
+            policy::archive::ArchiveTarget::Pkg,
+            &[(file, 0o444, 0, content)],
+        )?;
+        let args = vec![
+            "module".to_string(),
+            "install".into(),
+            format!("{}/{file}", policy::commands::PKG_DIR),
+        ];
+        let cli = self.with_base(|b| b.kernel_cli(args))?;
+        let (code, out) = self.one_shot(cli)?;
+        if code != 0 {
+            let text: String = String::from_utf8_lossy(&out).chars().take(300).collect();
+            return Err(Stop::failed(
+                "package.install_failed",
+                format!("module install {file} ended with {code}: {text}"),
+            ));
+        }
+        let entry = DevPackage {
+            file: file.to_string(),
+            sha256: sha256.to_string(),
+            size: content.len() as u64,
+            installed: files::format_time(self.cfg.now()),
+        };
+        installed.packages.retain(|p| p.file != file);
+        installed.packages.push(entry.clone());
+        installed.write(&path)?;
+        self.restart_kernel()?;
+        Ok(entry)
+    }
 }

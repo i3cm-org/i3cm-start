@@ -206,7 +206,8 @@ impl Ctl {
         self.lock = None;
     }
 
-    fn yaml(&self) -> &StartYaml {
+    /// `start.yaml` as read in S0.
+    pub fn yaml(&self) -> &StartYaml {
         self.yaml.as_ref().expect("start.yaml is read in S0")
     }
 

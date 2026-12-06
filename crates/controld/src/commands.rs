@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The commands this build serves; every other command answers `command.not_implemented`.
-pub const SERVED: [&str; 11] = [
+pub const SERVED: [&str; 12] = [
     "status",
     "check",
     "invite",
@@ -34,10 +34,11 @@ pub const SERVED: [&str; 11] = [
     "add-cert",
     "confirm-cert",
     "remove-cert",
+    "dev-install",
 ];
 
 /// The commands that change something.
-pub const CHANGING: [&str; 7] = [
+pub const CHANGING: [&str; 8] = [
     "stop-all",
     "start-all",
     "invite",
@@ -45,11 +46,12 @@ pub const CHANGING: [&str; 7] = [
     "add-cert",
     "confirm-cert",
     "remove-cert",
+    "dev-install",
 ];
 
 /// The commands that talk to the admin socket of the proxy first (the `exec` side as user
 /// 0); the controller does its part when the `exec` side calls it afterwards.
-pub const ADMIN: [&str; 3] = ["add-cert", "confirm-cert", "remove-cert"];
+pub const ADMIN: [&str; 4] = ["add-cert", "confirm-cert", "remove-cert", "dev-install"];
 
 /// Exit code of a busy controller (also while the start runs).
 pub const EXIT_BUSY: i32 = 5;
@@ -205,6 +207,7 @@ impl Shared {
             "add-cert" => self.changing(&req, add_cert),
             "confirm-cert" => self.changing(&req, confirm_cert),
             "remove-cert" => self.changing(&req, remove_cert),
+            "dev-install" => self.changing(&req, dev_install),
             _ => unreachable!("served"),
         };
         r.unwrap_or_else(data_err)
@@ -898,6 +901,93 @@ fn remove_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
         return Ok(a);
     }
     Ok(Answer::ok("", json!({"name": name, "dependants": deps})))
+}
+
+/// `dev-install <file>` on the controller's side; `--package-file` names the content the
+/// `exec` side handed over in `ctl/incoming/`, `--sha256` its checksum. With `--check`:
+/// whether exactly this package is installed already (then the handed-over file is removed
+/// and the answer says `unchanged`). With `--discard`: the handed-over file is removed (the
+/// proxy refused the approval). Otherwise: the package is installed.
+fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    let Some(file) = req.positional.first().cloned() else {
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "the package file name is required",
+            "i3cm-start dev-install <name>-<version>.tar.gz < file",
+        ));
+    };
+    let Some((name, version)) = policy::names::split_package_file(&file) else {
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            format!("{file} is not of the form <name>-<version>.tar.gz"),
+            "i3cm-start dev-install <name>-<version>.tar.gz < file",
+        ));
+    };
+    let (name, version) = (name.to_string(), version.to_string());
+    let sha = req.value("--sha256").unwrap_or_default().to_string();
+    let incoming = req.value("--package-file").unwrap_or_default().to_string();
+    let drop_incoming = |c: &Ctl| {
+        crate::certs::discard_incoming(&c.cfg.paths, &incoming);
+    };
+    if req.has("--discard") {
+        drop_incoming(c);
+        return Ok(Answer::ok("", json!({"file": file, "discarded": true})));
+    }
+    if !c.yaml().development {
+        drop_incoming(c);
+        return Ok(Answer::fail(
+            EXIT_PREREQUISITE,
+            "dev.not_development",
+            "dev-install works only on a development instance",
+            "sign the package and publish it in a list of one's own (add-cert, confirm-cert)",
+        ));
+    }
+    let path = c.cfg.paths.ctl_file("dev-installed.json");
+    let installed = crate::certs::DevInstalled::read(&path)?;
+    let data = |size: Value, unchanged: bool| {
+        json!({"file": file, "name": name, "version": version, "sha256": sha,
+               "size": size, "unchanged": unchanged})
+    };
+    if installed.has(&file, &sha) {
+        drop_incoming(c);
+        let size = installed
+            .packages
+            .iter()
+            .find(|p| p.file == file)
+            .map(|p| json!(p.size))
+            .unwrap_or(Value::Null);
+        return Ok(Answer::ok(
+            format!("{name} {version} (sha256 {sha}) is installed already; nothing changed\n"),
+            data(size, true),
+        ));
+    }
+    if req.has("--check") {
+        return Ok(Answer::ok("", data(Value::Null, false)));
+    }
+    // ASSUMPTION: a development package is installed only while the base set runs (after
+    // stop-all the kernel is not restarted by this command).
+    if c.yaml().stopped {
+        drop_incoming(c);
+        return Ok(Answer::fail(
+            EXIT_PREREQUISITE,
+            "instance.stopped",
+            "the base set is stopped",
+            "i3cm-start start-all, then dev-install again",
+        ));
+    }
+    let content =
+        crate::certs::take_incoming(&c.cfg.paths, &incoming, policy::archive::MAX_PACKAGE_FILE)?;
+    let p = c.dev_install(&file, &sha, &content)?;
+    Ok(Answer::ok(
+        format!(
+            "{name} {version} installed (sha256 {sha}, {} bytes); the kernel restarted\n\
+             next: an admin of the tenant activates it (POST /v1/modules/{name}/activate)\n",
+            p.size
+        ),
+        data(json!(p.size), false),
+    ))
 }
 
 /// The members of the base set whose hash differs from the container.

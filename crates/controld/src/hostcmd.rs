@@ -1,5 +1,5 @@
 //! The `exec` side of the commands that talk to the admin socket of the proxy first
-//! (`add-cert`, `confirm-cert`, `remove-cert`): the command runs as user 0 in the container,
+//! (`add-cert`, `confirm-cert`, `remove-cert`, `dev-install`): the command runs as user 0 in the container,
 //! speaks to `proxy-admin.sock` itself and to the controller as its user. The order keeps
 //! trust where it belongs: the proxy decides what a list is trusted for, the controller only
 //! fetches and hands over what the proxy then checks again.
@@ -73,6 +73,7 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
         "add-cert" => add_cert(host, req),
         "confirm-cert" => confirm_cert(host, req),
         "remove-cert" => remove_cert(host, req),
+        "dev-install" => dev_install(host, req),
         other => Answer::fail(
             1,
             "command.not_implemented",
@@ -221,4 +222,105 @@ fn remove_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
     // 3. The controller removes its files and has trusted-keys written anew.
     host.controller(&with_option(req, "--commit", ""))
+}
+
+fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let usage = "i3cm-start dev-install <name>-<version>.tar.gz < dist/<name>-<version>.tar.gz";
+    let Some(file) = req.positional.first().cloned() else {
+        return Answer::fail(
+            EXIT_USAGE,
+            "call.invalid",
+            "the package file name is required",
+            usage,
+        );
+    };
+    let Some((name, _)) = policy::names::split_package_file(&file) else {
+        return Answer::fail(
+            EXIT_USAGE,
+            "call.invalid",
+            format!("{file} is not of the form <name>-<version>.tar.gz"),
+            usage,
+        );
+    };
+    // 1. Only on a development instance, and never a name of a module prefix (the proxy
+    //    decides again when it approves the file).
+    let state = match host.admin("GET", "/admin/state", b"") {
+        Ok((200, v)) => v,
+        other => return admin_failed("state", other),
+    };
+    if state["development"] != true {
+        return Answer::fail(
+            3,
+            "dev.not_development",
+            "dev-install works only on a development instance",
+            "sign the package and publish it in a list of one's own (add-cert, confirm-cert)",
+        );
+    }
+    let reserved = state["modulePrefixes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .any(|p| reserved_by(name, p));
+    if reserved {
+        return Answer::fail(
+            EXIT_USAGE,
+            "admin.reserved",
+            format!("{name} lies under the module prefix of a trusted list"),
+            "choose a name outside the prefixes of i3cm-org and of the own lists",
+        );
+    }
+    // 2. The package, from stdin.
+    let (incoming, sha) = match host.stdin_to_incoming(&file, policy::archive::MAX_PACKAGE_FILE) {
+        Ok(f) => f,
+        Err(a) => return *a,
+    };
+    let mut ctl = req.clone();
+    ctl.options.insert("--sha256".into(), vec![sha.clone()]);
+    ctl.options.insert("--package-file".into(), vec![incoming]);
+    // 3. The same package again changes nothing.
+    let a = host.controller(&with_option(&ctl, "--check", ""));
+    if a.code != 0 || a.data["unchanged"] == true {
+        return a;
+    }
+    // 4. The proxy approves exactly this file once.
+    let body = serde_json::to_vec(&json!({ "file": file, "sha256": sha })).expect("JSON");
+    match host.admin("POST", "/admin/dev-install", &body) {
+        Ok((200, _)) => host.controller(&ctl),
+        other => {
+            let _ = host.controller(&with_option(&ctl, "--discard", ""));
+            let mut a = admin_failed("dev-install", other);
+            if a.id.as_deref() == Some("admin.not_development") {
+                a.id = Some("dev.not_development".into());
+            }
+            a
+        }
+    }
+}
+
+/// Whether a package name lies under a module prefix (as the proxy decides it: both end in
+/// a dash before they are compared, so the prefix's bare name counts too).
+fn reserved_by(name: &str, prefix: &str) -> bool {
+    let dash = |s: &str| {
+        if s.ends_with('-') {
+            s.to_string()
+        } else {
+            format!("{s}-")
+        }
+    };
+    !prefix.trim_end_matches('-').is_empty() && dash(name).starts_with(&dash(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserved_by;
+
+    #[test]
+    fn module_prefixes_reserve_names_as_the_proxy_does() {
+        assert!(reserved_by("base-mail", "base-"));
+        assert!(reserved_by("base", "base-"));
+        assert!(reserved_by("acme-x", "acme"));
+        assert!(!reserved_by("baseline", "base-"));
+        assert!(!reserved_by("acme", "-"));
+    }
 }

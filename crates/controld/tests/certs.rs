@@ -27,6 +27,8 @@ struct TestHost<'a> {
     stdin: Vec<u8>,
     typed: RefCell<Vec<String>>,
     refuse_admin: bool,
+    /// The proxy's state answers `development: false`.
+    not_development: bool,
     admin_calls: RefCell<Vec<String>>,
 }
 
@@ -46,7 +48,11 @@ impl Host for TestHost<'_> {
                 .timeout(Duration::from_secs(10)),
         )
         .map_err(|e| e.to_string())?;
-        Ok((r.status, r.json().unwrap_or(Value::Null)))
+        let mut v = r.json().unwrap_or(Value::Null);
+        if self.not_development && path == "/admin/state" {
+            v["development"] = Value::Bool(false);
+        }
+        Ok((r.status, v))
     }
     fn controller(&self, req: &CommandRequest) -> Answer {
         self.shared.handle(req.clone())
@@ -55,7 +61,7 @@ impl Host for TestHost<'_> {
         let dir = self.f.ctl("incoming");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(hint), &self.stdin).unwrap();
-        Ok((hint.to_string(), String::new()))
+        Ok((hint.to_string(), controld::files::sha256_hex(&self.stdin)))
     }
     fn ask(&self, _text: &str) -> Option<String> {
         self.typed.borrow_mut().pop()
@@ -126,6 +132,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         stdin: root.to_vec(),
         typed: RefCell::new(vec![]),
         refuse_admin: false,
+        not_development: false,
         admin_calls: RefCell::new(vec![]),
     }
 }
@@ -316,4 +323,115 @@ fn the_controller_alone_cannot_put_a_list_in_force() {
     );
     let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
     assert!(l.pending);
+}
+
+// ------------------------------------------------------------ dev-install
+
+const DEV_PKG: &[u8] = b"a package built at the desk";
+
+fn dev(file: &str) -> CommandRequest {
+    CommandRequest {
+        command: "dev-install".into(),
+        positional: vec![file.into()],
+        options: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn a_development_package_is_installed_once() {
+    let (f, shared, _) = started("dev-install");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, DEV_PKG);
+    let file = "acme-tool-1.0.0.tar.gz";
+    let restarts = |f: &Fakes| {
+        f.w()
+            .runtime_requests
+            .iter()
+            .filter(|(m, t, _)| m == "POST" && t.split('?').next().unwrap().ends_with("/stop"))
+            .count()
+    };
+    let before = restarts(&f);
+    let a = controld::hostcmd::run(&h, &dev(file));
+    assert_eq!(a.code, 0, "{a:?}\n{:#?}", f.lines());
+    assert_eq!(a.data["name"], "acme-tool");
+    assert_eq!(a.data["version"], "1.0.0");
+    assert_eq!(a.data["sha256"], controld::files::sha256_hex(DEV_PKG));
+    assert_eq!(a.data["size"], DEV_PKG.len());
+    assert!(
+        a.text.contains("/v1/modules/acme-tool/activate"),
+        "{}",
+        a.text
+    );
+    assert!(f.w().installed.contains(&file.to_string()));
+    assert_eq!(restarts(&f), before + 1, "the kernel restarts at once");
+    // The one-time approval is used up by the upload.
+    assert!(proxy.latch().dev_packages.is_empty());
+    let d = controld::certs::DevInstalled::read(&f.ctl("dev-installed.json")).unwrap();
+    assert!(d.has(file, &controld::files::sha256_hex(DEV_PKG)));
+    // The same package again: 0 without a change.
+    let installs = f.w().installed.len();
+    let a = controld::hostcmd::run(&h, &dev(file));
+    assert_eq!(
+        (a.code, a.data["unchanged"].as_bool()),
+        (0, Some(true)),
+        "{a:?}"
+    );
+    assert_eq!(f.w().installed.len(), installs);
+    assert!(proxy.latch().dev_packages.is_empty());
+    assert!(std::fs::read_dir(f.ctl("incoming"))
+        .unwrap()
+        .next()
+        .is_none());
+    // The trace: name, version, SHA-256 and size in the log of the host.
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    let line = log
+        .lines()
+        .find(|l| l.contains("\"dev-install\"") && l.contains("\"size\""))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("acme-tool") && line.contains(&controld::files::sha256_hex(DEV_PKG)));
+}
+
+#[test]
+fn dev_install_refusals() {
+    let (f, shared, _) = started("dev-refused");
+    let mut h = host(&f, &shared, DEV_PKG);
+    // A name of a module prefix of i3cm-org: exit 2, nothing approved.
+    let a = controld::hostcmd::run(&h, &dev("base-mail-9.0.0.tar.gz"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (2, Some("admin.reserved")),
+        "{a:?}"
+    );
+    // A file name of another form.
+    let a = controld::hostcmd::run(&h, &dev("acme-tool.zip"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (2, Some("call.invalid")),
+        "{a:?}"
+    );
+    // Another instance than a development instance: exit 3.
+    h.not_development = true;
+    let a = controld::hostcmd::run(&h, &dev("acme-tool-1.0.0.tar.gz"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("dev.not_development")),
+        "{a:?}"
+    );
+    assert!(f.w().installed.iter().all(|i| !i.starts_with("acme-tool")));
+    assert!(!h
+        .admin_calls
+        .borrow()
+        .iter()
+        .any(|c| c == "/admin/dev-install"));
+    // The package volume takes no file without the approval at the admin socket.
+    let mut c = shared.ctl.lock().unwrap();
+    let e = c
+        .dev_install(
+            "acme-tool-1.0.0.tar.gz",
+            &controld::files::sha256_hex(DEV_PKG),
+            DEV_PKG,
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("archive.package"), "{e}");
+    assert!(f.w().installed.iter().all(|i| !i.starts_with("acme-tool")));
 }
