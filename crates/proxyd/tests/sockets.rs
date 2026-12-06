@@ -952,8 +952,8 @@ fn an_admin_invite_begun_before_a_reset_is_refused_after_it() {
     let e = env("admin-held");
     let r = e.start();
     let body = br#"{"tenant":"acme","login":"bob"}"#;
+    // Whether the proxy read the head before R2 or after it, the body comes after R2.
     let held = hold(&r.admin_socket, "POST", "/admin/invite", body.len());
-    std::thread::sleep(Duration::from_millis(300));
     let (s, v) = send(
         &r.admin_socket,
         "POST",

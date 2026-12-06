@@ -1499,3 +1499,176 @@ fn a_second_repair_continues_the_open_one_without_widening_it() {
     assert_eq!(a.code, 0, "{a:?}");
     assert_eq!(a.data["containers"], serde_json::json!(["i3cm-basis-db"]));
 }
+
+fn kernel_image_of(f: &Fakes) -> Option<String> {
+    let w = f.w();
+    let id = w.container("i3cm-basis-kernel")?.id.clone();
+    w.boxes[&id].spec.image.clone()
+}
+
+#[test]
+fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleaned_up_last() {
+    let mut f = Fakes::with_real_proxy("previous-choice");
+    // The first start stops in the kernel stage, before ready: the kernel container
+    // carries the image of serial 3.
+    f.w().kernel_start_fails = true;
+    let mut c = Ctl::new(f.config());
+    assert!(c.run().is_err());
+    drop(c);
+    f.w().kernel_start_fails = false;
+    let old = format!("{BASE}@sha256:{}", digest(0x22));
+    let new = format!("{BASE}@sha256:{}", digest(0x99));
+    assert_eq!(kernel_image_of(&f).as_deref(), Some(old.as_str()));
+    // Before ready the proxy takes the higher serial; serial 3 becomes the previous choice.
+    raise_serial(&mut f, 4);
+    f.repo.publish(2);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert_eq!(c.choice.as_ref().unwrap().serial, 4);
+    assert_eq!(c.previous_choice.as_ref().unwrap().serial, 3);
+    assert!(c.in_choices(&old) && c.in_choices(&new));
+    // The kernel still runs the previous image: drift that repair may replace.
+    assert_eq!(kernel_image_of(&f).as_deref(), Some(old.as_str()));
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.contains("basis.drift") && l.contains("repair replaces it")));
+    // The images of both choices are wanted: an old lastWanted removes neither.
+    let path = f.ctl("images.json");
+    let mut file = tuf::images::ImagesFile::parse(&std::fs::read(&path).unwrap()).unwrap();
+    for e in &mut file.images {
+        e.last_wanted = tuf::format_time(now() - 30 * 86_400);
+    }
+    std::fs::write(&path, file.render()).unwrap();
+    let wanted = c.wanted_images();
+    assert!(wanted.contains(&old) && wanted.contains(&new), "{wanted:?}");
+    let removed = c.clean_images().unwrap();
+    assert!(
+        !removed.contains(&old) && !removed.contains(&new),
+        "{removed:?}"
+    );
+    assert!(f.w().images.contains(&old));
+    // repair replaces it with the image of the choice.
+    let s = shared_of(&f, c);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(kernel_image_of(&f).as_deref(), Some(new.as_str()));
+    // dropPrevious with the set of the choice, through the real proxy: 200 with the choice,
+    // also after the list raised, withdrew or struck the set.
+    let proxy = s.ctl.lock().unwrap().proxy.clone();
+    let drop_previous = |f: &Fakes| {
+        let r = proxy
+            .call(
+                "POST",
+                "/i3cm/release",
+                br#"{"set":"2026.12","dropPrevious":true}"#,
+            )
+            .unwrap();
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let v = r.json().unwrap();
+        assert_eq!(
+            (v["set"].as_str(), v["serial"].as_u64()),
+            (Some("2026.12"), Some(4))
+        );
+        assert!(f
+            .proxyd
+            .as_ref()
+            .unwrap()
+            .proxy
+            .latch()
+            .previous_release
+            .is_none());
+    };
+    drop_previous(&f);
+    for (n, case) in [(3, "raised"), (4, "withdrawn"), (5, "struck")] {
+        match case {
+            "raised" => raise_serial(&mut f, 5),
+            "withdrawn" => {
+                let mut rel: serde_json::Value =
+                    serde_json::from_slice(&f.repo.files["releases/2026.12.json"]).unwrap();
+                rel["withdrawn"] = serde_json::json!(true);
+                f.repo.files.insert(
+                    "releases/2026.12.json".into(),
+                    serde_json::to_vec(&rel).unwrap(),
+                );
+            }
+            _ => {
+                f.repo.files.remove("releases/2026.12.json");
+            }
+        }
+        f.repo.publish(n);
+        let mut c = s.ctl.lock().unwrap();
+        c.forget_list_fetch();
+        c.reconcile()
+            .unwrap_or_else(|e| panic!("{case}: {e}\n{:#?}", f.lines()));
+        drop(c);
+        // The proxy took the list (its targets version rose).
+        let t = f.proxyd.as_ref().unwrap().proxy.trust();
+        assert_eq!(t.lists["org"].targets_version, n, "{case}");
+        drop_previous(&f);
+    }
+}
+
+fn spoil(f: &Fakes, name: &str) {
+    let mut w = f.w();
+    let k = w
+        .view
+        .containers
+        .iter_mut()
+        .find(|c| c.name == name)
+        .unwrap();
+    k.labels.insert("i3cm.spec".into(), "0".repeat(64));
+}
+
+#[test]
+fn the_check_of_a_later_name_keeps_an_earlier_one_from_being_replaced() {
+    let f = Fakes::with_real_proxy("precheck-many");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let s = shared_of(&f, c);
+    let ids = |f: &Fakes| {
+        ["i3cm-basis-db", "i3cm-basis-kernel"].map(|n| f.w().container(n).map(|c| c.id.clone()))
+    };
+    // The database comes first in the list, the kernel second; only the kernel's image is
+    // missing on the host.
+    spoil(&f, "i3cm-basis-db");
+    spoil(&f, "i3cm-basis-kernel");
+    let before = ids(&f);
+    let kernel = format!("{BASE}@sha256:{}", digest(0x22));
+    f.w().images.remove(&kernel);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("image.not_available")),
+        "{a:?}"
+    );
+    assert_eq!(a.data["containers"], serde_json::Value::Null);
+    assert_eq!(ids(&f), before, "nothing replaced");
+    assert_eq!(f.w().status("i3cm-basis-db").as_deref(), Some("running"));
+    assert!(!f.ctl("op.json").exists());
+    // check-create refuses the kernel (a second container of its role): again nothing is
+    // stopped or deleted, the database included.
+    f.w().images.insert(kernel);
+    let spec = {
+        let c = s.ctl.lock().unwrap();
+        c.render(
+            &c.with_base(|b| b.free(controld::basis::Member::Kernel))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let other = f.put_container("i3cm-basis-kernel-old", spec);
+    let a = s.handle(confirm("repair"));
+    assert_eq!((a.code, a.id.as_deref()), (3, Some("role.exists")), "{a:?}");
+    assert_eq!(ids(&f), before, "nothing replaced");
+    assert!(!f.ctl("op.json").exists());
+    // Without the second container both are replaced.
+    f.w().view.containers.retain(|x| x.id != other);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    let after = ids(&f);
+    assert!(
+        after[0] != before[0] && after[1] != before[1],
+        "{before:?} {after:?}"
+    );
+}
