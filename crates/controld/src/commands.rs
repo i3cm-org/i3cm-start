@@ -1460,6 +1460,8 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
             if req.handed("abort").is_some() {
                 // After `--abort`: the proxy restored its snapshot. Only then the id goes and
                 // the controller begins again (S0 judges anew).
+                // ASSUMPTION: the controller lifts the halt by ending with 0 (PID 1 starts it
+                // at once), told by the exec side with a rollback step after the admin call.
                 if proxy_reset.is_some() {
                     return Ok(Answer::fail(
                         EXIT_PREREQUISITE,

@@ -202,6 +202,9 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     if a.code != 0 {
         return a;
     }
+    // ASSUMPTION: the new controller is recognised by a random id of its process in the
+    // answer (it does not know the reset and answers "done"), not by `state.json`, which
+    // carries no count of starts.
     if a.data["done"] != true {
         let old = a.data["run"].clone();
         let mut restarted = false;

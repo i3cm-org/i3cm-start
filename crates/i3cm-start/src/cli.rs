@@ -704,7 +704,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
 pub fn confirm_missing(c: &Command) -> bool {
     let needs = match c.name {
         "restore" | "upgrade" | "trust-reset" => true,
-        // `--abort` ends a begun reset and touches no data: no confirmation.
+        // ASSUMPTION: `--abort` ends a begun reset and touches no data: no confirmation.
         "reset-state" => !c.options.contains_key("--abort"),
         "mode" => c.positional[0] == "single" || c.positional[0] == "solo",
         _ => false,

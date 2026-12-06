@@ -670,6 +670,8 @@ impl Proxy {
                 "the serial of the release is lower than the current one, or taken by another set",
             );
         }
+        // ASSUMPTION: dropping the previous choice together with another set is refused with
+        // the code `release.drop_other` (not named).
         if b.drop_previous && !same_set {
             return Answer::deny(
                 403,
