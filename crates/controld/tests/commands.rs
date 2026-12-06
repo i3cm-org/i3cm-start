@@ -237,18 +237,30 @@ fn a_failed_repair_is_continued_by_the_same_command_and_by_a_restart() {
     // names the container.
     f.w().fail_create.insert("i3cm-basis-kernel".into());
     let a = run(&s, "repair", &[], &[("--confirm", "")]);
-    assert_ne!(a.code, 0, "{a:?}");
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("repair.incomplete")),
+        "{a:?}"
+    );
     assert!(f.w().container("i3cm-basis-kernel").is_none());
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.starts_with("i3cm-start: waiting repair.incomplete i3cm-basis-kernel")));
     let op: serde_json::Value =
         serde_json::from_slice(&std::fs::read(f.ctl("op.json")).unwrap()).unwrap();
     assert_eq!(
         (op["op"].as_str(), op["step"].as_str(), op["state"].as_str()),
         (Some("repair"), Some("i3cm-basis-kernel"), Some("running"))
     );
-    // The reconcile leaves the base set alone and says so once.
+    assert!(op["params"]["incomplete"].is_string(), "{op}");
+    let st = run(&s, "status", &[], &[]);
+    assert!(st.text.contains("repair.incomplete"), "{}", st.text);
+    // The reconcile tries to create the missing container in every pass; while the
+    // runtime refuses, the base set is left alone and the reason is said once.
+    f.w().fail_create.insert("i3cm-basis-kernel".into());
     {
         let mut c = s.ctl.lock().unwrap();
-        assert_eq!(c.reconcile().unwrap().skipped, Some("operation"));
         assert_eq!(c.reconcile().unwrap().skipped, Some("operation"));
     }
     let skipped: Vec<_> = f
@@ -263,6 +275,19 @@ fn a_failed_repair_is_continued_by_the_same_command_and_by_a_restart() {
     assert!(a.text.contains("open repair of i3cm-basis-kernel"));
     let a = run(&s, "repair", &[], &[("--confirm", "")]);
     assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        f.w().status("i3cm-basis-kernel").as_deref(),
+        Some("running")
+    );
+    assert!(!f.ctl("op.json").exists());
+    // The reconcile alone finishes it as well, once the runtime takes the create.
+    spoil(&f);
+    f.w().fail_create.insert("i3cm-basis-kernel".into());
+    assert_eq!(run(&s, "repair", &[], &[("--confirm", "")]).code, 1);
+    {
+        let mut c = s.ctl.lock().unwrap();
+        assert_eq!(c.reconcile().unwrap().skipped, None);
+    }
     assert_eq!(
         f.w().status("i3cm-basis-kernel").as_deref(),
         Some("running")

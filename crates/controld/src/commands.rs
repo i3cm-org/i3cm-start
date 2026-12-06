@@ -626,7 +626,8 @@ impl Shared {
             "lists": [lists],
             "basis": basis,
             "deployments": [],
-            "operation": op.as_ref().map(|o| json!({"op": o.op, "step": o.step, "state": o.state})),
+            "operation": op.as_ref().map(|o| json!({"op": o.op, "step": o.step, "state": o.state,
+                                                     "incomplete": o.params.get("incomplete")})),
             "secrets": secrets,
             "kernel": Member::Kernel.name(&prefix),
         });
@@ -691,6 +692,9 @@ impl Shared {
                 "{:<12} {} {} {}\n",
                 "operation", o.op, o.step, o.state
             ));
+            if let Some(r) = o.params.get("incomplete").and_then(|v| v.as_str()) {
+                text.push_str(&format!("{:<12} repair.incomplete {r}\n", "waiting"));
+            }
         }
         for s in &secrets {
             text.push_str(&format!("{:<12} {s}\n", "secret file"));

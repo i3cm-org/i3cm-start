@@ -24,6 +24,57 @@ pub struct Pass {
     pub images_removed: Vec<String>,
 }
 
+impl Ctl {
+    fn create_missing_of_repair(&mut self) -> Result<(), Stop> {
+        let op_path = self.cfg.paths.ctl_file("op.json");
+        let Some(op) = Operation::read(&op_path)?.filter(|o| o.op == "repair") else {
+            return Ok(());
+        };
+        let prefix = self.prefix();
+        let names = crate::run::repair_names(&op);
+        let members = self.with_base(|b| b.members())?;
+        if !members.iter().any(|m| names.contains(&m.name(&prefix))) {
+            return Ok(());
+        }
+        let present: Vec<String> = self
+            .proxy
+            .containers()?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        for m in members {
+            let name = m.name(&prefix);
+            if !names.contains(&name) || present.contains(&name) {
+                continue;
+            }
+            if let Err(e) = self.ensure_member(m) {
+                if matches!(e, Stop::Halt { .. }) {
+                    return Err(e);
+                }
+                let text = format!(
+                    "{name} could not be created anew ({}: {})",
+                    e.code(),
+                    e.detail()
+                );
+                if self.skip_reported.as_deref() != Some(text.as_str()) {
+                    self.cfg.out.emit(
+                        crate::out::Event::Waiting,
+                        "repair.incomplete",
+                        &format!("{text}; tried again in every pass"),
+                    );
+                    self.skip_reported = Some(text);
+                }
+                return Ok(());
+            }
+            self.cfg
+                .out
+                .notice("repair.continued", &format!("created {name} anew"));
+        }
+        Operation::clear(&op_path)?;
+        Ok(())
+    }
+}
+
 /// How long an image pulled by this instance stays after no desired state named it.
 pub const IMAGE_KEEP: i64 = 7 * 86_400;
 
@@ -52,6 +103,11 @@ impl Ctl {
                 "kernel_restart.continued",
                 "finished the open restart of the kernel",
             );
+        }
+        // An open repair whose create the runtime refused: the missing containers it names
+        // are created in every pass; once none is missing, op.json is cleared.
+        if self.choice.is_some() && !self.images.kernel.is_empty() {
+            self.create_missing_of_repair()?;
         }
         let reason = match Operation::read(&paths.ctl_file("op.json"))? {
             Some(op) => Some(format!("operation {}", op.op)),

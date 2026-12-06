@@ -1232,3 +1232,111 @@ fn x26_15_images_of_the_choice_hold_without_the_list_and_check_create_has_no_eff
         .check_create("i3cm-basis-kernel", &spec)
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// The kernel's container differs from its template (its spec label is spoiled).
+fn spoil_kernel(f: &Fakes) {
+    let mut w = f.w();
+    let k = w
+        .view
+        .containers
+        .iter_mut()
+        .find(|c| c.name == "i3cm-basis-kernel")
+        .unwrap();
+    k.labels.insert("i3cm.spec".into(), "0".repeat(64));
+}
+
+fn confirm(name: &str) -> controld::ctlsock::CommandRequest {
+    let mut r = command(name);
+    r.options.insert("--confirm".into(), vec![String::new()]);
+    r
+}
+
+#[test]
+fn x26_15_repair_checks_before_it_deletes_and_renders_from_the_choice() {
+    let mut f = Fakes::with_real_proxy("x26-15-repair");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    // The list strikes the kernel digest of the choice and raises the serial.
+    f.repo.files.remove(&format!("images/{BASE}/0.11.3.json"));
+    raise_serial(&mut f, 4);
+    f.repo.publish(2);
+    c.forget_list_fetch();
+    c.reconcile()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let s = shared_of(&f, c);
+    let kernel_image = format!("{BASE}@sha256:{}", digest(0x22));
+    let kernel_id = || f.w().container("i3cm-basis-kernel").map(|c| c.id.clone());
+    // Without drift repair changes nothing.
+    assert_eq!(s.handle(confirm("repair")).code, 0);
+    // The image of the new kernel is missing: exit 3, nothing stopped or deleted.
+    spoil_kernel(&f);
+    let before = kernel_id().unwrap();
+    f.w().images.remove(&kernel_image);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("image.not_available")),
+        "{a:?}"
+    );
+    assert_eq!(kernel_id().as_deref(), Some(before.as_str()));
+    assert_eq!(
+        f.w().status("i3cm-basis-kernel").as_deref(),
+        Some("running")
+    );
+    // The person loads it; repair recreates the kernel with the image of the choice.
+    f.w().images.insert(kernel_image.clone());
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_ne!(kernel_id().as_deref(), Some(before.as_str()));
+    let box_image = {
+        let w = f.w();
+        let id = w.container("i3cm-basis-kernel").unwrap().id.clone();
+        w.boxes[&id].spec.image.clone()
+    };
+    assert_eq!(box_image.as_deref(), Some(kernel_image.as_str()));
+    // The runtime refuses the create after the delete: exit 1, op.json stays open, and
+    // repair --confirm continues.
+    spoil_kernel(&f);
+    f.w().fail_create.insert("i3cm-basis-kernel".into());
+    let a = s.handle(confirm("repair"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("repair.incomplete")),
+        "{a:?}"
+    );
+    assert!(kernel_id().is_none());
+    assert!(f.ctl("op.json").exists());
+    // The list also expires meanwhile: the digest of the choice still holds.
+    f.proxy_ahead
+        .store(40 * 86_400, std::sync::atomic::Ordering::SeqCst);
+    let a = s.handle(confirm("repair"));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(kernel_id().is_some());
+    assert!(!f.ctl("op.json").exists());
+    // A kernel with an image outside both choices is never replaced.
+    spoil_kernel(&f);
+    let foreign = format!("{BASE}@sha256:{}", digest(0x99));
+    {
+        let mut w = f.w();
+        let id = w.container("i3cm-basis-kernel").unwrap().id.clone();
+        w.boxes.get_mut(&id).unwrap().spec.image = Some(foreign.clone());
+    }
+    let before = kernel_id().unwrap();
+    let a = s.handle(confirm("repair"));
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("image.not_in_release")),
+        "{a:?}"
+    );
+    assert_eq!(kernel_id().as_deref(), Some(before.as_str()));
+    assert!(!f.ctl("op.json").exists());
+    assert!(!f.lines().iter().any(|l| l.contains("image.digest")));
+    // kernel-restart checks only the kernel image and stops nothing without it.
+    let e = s.ctl.lock().unwrap().restart_kernel().unwrap_err();
+    assert_eq!((e.code(), e.exit_code()), ("image.not_in_release", 3));
+    assert_eq!(
+        f.w().status("i3cm-basis-kernel").as_deref(),
+        Some("running")
+    );
+    assert!(!f.ctl("op.json").exists());
+}

@@ -1384,80 +1384,194 @@ impl Ctl {
     }
 
     /// Finishes a `repair` that `op.json` names as open (after a crash or a failed step):
-    /// the containers it named are checked and created anew where needed.
+    /// the containers it named are checked and created anew where needed. A failed check
+    /// only bars further stops and deletes: what is missing is still created, the rest is
+    /// reported as a notice (the drift stays and the reconcile names it).
     pub fn continue_repair(&mut self) -> Result<Vec<String>, Stop> {
         let op_path = self.cfg.paths.ctl_file("op.json");
         let Some(op) = Operation::read(&op_path)?.filter(|o| o.op == "repair") else {
             return Ok(Vec::new());
         };
         let names = repair_names(&op);
-        self.repair_members(&names)?;
-        Ok(names)
+        match self.repair_members(&names) {
+            Ok(()) => Ok(names),
+            Err(e) if e.exit_code() == 3 => {
+                self.cfg.out.notice(e.code(), e.detail());
+                Ok(names)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The checks before `repair` stops or deletes anything, for every name: the image of
+    /// the present container is named by the choice or the previous choice; the image of
+    /// the new one is present on the host; the proxy would admit the create
+    /// (`check-create`). Members that already run as their template asks are left out.
+    fn repair_plan(&self, names: &[String]) -> Result<(Vec<RepairItem>, Option<Stop>), Stop> {
+        let prefix = self.prefix();
+        let members = self.with_base(|b| b.members())?;
+        let stopped = self.yaml().stopped;
+        let containers = self.proxy.containers()?;
+        let mut items = Vec::new();
+        let mut blocked = None;
+        for name in names {
+            let Some(m) = members.iter().copied().find(|m| m.name(&prefix) == *name) else {
+                continue;
+            };
+            let (spec, hash) = self.with_base(|b| b.render(m))?.map_err(|d| {
+                Stop::failed("template.render", format!("{}: {}", d.code, d.detail))
+            })?;
+            let found = containers.iter().find(|c| c.name == *name).cloned();
+            let fine = found.as_ref().is_some_and(|c| {
+                c.label(policy::names::LABEL_SPEC) == Some(hash.as_str())
+                    && (stopped || c.state == "running")
+            });
+            if !fine && blocked.is_none() {
+                blocked = self.repair_check(name, &spec, found.is_some()).err();
+            }
+            items.push(RepairItem {
+                member: m,
+                name: name.clone(),
+                hash,
+                found,
+                fine,
+            });
+        }
+        Ok((items, blocked))
+    }
+
+    fn repair_check(
+        &self,
+        name: &str,
+        spec: &policy::ContainerSpec,
+        present: bool,
+    ) -> Result<(), Stop> {
+        // 1. Never replace a container whose image neither choice names (it may be newer).
+        if present {
+            let image = self.container_image(name).unwrap_or_default();
+            if !self.in_choices(&image) {
+                return Err(Stop::failed_with(
+                    "image.not_in_release",
+                    format!(
+                        "{name} carries {image}, which neither the chosen release nor the \
+                         previous one names; repair does not replace it"
+                    ),
+                    3,
+                ));
+            }
+        }
+        // 2. The image of the new container is present on the host.
+        let reference = spec.image.clone().unwrap_or_default();
+        let (image, digest) = reference
+            .split_once('@')
+            .unwrap_or((reference.as_str(), ""));
+        let here = self
+            .proxy
+            .image(&reference)?
+            .is_some_and(|v| repo_digest_matches(&v, &reference, digest));
+        if !here {
+            let role = members_role(name, &self.prefix());
+            return Err(not_available(
+                &role,
+                image,
+                digest,
+                "repair needs it before it deletes anything",
+            ));
+        }
+        // 3. The proxy would admit the create.
+        self.proxy.check_create(name, spec).map_err(|e| match e {
+            Stop::Halt { .. } => e,
+            e => Stop::failed_with(e.code(), e.detail().to_string(), 3),
+        })
     }
 
     /// Creates the named members of the base set anew from their template, one after the
     /// other, under the operation `repair` in `op.json` (`step` is the container's name,
-    /// `running` before and `done` after it). A container that already runs with the hash
-    /// its template asks for is left alone, so the same call continues an interrupted one.
-    /// `op.json` is cleared at the end.
+    /// `running` before and `done` after it). Before the first stop every name is checked
+    /// (see [`Ctl::repair_plan`]); a failed check ends with exit 3 and nothing stopped or
+    /// deleted. When continuing an open `repair`, check 1 does not apply to a container
+    /// already deleted, and a failed check still lets missing containers be created. A
+    /// container that already runs with the hash its template asks for is left alone.
+    /// When the runtime refuses the create of a container already deleted, `op.json`
+    /// stays open and the call ends with exit 1 `repair.incomplete`.
     pub fn repair_members(&mut self, names: &[String]) -> Result<(), Stop> {
         let op_path = self.cfg.paths.ctl_file("op.json");
-        let prefix = self.prefix();
-        let members = self.with_base(|b| b.members())?;
-        let started = Operation::read(&op_path)?
-            .filter(|o| o.op == "repair")
-            .map(|o| o.started)
+        let open = Operation::read(&op_path)?.filter(|o| o.op == "repair");
+        let continuing = open.is_some();
+        let started = open
+            .as_ref()
+            .map(|o| o.started.clone())
             .unwrap_or_else(|| now_text(&self.cfg));
         let mut params = serde_json::Map::new();
         params.insert("containers".into(), serde_json::json!(names));
-        let write = |step: &str, state: &str| {
+        let write = |step: &str, state: &str, reason: Option<&str>| {
+            let mut params = params.clone();
+            if let Some(r) = reason {
+                params.insert("incomplete".into(), serde_json::json!(r));
+            }
             Operation {
                 format: 1,
                 op: "repair".into(),
                 step: step.to_string(),
                 state: state.into(),
                 started: started.clone(),
-                params: params.clone(),
+                params,
             }
             .write(&op_path)
         };
+        let (items, blocked) = self.repair_plan(names)?;
+        if let Some(e) = &blocked {
+            if !continuing {
+                return Err(e.clone());
+            }
+        }
         let stopped = self.yaml().stopped;
         let mut kernel = false;
-        for name in names {
-            let Some(m) = members.iter().copied().find(|m| m.name(&prefix) == *name) else {
+        for item in items.iter().filter(|i| !i.fine) {
+            // A failed check bars every stop and delete; only missing ones are created.
+            if blocked.is_some() && item.found.is_some() {
                 continue;
-            };
-            write(name, "running")?;
-            let (_, hash) = self.with_base(|b| b.render(m))?.map_err(|d| {
-                Stop::failed("template.render", format!("{}: {}", d.code, d.detail))
-            })?;
-            let found = self
-                .proxy
-                .containers()?
-                .into_iter()
-                .find(|c| c.name == *name);
-            let fine = found.as_ref().is_some_and(|c| {
-                c.label(policy::names::LABEL_SPEC) == Some(hash.as_str())
-                    && (stopped || c.state == "running")
-            });
-            if !fine {
-                if let Some(c) = &found {
-                    if c.label(policy::names::LABEL_SPEC) != Some(hash.as_str()) {
-                        if c.state == "running" {
-                            self.proxy.stop(name, crate::commands::STOP_GRACE)?;
-                        }
-                        self.proxy.remove(name)?;
+            }
+            let name = item.name.as_str();
+            write(name, "running", None)?;
+            if let Some(c) = &item.found {
+                if c.label(policy::names::LABEL_SPEC) != Some(item.hash.as_str()) {
+                    if c.state == "running" {
+                        self.proxy.stop(name, crate::commands::STOP_GRACE)?;
                     }
+                    self.proxy.remove(name)?;
                 }
-                if self.ensure_member(m)? == Ensured::Drift {
+            }
+            match self.ensure_member(item.member) {
+                Ok(Ensured::Drift) => {
                     return Err(Stop::failed(
                         "repair.failed",
                         format!("{name} was not created anew"),
-                    ));
+                    ))
                 }
-                kernel |= m == Member::Kernel;
+                Ok(_) => {}
+                Err(e @ Stop::Halt { .. }) => return Err(e),
+                Err(e) => {
+                    // The container is gone, its data lie untouched in their volumes.
+                    let still_missing = !self.proxy.containers()?.iter().any(|c| c.name == name);
+                    if !still_missing {
+                        return Err(e);
+                    }
+                    let reason = format!("{}: {}", e.code(), e.detail());
+                    write(name, "running", Some(&reason))?;
+                    let text = format!("{name} could not be created anew ({reason})");
+                    self.cfg.out.emit(
+                        crate::out::Event::Waiting,
+                        "repair.incomplete",
+                        &format!(
+                            "{text}; the reconcile and repair --confirm go on once the cause is removed"
+                        ),
+                    );
+                    return Err(Stop::failed("repair.incomplete", text));
+                }
             }
-            write(name, "done")?;
+            kernel |= item.member == Member::Kernel;
+            write(name, "done", None)?;
         }
         Operation::clear(&op_path)?;
         if self.open_op.as_ref().is_some_and(|o| o.op == "repair") {
@@ -1469,12 +1583,30 @@ impl Ctl {
         if kernel && !stopped {
             self.wait_kernel()?;
         }
-        Ok(())
+        match blocked {
+            // ASSUMPTION: when continuing, op.json is cleared once nothing it names is
+            // missing, even if a failed check left containers unreplaced; they stay as drift.
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// The restart of the kernel after packages (operation `kernel-restart`).
     pub fn restart_kernel(&mut self) -> Result<(), Stop> {
         let op_path = self.cfg.paths.ctl_file("op.json");
+        // Nothing is deleted here; before the stop only the image of the kernel is checked
+        // against the choices, otherwise the proxy would refuse the start.
+        let name = Member::Kernel.name(&self.prefix());
+        let image = self.container_image(&name).unwrap_or_default();
+        if !self.in_choices(&image) {
+            return Err(Stop::failed_with(
+                "image.not_in_release",
+                format!(
+                    "the kernel carries {image}, which neither choice names; it is not stopped"
+                ),
+                3,
+            ));
+        }
         Operation {
             format: 1,
             op: "kernel-restart".into(),
@@ -1484,7 +1616,6 @@ impl Ctl {
             params: Default::default(),
         }
         .write(&op_path)?;
-        let name = Member::Kernel.name(&self.prefix());
         self.proxy.stop(&name, KERNEL_STOP_GRACE)?;
         self.proxy.start(&name)?;
         self.wait_kernel()?;
@@ -2010,6 +2141,22 @@ pub fn data_volumes_case(missing: usize) -> Result<(), Stop> {
             "restore the missing data volumes, or remove the others with the runtime",
         )),
     }
+}
+
+/// One name of a `repair`, checked.
+struct RepairItem {
+    member: Member,
+    name: String,
+    hash: String,
+    found: Option<crate::runtime::Container>,
+    fine: bool,
+}
+
+/// The role in a member's name, for messages.
+fn members_role(name: &str, prefix: &str) -> String {
+    name.strip_prefix(&format!("{prefix}-basis-"))
+        .unwrap_or(name)
+        .to_string()
 }
 
 pub fn repair_names(op: &Operation) -> Vec<String> {
