@@ -301,6 +301,9 @@ pub struct World {
     pub tenants: BTreeSet<String>,
     pub tokens: Vec<Token>,
     pub installed: Vec<String>,
+    /// What `GET /i3cm/self` says about the own container.
+    pub durable: bool,
+    pub hardened: bool,
     pub invites: u32,
     pub kernel_cli: Vec<Vec<String>>,
     pub trust_updates: u32,
@@ -824,7 +827,8 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
         }
         ("GET", "/i3cm/self") => {
             return ok(json!({"imageId": "sha256:aa", "repoDigests": [],
-                             "listed": w.listed, "version": "0.1.0"}))
+                             "listed": w.listed, "version": "0.1.0",
+                             "durable": w.durable, "hardened": w.hardened}))
         }
         ("POST", "/i3cm/persons") => {
             if w.state.ready {
@@ -1189,6 +1193,8 @@ impl Fakes {
             fail_create: BTreeSet::new(),
             runtime_requests: vec![],
             installed: vec![],
+            durable: true,
+            hardened: true,
             invites: 0,
             kernel_cli: vec![],
             trust_updates: 0,

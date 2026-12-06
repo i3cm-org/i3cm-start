@@ -67,12 +67,42 @@ pub fn org_files() -> Files {
     f
 }
 
-/// A release target of the list of i3cm-org.
+/// The files of the list of i3cm-org with every image a release names.
+pub fn org_files_for_releases() -> Files {
+    let mut f = org_files();
+    for (name, roles) in [
+        (
+            "ghcr.io/i3cm-org/i3cm-base",
+            &["kernel", "kernel-cli", "pkg"][..],
+        ),
+        ("ghcr.io/i3cm-org/i3cm-ui", &["ui"][..]),
+        ("ghcr.io/i3cm-org/i3cm-proxy", &["proxy"][..]),
+        ("ghcr.io/i3cm-org/i3cm-runner", &["runner"][..]),
+    ] {
+        f.insert(
+            format!("images/{name}/1.0.0.json"),
+            image_file(name, "1.0.0", DIGEST, roles, "own"),
+        );
+    }
+    f
+}
+
+/// A release target of the list of i3cm-org (its images are in [`org_files_for_releases`]).
 pub fn release_file(set: &str, serial: u64, features: &[&str], withdrawn: bool) -> Vec<u8> {
+    let mut images = json!({
+        "db": {"name": PG_IMAGE, "version": "17.2"},
+        "kernel": {"name": "ghcr.io/i3cm-org/i3cm-base", "version": "1.0.0"},
+        "proxy": {"name": "ghcr.io/i3cm-org/i3cm-proxy", "version": "1.0.0"},
+        "drone": {"name": DRONE_IMAGE, "version": "0.3.0"},
+        "runner": {"name": "ghcr.io/i3cm-org/i3cm-runner", "version": "1.0.0"},
+    });
+    if !features.contains(&"ui-in-kernel") {
+        images["ui"] = json!({"name": "ghcr.io/i3cm-org/i3cm-ui", "version": "1.0.0"});
+    }
     serde_json::to_vec(&json!({
         "format": 2, "kind": "release", "set": set, "serial": serial,
         "start": {"min": "0.1.0", "max": "0.9.0"},
-        "images": {"kernel": {"name": "ghcr.io/i3cm-org/i3cm-base", "version": "1.0.0"}},
+        "images": images,
         "kernel": {"features": features, "upgradesFrom": []},
         "withdrawn": withdrawn
     }))

@@ -437,3 +437,45 @@ fn version_names_the_release_and_answers_always() {
     assert_eq!(run(&s, "status", &[], &[]).code, 4);
     assert_eq!(run(&s, "version", &[], &[]).code, 0);
 }
+
+#[test]
+fn restart_rule_and_hardening_of_the_own_container_are_notices() {
+    let f = Fakes::new("cmd-self");
+    {
+        let mut w = f.w();
+        w.durable = false;
+        w.hardened = false;
+    }
+    let s = shared(&f, true);
+    let lines = f.lines();
+    for code in ["start.not_durable", "start.not_hardened"] {
+        assert_eq!(
+            lines.iter().filter(|l| l.contains(code)).count(),
+            1,
+            "{code}: {lines:#?}"
+        );
+    }
+    let a = run(&s, "check", &[], &[]);
+    assert_eq!(a.code, 0, "notices are no missing prerequisite: {a:?}");
+    let items = a.data["items"].as_array().unwrap();
+    let item = |id: &str| items.iter().find(|i| i["id"] == id).unwrap().clone();
+    assert_eq!(item("start.durable")["state"], "notice");
+    assert_eq!(item("start.hardened")["code"], "start.not_hardened");
+    f.w().durable = true;
+    assert_eq!(
+        item_state(&run(&s, "check", &[], &[]), "start.durable"),
+        "ok"
+    );
+}
+
+fn item_state(a: &Answer, id: &str) -> String {
+    a.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}

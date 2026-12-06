@@ -111,7 +111,7 @@ fn release_features_come_from_the_verified_target() {
         &rel("2026.12"),
     );
     assert_eq!((s, b["code"].as_str()), (403, Some("release.unknown")));
-    let mut files = org_files();
+    let mut files = org_files_for_releases();
     files.insert(
         "releases/2026.12.json".into(),
         release_file("2026.12", 5, &["cli-out", "events"], false),
@@ -209,4 +209,53 @@ fn answers_are_streamed_unless_checked() {
     let (s, _) = raw(&r.controller_socket, req);
     assert_eq!(s, 502);
     BIG.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn releases_are_checked_against_the_state_they_come_with() {
+    let e = env("releasecheck");
+    let r = e.start();
+    let update = |files: &Files| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(1, files),
+        )
+    };
+    // Two releases with the same serial: the whole update is refused.
+    let mut files = org_files_for_releases();
+    files.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 5, &[], false),
+    );
+    files.insert(
+        "releases/2026.11.json".into(),
+        release_file("2026.11", 5, &[], false),
+    );
+    let (s, b) = update(&files);
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("trust.target_invalid")),
+        "{b}"
+    );
+    // A release whose image is not in the state is no release; the rest is taken over.
+    let mut files = org_files();
+    files.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 5, &[], false),
+    );
+    let (s, b) = update(&files);
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/release",
+        br#"{"set":"2026.12"}"#,
+    );
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (403, Some("release.unknown")),
+        "{b}"
+    );
 }

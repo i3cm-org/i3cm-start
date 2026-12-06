@@ -62,6 +62,8 @@ pub struct Ctl {
     pub view: Option<TrustedView>,
     /// Names of the list.
     pub org: Option<OrgNames>,
+    /// The notices about the own container (restart rule, hardening) were given.
+    pub self_noticed: bool,
     /// The chosen release.
     pub release: Option<ReleaseTarget>,
     /// Image references of the base set.
@@ -113,24 +115,42 @@ pub fn version_in(v: &str, min: &str, max: &str) -> bool {
 /// The release S1 chooses: the highest `serial` that is not withdrawn and whose
 /// `start.min <= version <= start.max`.
 pub fn choose_release(view: &TrustedView, version: &str) -> Option<ReleaseTarget> {
-    view.files
-        .iter()
-        .filter(|(p, _)| p.starts_with("releases/"))
-        .filter_map(|(p, b)| match parse_target_file(p, b) {
-            Ok(TargetFile::Release(r)) => Some(r),
-            _ => None,
-        })
+    valid_releases(view)
+        .into_iter()
         .filter(|r| !r.withdrawn && version_in(version, &r.start.min, &r.start.max))
         .max_by_key(|r| r.serial)
 }
 
+/// The releases of a verified state whose references hold (a release that names a missing,
+/// withdrawn or wrong target is not a release); none at all if two share a serial.
+pub fn valid_releases(view: &TrustedView) -> Vec<ReleaseTarget> {
+    let parsed: std::collections::BTreeMap<String, TargetFile> = view
+        .files
+        .iter()
+        .filter_map(|(p, b)| parse_target_file(p, b).ok().map(|t| (p.clone(), t)))
+        .collect();
+    let releases: Vec<(&String, &ReleaseTarget)> = parsed
+        .iter()
+        .filter_map(|(p, t)| match t {
+            TargetFile::Release(r) => Some((p, r)),
+            _ => None,
+        })
+        .collect();
+    if trustcheck::files::check_serials(releases.iter().map(|(p, r)| (p.as_str(), r.serial)))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    releases
+        .into_iter()
+        .filter(|(p, r)| trustcheck::files::check_release(p, r, &parsed).is_ok())
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
 /// A release by its set.
 pub fn release_by_set(view: &TrustedView, set: &str) -> Option<ReleaseTarget> {
-    let path = format!("releases/{set}.json");
-    match parse_target_file(&path, view.files.get(&path)?) {
-        Ok(TargetFile::Release(r)) => Some(r),
-        _ => None,
-    }
+    valid_releases(view).into_iter().find(|r| r.set == set)
 }
 
 /// The start token in the output of `init-tenant` (JSON with `token`).
@@ -190,6 +210,7 @@ impl Ctl {
             probe: None,
             view: None,
             org: None,
+            self_noticed: false,
             release: None,
             images: Images::default(),
             open_op: None,
@@ -635,8 +656,29 @@ impl Ctl {
                 self.proxy.remove(&c.name)?;
             }
         }
-        // ASSUMPTION: whether the port is free, whether the own container is durable
-        // and hardened cannot be read through the proxy; S0 does not check them here.
+        // ASSUMPTION: whether the port is free cannot be read through the proxy; S0 does not
+        // check it here.
+        // The restart rule and the hardening of the own container, once per process.
+        if !self.self_noticed {
+            self.self_noticed = true;
+            match self.proxy.own_image() {
+                Ok(me) => {
+                    if me["durable"] == false {
+                        self.cfg.out.notice(
+                            "start.not_durable",
+                            "the container of i3cm-start has no restart rule (--restart always or a unit)",
+                        );
+                    }
+                    if me["hardened"] == false {
+                        self.cfg.out.notice(
+                            "start.not_hardened",
+                            "the container of i3cm-start runs without part of the documented hardening",
+                        );
+                    }
+                }
+                Err(e) => eprintln!("controller: GET /i3cm/self: {}", e.detail()),
+            }
+        }
         // The connection to the control network, as soon as it exists (a replaced container
         // of i3cm-start is not connected yet).
         if self

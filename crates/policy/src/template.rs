@@ -400,14 +400,14 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
             ports.insert(
                 "80/tcp".into(),
                 vec![PortBinding {
-                    host_ip: None,
+                    host_ip: Some(crate::create::proxy_host_ip(state).into()),
                     host_port: Some(state.http_port.to_string()),
                 }],
             );
             ports.insert(
                 "443/tcp".into(),
                 vec![PortBinding {
-                    host_ip: None,
+                    host_ip: Some(crate::create::proxy_host_ip(state).into()),
                     host_port: Some(state.https_port.to_string()),
                 }],
             );

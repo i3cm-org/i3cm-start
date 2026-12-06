@@ -415,6 +415,32 @@ impl Shared {
                     "next": format!("check the container runtime and its socket ({})", e.detail())}));
             }
         }
+        // The restart rule and the hardening of the own container, as the proxy reads them:
+        // a notice, never a missing prerequisite.
+        let me = proxy.own_image().ok();
+        for (id, field, notice, next) in [
+            (
+                "start.durable",
+                "durable",
+                "start.not_durable",
+                "run the container with --restart always or from a unit",
+            ),
+            (
+                "start.hardened",
+                "hardened",
+                "start.not_hardened",
+                "run the container with the documented hardening (read-only, --cap-drop ALL, no-new-privileges)",
+            ),
+        ] {
+            let item = match me.as_ref().map(|v| &v[field]) {
+                Some(Value::Bool(true)) => json!({"id": id, "state": "ok", "next": ""}),
+                Some(Value::Bool(false)) => {
+                    json!({"id": id, "state": "notice", "code": notice, "next": next})
+                }
+                _ => json!({"id": id, "state": "open", "next": "the proxy does not identify the own container"}),
+            };
+            items.push(item);
+        }
         // ASSUMPTION: autostart, the separation of UID blocks, cgroup limits and the port at
         // 127.0.0.1 cannot be read through the proxy in this build; `check` lists them open.
         for id in [

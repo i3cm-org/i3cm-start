@@ -200,6 +200,15 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
         });
     };
 
+    // No two releases of a state carry the same serial.
+    if let Err(e) =
+        trustcheck::files::check_serials(verified.files.iter().filter_map(|(p, f)| match f {
+            TargetFile::Release(r) => Some((p.as_str(), r.serial)),
+            _ => None,
+        }))
+    {
+        return deny(e.code, e.detail);
+    }
     for (path, file) in &verified.files {
         match file {
             TargetFile::Image(t) => {
@@ -350,6 +359,10 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                         "list.out_of_namespace",
                         "only the list of i3cm-org may carry releases".into(),
                     );
+                    continue;
+                }
+                if let Err(e) = trustcheck::files::check_release(path, r, &verified.files) {
+                    skip(&mut out, path, "trust.target_invalid", e.detail);
                     continue;
                 }
                 out.releases.push(ReleaseInfo {

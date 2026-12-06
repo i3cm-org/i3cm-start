@@ -224,9 +224,33 @@ fn proxy_port_outside_the_selection() {
     set(
         &mut body,
         "/HostConfig/PortBindings",
-        json!({"443/tcp": [{"HostPort": "8443"}]}),
+        json!({"443/tcp": [{"HostIp": "", "HostPort": "8443"}]}),
     );
     assert_deny(&create(&s, &view(&s), &name, &body), "port.not_allowed");
+}
+
+#[test]
+fn proxy_host_ip_is_mandatory_and_only_empty_for_a_public_entrance() {
+    let s = backend();
+    for ip in [
+        None,
+        Some("0.0.0.0"),
+        Some("::"),
+        Some("192.168.1.10"),
+        Some("127.0.0.1"),
+    ] {
+        let (name, mut body) = valid(&s, Role::Proxy);
+        let mut b = json!({"HostPort": "443"});
+        if let Some(ip) = ip {
+            b["HostIp"] = json!(ip);
+        }
+        set(
+            &mut body,
+            "/HostConfig/PortBindings",
+            json!({"443/tcp": [b]}),
+        );
+        assert_deny(&create(&s, &view(&s), &name, &body), "port.host_ip");
+    }
 }
 
 #[test]

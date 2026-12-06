@@ -406,10 +406,11 @@ fn proxy_runs_unprivileged_with_the_port_sysctl() {
     assert!(env.contains(&"XDG_DATA_HOME=/certs"));
     assert!(env.contains(&"XDG_CONFIG_HOME=/tmp"));
     assert!(env.contains(&"I3CM_PUBLIC_NAME=i3cm.example.org"));
-    // Published on all interfaces of the host.
-    assert!(body["HostConfig"]["PortBindings"]["80/tcp"][0]
-        .get("HostIp")
-        .is_none());
+    // Published on all interfaces of the host: HostIp given, and empty.
+    assert_eq!(
+        body["HostConfig"]["PortBindings"]["80/tcp"][0]["HostIp"],
+        ""
+    );
     assert_allow(&create(&s, &view(&s), &name, &body));
 }
 

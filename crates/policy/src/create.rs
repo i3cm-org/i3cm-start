@@ -678,6 +678,16 @@ fn may_publish_local(state: &ProxyState, role: Role) -> bool {
     }
 }
 
+/// The `HostIp` of the entrance's ports: empty with `backend` among the modes and not behind a
+/// proxy, otherwise `127.0.0.1`.
+pub fn proxy_host_ip(state: &ProxyState) -> &'static str {
+    if state.has_mode(Mode::Backend) && !state.behind_proxy {
+        ""
+    } else {
+        "127.0.0.1"
+    }
+}
+
 fn check_ports(
     state: &ProxyState,
     spec: &ContainerSpec,
@@ -724,7 +734,24 @@ fn check_ports(
             Ok(true)
         }
         Role::Proxy => {
+            // `HostIp` is mandatory: empty (every address) only for a public entrance
+            // (`backend` among the modes, not behind a proxy), otherwise `127.0.0.1`.
+            let public = state.has_mode(Mode::Backend) && !state.behind_proxy;
+            let wanted = proxy_host_ip(state);
             for (_, b) in &bindings {
+                match b.host_ip.as_deref() {
+                    Some(ip) if ip == wanted => {}
+                    _ => {
+                        return deny(
+                            "port.host_ip",
+                            if public {
+                                "the entrance is published with an empty HostIp"
+                            } else {
+                                "the entrance is published on 127.0.0.1 only"
+                            },
+                        )
+                    }
+                }
                 let p = b.host_port.as_deref().unwrap_or("");
                 if p != state.http_port.to_string() && p != state.https_port.to_string() {
                     return deny("port.not_allowed", "port outside the selection");

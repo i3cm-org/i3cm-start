@@ -325,6 +325,88 @@ pub fn parse_target_file(path: &str, bytes: &[u8]) -> Result<TargetFile> {
     Ok(TargetFile::Package(pk, t))
 }
 
+/// Image roles a release must name; `ui` only when the kernel does not serve the UI itself.
+pub const RELEASE_ROLES: [&str; 5] = ["db", "kernel", "proxy", "drone", "runner"];
+
+/// Checks the references of a release against the target files of the same state: the keys
+/// of `images` (mandatory `db`, `kernel`, `proxy`, `drone`, `runner`; `ui` exactly when
+/// `kernel.features` does not name `ui-in-kernel`; `egress` optional; nothing else), each
+/// pointing to an image target that carries the role and is not withdrawn; each module and
+/// worker pointing to a target of its kind.
+pub fn check_release(
+    path: &str,
+    r: &ReleaseTarget,
+    files: &std::collections::BTreeMap<String, TargetFile>,
+) -> Result<()> {
+    let ui_in_kernel = r.kernel.features.iter().any(|f| f == "ui-in-kernel");
+    for role in RELEASE_ROLES {
+        if !r.images.contains_key(role) {
+            return bad(path, &format!("images names no {role}"));
+        }
+    }
+    if ui_in_kernel == r.images.contains_key("ui") {
+        return bad(
+            path,
+            if ui_in_kernel {
+                "images names ui although the kernel serves the UI"
+            } else {
+                "images names no ui although the kernel does not serve the UI"
+            },
+        );
+    }
+    for (role, i) in &r.images {
+        if !RELEASE_ROLES.contains(&role.as_str()) && role != "ui" && role != "egress" {
+            return bad(path, &format!("images names the unknown role {role}"));
+        }
+        let target = format!("images/{}/{}.json", i.name, i.version);
+        match files.get(&target) {
+            Some(TargetFile::Image(t)) if t.roles.iter().any(|x| x == role) && !t.withdrawn => {}
+            Some(TargetFile::Image(t)) if t.withdrawn => {
+                return bad(path, &format!("{role}: {target} is withdrawn"))
+            }
+            Some(TargetFile::Image(_)) => {
+                return bad(
+                    path,
+                    &format!("{role}: {target} does not carry the role {role}"),
+                )
+            }
+            _ => {
+                return bad(
+                    path,
+                    &format!("{role}: {target} is not an image target of this state"),
+                )
+            }
+        }
+    }
+    for (dir, kind, map) in [
+        ("modules", PackageKind::Module, &r.modules),
+        ("workers", PackageKind::Worker, &r.workers),
+    ] {
+        for (name, version) in map {
+            let target = format!("{dir}/{name}/{version}.json");
+            match files.get(&target) {
+                Some(TargetFile::Package(k, _)) if *k == kind => {}
+                _ => return bad(path, &format!("{target} is not a target of this state")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that no two releases of a state carry the same `serial`.
+pub fn check_serials<'a>(releases: impl IntoIterator<Item = (&'a str, u64)>) -> Result<()> {
+    let mut seen: std::collections::BTreeMap<u64, &str> = std::collections::BTreeMap::new();
+    for (path, serial) in releases {
+        if let Some(other) = seen.insert(serial, path) {
+            return fail(
+                "trust.target_invalid",
+                format!("{path} and {other} carry the same serial {serial}"),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

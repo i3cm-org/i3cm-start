@@ -224,7 +224,17 @@ impl Reply {
 /// `top`.
 fn is_checked_answer(method: &str, path: &str) -> bool {
     method == "GET"
-        && (path.ends_with("/json") || path.ends_with("/info") || path.ends_with("/top"))
+        && (path.ends_with("/json")
+            || path.ends_with("/info")
+            || path.ends_with("/top")
+            || is_object_inspect(method, path))
+}
+
+/// `GET /networks/{id}` or `GET /volumes/{name}`: inspect of an object the proxy filters by
+/// the label of the instance.
+fn is_object_inspect(method: &str, path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    method == "GET" && matches!(segs.as_slice(), [_, "networks" | "volumes", id] if !id.is_empty())
 }
 
 /// Whether one of the repo digests of the own image is an image of `i3cm-start` in the
@@ -255,6 +265,47 @@ pub(crate) fn listed(repo_digests: &[String], images: &[ImageDoc], verified: boo
     } else {
         "no"
     }
+}
+
+/// Whether the own container comes back on its own: `RestartPolicy: always`, or a unit of
+/// the service manager runs it.
+// ASSUMPTION: a unit is recognised by the label Podman sets on a container run from a unit
+// (`PODMAN_SYSTEMD_UNIT`); Docker has no such mark.
+pub(crate) fn durable(me: &Value) -> bool {
+    me["HostConfig"]["RestartPolicy"]["Name"].as_str() == Some("always")
+        || me["Config"]["Labels"]["PODMAN_SYSTEMD_UNIT"]
+            .as_str()
+            .is_some_and(|u| !u.is_empty())
+}
+
+/// Whether the own container runs with the hardening of the documented command: read-only
+/// root, every capability dropped but `SETUID` and `SETGID`, `no-new-privileges`, not
+/// privileged.
+pub(crate) fn hardened(me: &Value) -> bool {
+    let hc = &me["HostConfig"];
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+            .map(|x| x.trim_start_matches("CAP_").to_ascii_uppercase())
+            .collect()
+    };
+    let dropped_all = strings(&hc["CapDrop"]).iter().any(|c| c == "ALL");
+    let added_ok = strings(&hc["CapAdd"])
+        .iter()
+        .all(|c| c == "SETUID" || c == "SETGID");
+    let nnp = hc["SecurityOpt"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .any(|o| {
+            o == "no-new-privileges"
+                || o == "no-new-privileges:true"
+                || o == "no-new-privileges=true"
+        });
+    hc["ReadonlyRootfs"] == true && hc["Privileged"] != true && dropped_all && added_ok && nnp
 }
 
 fn digest_in(text: &str) -> Option<String> {
@@ -512,6 +563,8 @@ impl Proxy {
                 "repoDigests": repo_digests,
                 "listed": listed,
                 "version": env!("CARGO_PKG_VERSION"),
+                "durable": durable(&me),
+                "hardened": hardened(&me),
             }),
         )
     }
@@ -1009,6 +1062,17 @@ impl Proxy {
             }
         };
         let mut out_body = resp.body;
+        // Checked answers are valid JSON; an inspected network or volume carries the label
+        // of this instance, or it is answered as not there.
+        if ok && is_checked_answer(&method, &path) {
+            let Ok(v) = serde_json::from_slice::<Value>(&out_body) else {
+                return Answer::deny(502, "runtime.invalid_answer", "the answer is not JSON");
+            };
+            if is_object_inspect(&method, &path) && !state.owns(&crate::view::labels(&v["Labels"]))
+            {
+                return Answer::deny(404, "object.not_found", "no such object");
+            }
+        }
         if filter_answer && ok {
             match filter_list(state, &out_body) {
                 Some(b) => out_body = b,
@@ -1412,6 +1476,33 @@ mod tests {
 #[cfg(test)]
 mod self_tests {
     use super::*;
+
+    #[test]
+    fn durable_and_hardened_from_the_own_container() {
+        let good = json!({
+            "HostConfig": {"RestartPolicy": {"Name": "always"}, "ReadonlyRootfs": true,
+                "CapDrop": ["ALL"], "CapAdd": ["CAP_SETUID", "CAP_SETGID"],
+                "SecurityOpt": ["no-new-privileges", "label=disable"], "Privileged": false},
+            "Config": {"Labels": {}}
+        });
+        assert!(durable(&good) && hardened(&good));
+        let mut v = good.clone();
+        v["HostConfig"]["RestartPolicy"]["Name"] = json!("no");
+        assert!(!durable(&v));
+        v["Config"]["Labels"]["PODMAN_SYSTEMD_UNIT"] = json!("i3cm-start.service");
+        assert!(durable(&v));
+        for (k, bad) in [
+            ("ReadonlyRootfs", json!(false)),
+            ("CapDrop", json!([])),
+            ("CapAdd", json!(["SETUID", "NET_ADMIN"])),
+            ("SecurityOpt", json!(["label=disable"])),
+            ("Privileged", json!(true)),
+        ] {
+            let mut v = good.clone();
+            v["HostConfig"][k] = bad;
+            assert!(!hardened(&v), "{k}");
+        }
+    }
 
     #[test]
     fn own_image_against_the_list() {

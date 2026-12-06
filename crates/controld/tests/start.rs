@@ -100,3 +100,22 @@ fn first_start_reaches_ready_and_a_rerun_changes_nothing() {
         .lines()
         .contains(&"i3cm-start: ready http://localhost:8090".to_string()));
 }
+
+#[test]
+fn a_release_with_a_broken_reference_is_not_chosen() {
+    let mut files = org_files();
+    // The highest serial names a runner image the state does not carry.
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&release_file("2027.01", 9, &[], false)).unwrap();
+    v["images"]["runner"]["version"] = serde_json::json!("9.9.9");
+    files.insert(
+        "releases/2027.01.json".into(),
+        serde_json::to_vec(&v).unwrap(),
+    );
+    let f = Fakes::with_files("broken-release", files);
+    run(&f).unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let y = controld::state::StartYaml::read(&f.ctl("start.yaml"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(y.release.as_deref(), Some("2026.12"));
+}

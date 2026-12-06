@@ -906,7 +906,18 @@ fn take_file_once() {
     assert!(e.runtime.changes().is_empty());
     let (s, _) = send(&r.controller_socket, "POST", "/i3cm/take-file", b"");
     assert_eq!(s, 403);
-    let mut files = org_files();
+    let mut files = org_files_for_releases();
+    // The kernel image of the release first without the role of the helper.
+    files.insert(
+        "images/ghcr.io/i3cm-org/i3cm-base/1.0.0.json".into(),
+        trustcheck::testing::image_file(
+            "ghcr.io/i3cm-org/i3cm-base",
+            "1.0.0",
+            DIGEST,
+            &["kernel"],
+            "own",
+        ),
+    );
     files.insert(
         "releases/2026.12.json".into(),
         release_file("2026.12", 1, &["cli-out"], false),
@@ -1012,7 +1023,7 @@ fn take_file_refused_while_the_volume_is_carried() {
         "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "basis"}}]});
     *e.runtime.volumes.lock().unwrap() = handler_vol;
     let r = proxyd::start(e.config(true)).unwrap();
-    let mut files = org_files();
+    let mut files = org_files_for_releases();
     files.insert(
         "releases/2026.12.json".into(),
         release_file("2026.12", 1, &["cli-out"], false),
@@ -1106,4 +1117,55 @@ fn a_volume_returned_silently_without_the_label_is_foreign() {
     );
     // Neither used nor deleted.
     assert!(e.runtime.changes().iter().all(|c| c.method != "DELETE"));
+}
+
+#[test]
+fn inspect_of_networks_and_volumes_is_checked_and_filtered() {
+    let handler: Handler = Arc::new(|r: &Recorded| match r.path() {
+        "/v1.44/networks/i3cm-P-ctl" => Some((
+            200,
+            serde_json::to_vec(&json!({"Name": "i3cm-P-ctl", "Labels": basis_labels()})).unwrap(),
+        )),
+        "/v1.44/networks/other-net" => Some((
+            200,
+            serde_json::to_vec(&json!({"Name": "other-net", "Labels": {"i3cm.instance": "other"}}))
+                .unwrap(),
+        )),
+        "/v1.44/volumes/i3cm_pgdata" => Some((
+            200,
+            serde_json::to_vec(&json!({"Name": "i3cm_pgdata", "Labels": basis_labels()})).unwrap(),
+        )),
+        "/v1.44/volumes/broken" => Some((200, b"not json".to_vec())),
+        "/v1.44/info" => Some((200, b"{oops".to_vec())),
+        _ => None,
+    });
+    let e = env_with("inspect", Some(handler));
+    let r = e.start();
+    let get = |t: &str| send(&r.controller_socket, "GET", t, b"");
+    let (s, b) = get("/v1.44/networks/i3cm-P-ctl");
+    assert_eq!((s, b["Name"].as_str()), (200, Some("i3cm-P-ctl")), "{b}");
+    let (s, b) = get("/v1.44/volumes/i3cm_pgdata");
+    assert_eq!(s, 200, "{b}");
+    // Without the label of the instance: as if not there.
+    let (s, b) = get("/v1.44/networks/other-net");
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (404, Some("object.not_found")),
+        "{b}"
+    );
+    // Not JSON: refused.
+    let (s, b) = get("/v1.44/volumes/broken");
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (502, Some("runtime.invalid_answer")),
+        "{b}"
+    );
+    let (s, b) = get("/v1.44/info");
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (502, Some("runtime.invalid_answer")),
+        "{b}"
+    );
+    // A query or a body is not part of an inspect.
+    assert_eq!(get("/v1.44/networks/i3cm-P-ctl?verbose=1").0, 403);
 }

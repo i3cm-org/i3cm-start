@@ -367,6 +367,12 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
             filter_answer = true;
             no_body()
         }
+        // Inspect of a network or volume: the proxy holds the answer, checks it is JSON and
+        // answers 404 for an object without the label of this instance.
+        ("GET", ["networks", _] | ["volumes", _]) => {
+            only_keys(&query, &[])?;
+            no_body()
+        }
         ("DELETE", ["networks", id]) => {
             only_keys(&query, &[])?;
             no_body()?;
