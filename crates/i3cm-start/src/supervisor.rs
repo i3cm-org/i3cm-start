@@ -38,6 +38,9 @@ pub struct ChildSpec {
     pub name: &'static str,
     /// How it is started.
     pub spawn: Spawn,
+    /// From which run time on an end with 0 is an intended end (started again at once);
+    /// `None`: the child knows no intended end, an end with 0 counts as a crash.
+    pub intended_exit: Option<Duration>,
 }
 
 struct Slot {
@@ -61,11 +64,13 @@ pub fn backoff(failures: u32) -> Duration {
 }
 
 /// An end within this time after the start counts toward `child.crash_loop`, whatever the
-/// exit code (except exit 4); a longer run resets the count and the pause.
+/// exit code (except exit 4); a longer run resets this count only.
 pub const QUICK: Duration = Duration::from_secs(1);
 /// Ends within [`QUICK`] in a row after which a child is reported as `child.crash_loop` and
 /// tried again only every [`SLOW_RETRY`]. Only exit 4 stops a child for good.
 pub const MAX_QUICK: u32 = 3;
+/// A run after which the pause after a crash starts over at its first step.
+pub const CALM: Duration = Duration::from_secs(60);
 /// Pause between tries of a child in `child.crash_loop`.
 pub const SLOW_RETRY: Duration = Duration::from_secs(60);
 /// How often a child stopped for good is reported again.
@@ -151,15 +156,17 @@ impl Supervisor {
                     (self.log)(format!("halted {line}"));
                 }
                 Err(e) => {
+                    // A start that does not succeed counts as an end in the first second.
                     s.failures += 1;
                     s.quick += 1;
-                    let pause = if s.quick >= MAX_QUICK {
+                    let looping = s.quick >= MAX_QUICK || backoff(s.failures) >= SLOW_RETRY;
+                    let pause = if looping {
                         SLOW_RETRY
                     } else {
                         backoff(s.failures)
                     };
                     s.next_start = now + pause;
-                    let what = if s.quick >= MAX_QUICK {
+                    let what = if looping {
                         "child.crash_loop"
                     } else {
                         "child.start_failed"
@@ -195,36 +202,13 @@ impl Supervisor {
             Exit::Code(c) => format!("exit {c}"),
             Exit::Signal(n) => format!("signal {n}"),
         };
-        if ran >= QUICK {
-            // A run of more than a second resets the count and the pause: an intended end
-            // (the controller never ends on purpose within its first 2 s) starts again at
-            // once, even after crashes before it.
+        // Two counters: ends within the first second (reset by a longer run), and the pause
+        // (1 s, doubling to 60 s; it starts over only after a run of 60 s or after an
+        // intended end).
+        let intended = exit == Exit::Code(0) && s.spec.intended_exit.is_some_and(|d| ran >= d);
+        if intended {
             s.quick = 0;
             s.failures = 0;
-            if exit == Exit::Code(0) {
-                s.next_start = now;
-                (self.log)(format!(
-                    "notice child.ended {} (exit 0); started again at once",
-                    s.spec.name
-                ));
-                return true;
-            }
-        } else {
-            s.quick += 1;
-        }
-        if s.quick >= MAX_QUICK {
-            s.next_start = now + SLOW_RETRY;
-            (self.log)(format!(
-                "notice child.crash_loop {} ended {} times within its first second (last: \
-                 {code}); next try in {} s; next: read its last lines and fix the cause",
-                s.spec.name,
-                s.quick,
-                SLOW_RETRY.as_secs()
-            ));
-            return true;
-        }
-        // A clean end starts again without a pause until the count reaches three.
-        if exit == Exit::Code(0) {
             s.next_start = now;
             (self.log)(format!(
                 "notice child.ended {} (exit 0); started again at once",
@@ -232,14 +216,36 @@ impl Supervisor {
             ));
             return true;
         }
-        // ASSUMPTION: an end with another code waits as after a crash; after a run of more
-        // than a second the pause starts over at its first step (1 s).
+        if ran >= QUICK {
+            s.quick = 0;
+        } else {
+            s.quick += 1;
+        }
+        if ran >= CALM {
+            s.failures = 0;
+        }
         s.failures += 1;
-        s.next_start = now + backoff(s.failures);
+        let pause = backoff(s.failures);
+        if s.quick >= MAX_QUICK || pause >= SLOW_RETRY {
+            s.next_start = now + SLOW_RETRY;
+            let why = if s.quick >= MAX_QUICK {
+                format!("ended {} times within its first second", s.quick)
+            } else {
+                format!("ended {} times in a row after a short run", s.failures)
+            };
+            (self.log)(format!(
+                "notice child.crash_loop {} {why} (last: {code}); next try in {} s; next: read \
+                 its last lines and fix the cause",
+                s.spec.name,
+                SLOW_RETRY.as_secs()
+            ));
+            return true;
+        }
+        s.next_start = now + pause;
         (self.log)(format!(
             "notice child.ended {} ({code}); next start in {} s",
             s.spec.name,
-            backoff(s.failures).as_secs()
+            pause.as_secs()
         ));
         true
     }

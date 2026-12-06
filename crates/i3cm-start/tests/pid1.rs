@@ -78,10 +78,12 @@ fn pid1_behaviour() {
             ChildSpec {
                 name: "controld",
                 spawn: spawn("trap 'exit 7' HUP; trap 'exit 0' TERM; while :; do sleep 0.05; done"),
+                intended_exit: None,
             },
             ChildSpec {
                 name: "proxyd",
                 spawn: spawn("trap '' TERM; while :; do sleep 0.05; done"),
+                intended_exit: None,
             },
         ],
         Box::new(move |line| l2.lock().unwrap().push(line)),
@@ -141,10 +143,12 @@ fn pid1_behaviour() {
             ChildSpec {
                 name: "case",
                 spawn: spawn("exit 4"),
+                intended_exit: None,
             },
             ChildSpec {
                 name: "loop",
                 spawn: spawn("exit 1"),
+                intended_exit: None,
             },
         ],
         Box::new(move |line| l2.lock().unwrap().push(line)),
@@ -198,6 +202,7 @@ fn pid1_behaviour() {
             ChildSpec {
                 name: "clean",
                 spawn: spawn("sleep 1.2; exit 0"),
+                intended_exit: Some(Duration::from_secs(2)),
             },
             ChildSpec {
                 name: "nodir",
@@ -206,6 +211,7 @@ fn pid1_behaviour() {
                         "state.bad_permissions cannot create ctl".into(),
                     ))
                 }),
+                intended_exit: None,
             },
         ],
         Box::new(move |line| l2.lock().unwrap().push(line)),
@@ -242,4 +248,97 @@ fn pid1_behaviour() {
         .any(|l| l.contains("clean (exit 0); started again at once")));
     drop(log);
     sup.shutdown(&[("clean", Duration::from_secs(2))]);
+}
+
+/// The two counters, with process ids that are only numbers (no process runs).
+#[test]
+fn x26_19_pauses_after_crashes_and_ends_with_zero() {
+    let s = Duration::from_secs;
+    let fake = |pid: u32| -> i3cm_start::supervisor::Spawn { Box::new(move || Ok(pid)) };
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l2 = log.clone();
+    let mut sup = Supervisor::new(
+        vec![
+            ChildSpec {
+                name: "child",
+                spawn: fake(900_001),
+                intended_exit: None,
+            },
+            ChildSpec {
+                name: "controld",
+                spawn: fake(900_002),
+                intended_exit: Some(s(2)),
+            },
+            ChildSpec {
+                name: "proxyd",
+                spawn: fake(900_003),
+                intended_exit: None,
+            },
+        ],
+        Box::new(move |line| l2.lock().unwrap().push(line)),
+    );
+    // A child ends ten times after 2 s with code 1: pauses 1, 2, 4 … and child.crash_loop
+    // once the pause reaches 60 s.
+    let mut now = Instant::now();
+    sup.start_due(now);
+    let mut pauses = vec![];
+    for _ in 0..10 {
+        now += s(2);
+        assert!(sup.ended(900_001, Exit::Code(1), now));
+        // The earliest moment it starts again.
+        let mut t = now;
+        while {
+            sup.start_due(t);
+            sup.pid_of("child").is_none()
+        } {
+            t += Duration::from_millis(500);
+        }
+        pauses.push(t.duration_since(now).as_secs());
+        now = t;
+    }
+    assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
+    let crash_loops = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("notice child.crash_loop child "))
+        .count();
+    assert_eq!(crash_loops, 4);
+    // The controller ends after 2 s with 0: started again at once.
+    let start = now;
+    sup.start_due(start);
+    now = start + s(2);
+    sup.ended(900_002, Exit::Code(0), now);
+    sup.start_due(now);
+    assert!(sup.pid_of("controld").is_some());
+    // After 1.5 s with 0: like a crash, with a growing pause.
+    let mut waits = vec![];
+    for _ in 0..2 {
+        now += Duration::from_millis(1500);
+        sup.ended(900_002, Exit::Code(0), now);
+        sup.start_due(now);
+        assert!(sup.pid_of("controld").is_none());
+        let mut t = now;
+        while {
+            sup.start_due(t);
+            sup.pid_of("controld").is_none()
+        } {
+            t += Duration::from_millis(500);
+        }
+        waits.push(t.duration_since(now).as_secs());
+        now = t;
+    }
+    assert_eq!(waits, [1, 2]);
+    // The proxy ends after 2 s with 0: a pause as after a crash.
+    now += s(2);
+    sup.ended(900_003, Exit::Code(0), now);
+    sup.start_due(now);
+    assert!(sup.pid_of("proxyd").is_none());
+    sup.start_due(now + s(1));
+    assert!(sup.pid_of("proxyd").is_some());
+    // A run of 60 s lets the pause start over.
+    now += s(1) + s(61);
+    sup.ended(900_003, Exit::Code(1), now);
+    sup.start_due(now + s(1));
+    assert!(sup.pid_of("proxyd").is_some());
 }

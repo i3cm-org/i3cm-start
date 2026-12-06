@@ -373,6 +373,8 @@ impl State {
                                 spawn: Box::new(move || {
                                     Ok(spawn(proxyd_command(&settings), "proxyd", r1.clone())?)
                                 }),
+                                // The proxy knows no intended end with 0.
+                                intended_exit: None,
                             },
                             ChildSpec {
                                 name: "controld",
@@ -394,6 +396,8 @@ impl State {
                                     }
                                     Ok(spawn(controld_command(), "controld", r2.clone())?)
                                 }),
+                                // The controller never ends on purpose within its first 2 s.
+                                intended_exit: Some(controld::MIN_RUN),
                             },
                         ],
                         Box::new(|line| say(&line)),
