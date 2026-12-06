@@ -317,6 +317,10 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
     if a.code != 0 || a.data["unchanged"] == true {
         return a;
     }
+    // Installed already, only the restart of the kernel is missing: no new approval.
+    if a.data["restartPending"] == true {
+        return host.controller(&ctl);
+    }
     // 5. The proxy approves exactly this file once.
     let body = serde_json::to_vec(&json!({ "file": file, "sha256": sha })).expect("JSON");
     match host.admin("POST", "/admin/dev-install", &body) {

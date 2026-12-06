@@ -310,6 +310,8 @@ pub struct World {
     pub db_cli: Vec<Vec<String>>,
     /// The runtime refuses to delete volumes (in use).
     pub volume_in_use: bool,
+    /// The runtime fails to start the kernel.
+    pub kernel_start_fails: bool,
     pub trust_updates: u32,
     pub release: Option<String>,
     /// `listed` of `GET /i3cm/self`.
@@ -653,6 +655,9 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                     b.status = "exited".into();
                     b.exit = exit;
                     b.logs = out;
+                }
+                Role::Kernel if w.kernel_start_fails => {
+                    return (500, br#"{"message":"cannot start"}"#.to_vec());
                 }
                 _ => {
                     w.boxes.get_mut(&cid).unwrap().status = "running".into();
@@ -1248,6 +1253,7 @@ impl Fakes {
             kernel_cli: vec![],
             db_cli: vec![],
             volume_in_use: false,
+            kernel_start_fails: false,
             trust_updates: 0,
             release: None,
             listed: "unverifiable".into(),

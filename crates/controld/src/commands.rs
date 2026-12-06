@@ -202,7 +202,8 @@ impl Shared {
                 }
                 return a;
             }
-            let same = op.op == name;
+            // A restart of the kernel left open by dev-install is finished by dev-install.
+            let same = op.op == name || (op.op == "kernel-restart" && name == "dev-install");
             if CHANGING.contains(&name) && !same {
                 return self.refused(
                     &req,
@@ -1072,12 +1073,25 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     };
     if installed.has(&file, &sha) {
         drop_incoming(c);
-        let size = installed
-            .packages
-            .iter()
-            .find(|p| p.file == file)
-            .map(|p| json!(p.size))
-            .unwrap_or(Value::Null);
+        let entry = installed.packages.iter().find(|p| p.file == file);
+        let size = entry.map(|p| json!(p.size)).unwrap_or(Value::Null);
+        // Installed, but the restart that makes it take effect did not end: finish it.
+        if entry.is_some_and(|p| !p.kernel_restarted) {
+            if req.has("--check") {
+                let mut d = data(size, false);
+                d["restartPending"] = json!(true);
+                return Ok(Answer::ok("", d));
+            }
+            c.finish_dev_install(&file)?;
+            return Ok(Answer::ok(
+                format!(
+                    "{name} {version} (sha256 {sha}) was installed; the restart of the kernel \
+                     is now done\n"
+                ),
+                json!({"file": file, "name": name, "version": version, "sha256": sha,
+                       "size": size, "unchanged": false, "restartFinished": true}),
+            ));
+        }
         return Ok(Answer::ok(
             format!("{name} {version} (sha256 {sha}) is installed already; nothing changed\n"),
             data(size, true),

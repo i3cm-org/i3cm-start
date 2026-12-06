@@ -1183,7 +1183,7 @@ impl Ctl {
 
     /// Finishes a restart of the kernel that `op.json` names as open: the kernel is started
     /// if it stands, and awaited; it is not restarted a second time.
-    fn s6_open_restart(&mut self) -> Result<(), Stop> {
+    pub(crate) fn s6_open_restart(&mut self) -> Result<(), Stop> {
         if self
             .open_op
             .as_ref()

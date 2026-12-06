@@ -649,3 +649,38 @@ fn a_call_that_fails_anyway_leaves_no_approval() {
         .map(|mut d| d.next().is_none())
         .unwrap_or(true));
 }
+
+#[test]
+fn a_failed_kernel_restart_is_finished_by_the_next_dev_install() {
+    let (f, shared, _) = started("dev-restart");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, DEV_PKG);
+    let file = "acme-tool-1.0.0.tar.gz";
+    f.w().kernel_start_fails = true;
+    let a = controld::hostcmd::run(&h, &dev(file));
+    assert_ne!(a.code, 0, "{a:?}");
+    let d = controld::certs::DevInstalled::read(&f.ctl("dev-installed.json")).unwrap();
+    assert!(!d.packages[0].kernel_restarted);
+    // The same call again: not "installed already", but the restart is finished, without a
+    // new approval and without installing again.
+    f.w().kernel_start_fails = false;
+    let installs = f.w().installed.len();
+    let a = controld::hostcmd::run(&h, &dev(file));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(a.data["restartFinished"], true, "{a:?}");
+    assert_eq!(f.w().installed.len(), installs);
+    let approvals = h
+        .admin_calls
+        .borrow()
+        .iter()
+        .filter(|c| *c == "/admin/dev-install")
+        .count();
+    assert_eq!(approvals, 1);
+    assert!(proxy.latch().dev_packages.is_empty());
+    assert!(!f.ctl("op.json").exists());
+    let d = controld::certs::DevInstalled::read(&f.ctl("dev-installed.json")).unwrap();
+    assert!(d.packages[0].kernel_restarted);
+    // Now it is installed already.
+    let a = controld::hostcmd::run(&h, &dev(file));
+    assert_eq!(a.data["unchanged"], true, "{a:?}");
+}

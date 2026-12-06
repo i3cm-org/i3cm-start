@@ -493,6 +493,14 @@ pub struct DevPackage {
     pub size: u64,
     /// Time of the installation (RFC 3339).
     pub installed: String,
+    /// `false` between the installation in the kernel and the end of the restart of the
+    /// kernel that makes it take effect; the next `dev-install` of the same file finishes it.
+    #[serde(rename = "kernelRestarted", default = "restarted_default")]
+    pub kernel_restarted: bool,
+}
+
+fn restarted_default() -> bool {
+    true
 }
 
 impl DevInstalled {
@@ -560,11 +568,36 @@ impl Ctl {
             sha256: sha256.to_string(),
             size: content.len() as u64,
             installed: files::format_time(self.cfg.now()),
+            kernel_restarted: false,
         };
         installed.packages.retain(|p| p.file != file);
         installed.packages.push(entry.clone());
         installed.write(&path)?;
-        self.restart_kernel()?;
-        Ok(entry)
+        self.finish_dev_install(file)
+    }
+
+    /// Restarts the kernel for an installed development package and records that it took
+    /// effect. A failed restart leaves the entry marked as waiting for it.
+    pub fn finish_dev_install(&mut self, file: &str) -> Result<DevPackage, Stop> {
+        // A restart left open by a failed attempt is finished, not begun again.
+        let op = crate::state::Operation::read(&self.cfg.paths.ctl_file("op.json"))?;
+        if op.as_ref().is_some_and(|o| o.op == "kernel-restart") {
+            self.open_op = op;
+            self.s6_open_restart()?;
+            self.open_op = None;
+        } else {
+            self.restart_kernel()?;
+        }
+        let path = self.cfg.paths.ctl_file("dev-installed.json");
+        let mut installed = DevInstalled::read(&path)?;
+        let entry = installed
+            .packages
+            .iter_mut()
+            .find(|p| p.file == file)
+            .ok_or_else(|| Stop::failed("dev.unknown", format!("{file} is not recorded")))?;
+        entry.kernel_restarted = true;
+        let done = entry.clone();
+        installed.write(&path)?;
+        Ok(done)
     }
 }
