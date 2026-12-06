@@ -666,3 +666,100 @@ fn the_first_choice_after_ready_is_only_the_release_for_the_own_version() {
     let (s, b) = choose("2026.10");
     assert_eq!(s, 200, "{b}");
 }
+
+/// A state of an earlier build: the choice without the version per image. Asking for the
+/// existing choice fills it, only while the list names the same set, serial and digests.
+#[test]
+fn versions_of_a_choice_from_an_earlier_build_are_filled_from_the_same_release() {
+    let e = env("versions-fill");
+    let r = e.start();
+    let mut files = org_files_for_releases();
+    files.insert(
+        "releases/2026.12.json".into(),
+        release_file("2026.12", 5, &[], false),
+    );
+    let update = |r: &proxyd::Running, v: u64, f: &Files| {
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(v, f),
+        );
+        assert_eq!(s, 200, "{b}");
+    };
+    let choose = |r: &proxyd::Running| {
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            br#"{"set":"2026.12"}"#,
+        );
+        assert_eq!(s, 200, "{b}");
+    };
+    update(&r, 1, &files);
+    choose(&r);
+    assert!(!r.proxy.latch().release.versions.is_empty());
+    drop(r);
+    // Rewrite the state as an earlier build left it: no versions.
+    let strip = || {
+        let mut latch: proxyd::store::Latch = proxyd::store::read(&e.state, "latch.json", uid())
+            .unwrap()
+            .unwrap();
+        latch.release.versions.clear();
+        proxyd::store::write(&e.state, "latch.json", &latch).unwrap();
+    };
+    strip();
+    let run = |n: &str| {
+        let dir = e.run.join(n);
+        std::fs::create_dir(&dir).unwrap();
+        let mut cfg = e.config(true);
+        cfg.run_dir = dir;
+        proxyd::start(cfg).unwrap()
+    };
+    let r = run("second");
+    assert!(r.proxy.latch().release.versions.is_empty());
+    let (_, t) = send(&r.controller_socket, "GET", "/i3cm/trust", b"");
+    assert!(
+        t["release"]["versions"]
+            .as_object()
+            .is_none_or(|o| o.is_empty()),
+        "{t}"
+    );
+    // The same set, serial and digests: filled, nothing else changes.
+    let before = r.proxy.latch().release;
+    choose(&r);
+    let after = r.proxy.latch().release;
+    assert_eq!(
+        after.versions.get("kernel").map(String::as_str),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        (after.set.as_str(), after.serial, &after.images),
+        (before.set.as_str(), before.serial, &before.images)
+    );
+    let (_, t) = send(&r.controller_socket, "GET", "/i3cm/trust", b"");
+    assert_eq!(t["release"]["versions"]["kernel"], "1.0.0", "{t}");
+    drop(r);
+    // The list names the set with the same serial but another kernel digest: not filled.
+    strip();
+    let r = run("third");
+    let mut other = files.clone();
+    let kernel = other
+        .keys()
+        .find(|k| k.starts_with("images/ghcr.io/i3cm-org/i3cm-base/"))
+        .cloned()
+        .unwrap();
+    other.insert(
+        kernel.clone(),
+        trustcheck::testing::image_file(
+            "ghcr.io/i3cm-org/i3cm-base",
+            "1.0.0",
+            &"9".repeat(64),
+            &["kernel", "kernel-cli", "pkg"],
+            "own",
+        ),
+    );
+    update(&r, 2, &other);
+    choose(&r);
+    assert!(r.proxy.latch().release.versions.is_empty());
+}
