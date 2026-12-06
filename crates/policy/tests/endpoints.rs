@@ -917,3 +917,46 @@ fn the_set_of_admitted_post_paths_is_pinned() {
         ]
     );
 }
+
+/// The same for `PUT` and `DELETE`: the changing calls with other methods the policy admits.
+#[test]
+fn the_set_of_admitted_put_and_delete_paths_is_pinned() {
+    let s = solo_dev();
+    let v = view(&s);
+    let candidates = [
+        ("PUT", "/v1.44/containers/abc/archive"),
+        ("PUT", "/v1.44/containers/abc"),
+        ("PUT", "/v1.44/volumes/abc"),
+        ("PUT", "/v1.44/images/abc"),
+        ("PUT", "/v1.44/networks/abc"),
+        ("PUT", "/v1.44/exec/abc"),
+        ("DELETE", "/v1.44/containers/abc"),
+        ("DELETE", "/v1.44/containers/abc/archive"),
+        ("DELETE", "/v1.44/images/abc"),
+        ("DELETE", "/v1.44/networks/abc"),
+        ("DELETE", "/v1.44/volumes/abc"),
+        ("DELETE", "/v1.44/exec/abc"),
+        ("DELETE", "/v1.44/plugins/abc"),
+        ("DELETE", "/v1.44/secrets/abc"),
+        ("DELETE", "/v1.44/configs/abc"),
+        ("DELETE", "/v1.44/swarm/leave"),
+    ];
+    let admitted: Vec<(&str, &str)> = candidates
+        .iter()
+        .copied()
+        .filter(|(m, t)| match call(&s, &v, m, t) {
+            policy::Verdict::Allow => true,
+            policy::Verdict::Deny(d) => d.code != "endpoint.not_allowed",
+        })
+        .collect();
+    assert_eq!(
+        admitted,
+        [
+            ("PUT", "/v1.44/containers/abc/archive"),
+            ("DELETE", "/v1.44/containers/abc"),
+            ("DELETE", "/v1.44/images/abc"),
+            ("DELETE", "/v1.44/networks/abc"),
+            ("DELETE", "/v1.44/volumes/abc"),
+        ]
+    );
+}

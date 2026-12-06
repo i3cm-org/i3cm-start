@@ -691,6 +691,14 @@ fn the_window_of_a_reset_lets_only_reading_and_stop_pass() {
             br#"{"Name":"i3cm_data"}"#.to_vec(),
         ),
         ("DELETE", "/v1.44/volumes/i3cm_data", vec![]),
+        // Every PUT and DELETE the policy admits at all (pinned in the policy's tests).
+        (
+            "PUT",
+            "/v1.44/containers/abc/archive?path=/x",
+            vec![0; 1024],
+        ),
+        ("DELETE", "/v1.44/images/abc", vec![]),
+        ("DELETE", "/v1.44/networks/i3cm-basis", vec![]),
         // The own container is never stopped through the window.
         ("POST", &own_stop, vec![]),
     ];
