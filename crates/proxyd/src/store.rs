@@ -200,6 +200,10 @@ pub struct Latch {
     pub host: String,
     /// The release the controller chose; its features come from the verified target.
     pub release: ReleaseDoc,
+    /// The choice before the current one (a higher serial pushed it here); its images stay
+    /// allowed until it is dropped or the next choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_release: Option<ReleaseDoc>,
     /// Releases of the verified list of i3cm-org (a derived table like `images`).
     // ASSUMPTION: the proxy keeps the releases it verified in `latch.json`, so that
     // `POST /i3cm/release` can answer from its own verification after a restart.
@@ -210,6 +214,13 @@ pub struct Latch {
     /// The highest backup volume name ever closed (never falls); empty: none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub backup_closed_up_to: String,
+    /// One-time approvals of a release choice; stays empty until `upgrade` is built (the
+    /// admin call is blocked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_once: Vec<serde_json::Value>,
+    /// One-time approvals of `rejoin`; stays empty until `rejoin` is built.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejoin_once: Vec<serde_json::Value>,
     /// Host networks no network of the instance may overlap (read at every start).
     pub avoid_subnets: Vec<String>,
     /// SHA-256 over all fields before.
@@ -227,6 +238,9 @@ pub struct ReleaseDoc {
     pub serial: u64,
     /// `kernel.features` of the verified target.
     pub features: Vec<String>,
+    /// The image per role: `<name>@sha256:<hex>`; survives every trust update.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, String>,
 }
 
 /// One verified release.
@@ -241,6 +255,9 @@ pub struct ReleaseTableDoc {
     pub features: Vec<String>,
     /// Withdrawn.
     pub withdrawn: bool,
+    /// The image per role: `<name>@sha256:<hex>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, String>,
 }
 
 /// One list in `trust.json`.

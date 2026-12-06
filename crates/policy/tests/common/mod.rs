@@ -178,6 +178,7 @@ pub fn named_state(instance: &str) -> ProxyState {
         ],
         dev_packages: vec![],
         backup_open: None,
+        release_images: None,
         runtime: RuntimeKind::Podman,
         userns_blocks: true,
         block_limit: 16,

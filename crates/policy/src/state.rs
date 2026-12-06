@@ -100,6 +100,17 @@ pub struct ImageRule {
     pub source: Source,
 }
 
+/// An image the chosen release (or the previous choice) names for a role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseImage {
+    /// The role.
+    pub role: Role,
+    /// Canonical name without digest.
+    pub name: String,
+    /// 64 lowercase hex digits.
+    pub digest: String,
+}
+
 /// A package file of a verified list: the only files `pkg` accepts besides approved
 /// development packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +274,9 @@ pub struct ProxyState {
     pub dev_packages: Vec<DevPackage>,
     /// Name of the backup volume being written, if any.
     pub backup_open: Option<String>,
+    /// The images of the chosen release and of the previous choice; the roles of the base
+    /// set, `drone` and `runner` take only these. `None`: not checked (outside the proxy).
+    pub release_images: Option<Vec<ReleaseImage>>,
     /// Kind of runtime.
     pub runtime: RuntimeKind,
     /// The runtime accepts a fixed UID block per container (`UsernsMode`).

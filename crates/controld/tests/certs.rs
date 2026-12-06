@@ -455,6 +455,20 @@ fn a_development_package_is_installed_once() {
         })
         .unwrap_or_else(|| panic!("{log}"));
     assert!(line.contains("acme-tool") && line.contains(&controld::files::sha256_hex(DEV_PKG)));
+    // The same name with another content replaces it; the line names both checksums.
+    let other = b"another build of the tool";
+    let h2 = host(&f, &shared, other);
+    let a = controld::hostcmd::run(&h2, &dev(file));
+    assert_eq!(a.code, 0, "{a:?}");
+    let old = controld::files::sha256_hex(DEV_PKG);
+    assert_eq!(a.data["previousSha256"], old.as_str());
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    assert!(
+        log.lines().any(|l| l.contains(&old)
+            && l.contains(&controld::files::sha256_hex(other))
+            && l.contains("previousSha256")),
+        "{log}"
+    );
 }
 
 #[test]

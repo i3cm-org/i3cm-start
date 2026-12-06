@@ -60,9 +60,15 @@ struct HostBody {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ReleaseBody {
     set: String,
+    /// Drop the previous choice (only for the set chosen now).
+    #[serde(default)]
+    drop_previous: bool,
+    /// Keep the previous choice; the choice displaced now is dropped instead.
+    #[serde(default)]
+    keep_previous: bool,
 }
 
 /// An id of the host object: `[A-Za-z0-9._-]`, 1 to 64 characters.
@@ -548,6 +554,7 @@ impl Proxy {
             .filter_map(|d| d.as_str().map(str::to_string))
             .collect();
         let inner = self.lock();
+        let ready = inner.latch.ready;
         let verified = inner
             .latch
             .targets_version
@@ -559,6 +566,7 @@ impl Proxy {
         Answer::json(
             200,
             json!({
+                "ready": ready,
                 "imageId": image_id,
                 "repoDigests": repo_digests,
                 "listed": listed,
@@ -619,20 +627,48 @@ impl Proxy {
         if r.withdrawn {
             return Answer::deny(403, "release.withdrawn", "the release is withdrawn");
         }
-        if r.serial < inner.latch.release.serial {
+        let current = inner.latch.release.clone();
+        let same_set = !current.set.is_empty() && current.set == r.set;
+        // After "ready" another set only with a one-time approval; the admin call that gives
+        // it is not built yet, so none exists.
+        if inner.latch.ready && !same_set {
+            return Answer::deny(
+                403,
+                "release.not_approved",
+                "after ready another release is chosen only with an approval",
+            );
+        }
+        if r.serial < current.serial
+            || (r.serial == current.serial && !current.set.is_empty() && !same_set)
+        {
             return Answer::deny(
                 403,
                 "release.stale",
-                "the serial of the release is lower than the current one",
+                "the serial of the release is lower than the current one, or taken by another set",
+            );
+        }
+        if b.drop_previous && !same_set {
+            return Answer::deny(
+                403,
+                "release.drop_other",
+                "the previous choice is dropped only together with the set chosen now",
             );
         }
         let had_out = crate::features_of(&inner.latch.release.features).cli_out;
         let mut latch = inner.latch.clone();
-        latch.release = crate::store::ReleaseDoc {
+        let chosen = crate::store::ReleaseDoc {
             set: r.set.clone(),
             serial: r.serial,
             features: r.features.clone(),
+            images: r.images.clone(),
         };
+        if b.drop_previous {
+            latch.previous_release = None;
+        } else if r.serial > current.serial && !current.set.is_empty() && !b.keep_previous {
+            // A higher serial pushes the choice so far to the previous one.
+            latch.previous_release = Some(current);
+        }
+        latch.release = chosen;
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;
         }
@@ -790,6 +826,11 @@ impl Proxy {
                     serial: r.serial,
                     features: r.features.clone(),
                     withdrawn: r.withdrawn,
+                    images: r
+                        .images
+                        .iter()
+                        .map(|(role, (n, d))| (role.clone(), format!("{n}@sha256:{d}")))
+                        .collect(),
                 })
                 .collect();
         }

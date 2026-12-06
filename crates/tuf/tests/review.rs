@@ -438,6 +438,7 @@ fn proxy_state(org_root: &[u8], acme_root: &[u8]) -> policy::ProxyState {
         host_routes: vec![],
         dev_packages: vec![],
         backup_open: None,
+        release_images: None,
         runtime: RuntimeKind::Podman,
         userns_blocks: true,
         block_limit: 4,

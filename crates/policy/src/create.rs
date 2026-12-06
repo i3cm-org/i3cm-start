@@ -558,6 +558,28 @@ fn check_image(
             format!("image {} may not take the role {role}", image.name),
         );
     }
+    // The roles a release names take only the image of the chosen release or of the
+    // previous choice, not any image of the list with that role.
+    // ASSUMPTION: the helpers (kernel-cli, db-cli, pkg, secret) and the roles of a
+    // deployment besides drone and runner are not bound to the release in this build.
+    let bound = matches!(
+        role,
+        Role::Db | Role::Kernel | Role::Ui | Role::Proxy | Role::Drone | Role::Runner
+    );
+    if let Some(named) = state.release_images.as_ref().filter(|_| bound) {
+        if !named
+            .iter()
+            .any(|r| r.role == role && r.name == image.name && r.digest == image.digest)
+        {
+            return deny(
+                "image.not_in_release",
+                format!(
+                    "the chosen release names another image for the role {role} than {}",
+                    image.name
+                ),
+            );
+        }
+    }
     Ok(image)
 }
 

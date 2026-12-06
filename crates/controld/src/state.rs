@@ -119,6 +119,10 @@ pub struct StartYaml {
     pub operator_tenant: Option<String>,
     /// The chosen release; `null` until the list stage chose one.
     pub release: Option<String>,
+    /// The release before the running one (set by `upgrade`, which is not in this build:
+    /// always `null` here); its images stay in use for seven days.
+    #[serde(default)]
+    pub previous_release: Option<PreviousRelease>,
     /// `stop-all` is in force.
     pub stopped: bool,
     /// Time zone of the kernel.
@@ -127,8 +131,20 @@ pub struct StartYaml {
     pub limits: Limits,
 }
 
+/// `previousRelease` of `start.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviousRelease {
+    /// Name of the set.
+    pub set: String,
+    /// Image references `<name>@sha256:<hex>`.
+    pub images: Vec<String>,
+    /// Since when it is the previous one.
+    pub since: String,
+}
+
 /// The order of the keys in the file.
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 21] = [
     "format",
     "instance",
     "mode",
@@ -146,6 +162,7 @@ const KEYS: [&str; 20] = [
     "operator",
     "operatorTenant",
     "release",
+    "previousRelease",
     "stopped",
     "timeZone",
     "limits",
@@ -185,6 +202,7 @@ impl StartYaml {
             // field is `null`; the proposed name `ops` is set once the stage creates it.
             operator_tenant: None,
             release: None,
+            previous_release: None,
             stopped: false,
             // ASSUMPTION: time zone `UTC` and the size classes db M, kernel L, entrance S,
             // ui S; the specification names the fields but no defaults.

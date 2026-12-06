@@ -1542,3 +1542,46 @@ fn the_durable_container_of_the_launcher_is_never_created_through_the_proxy() {
         }
     }
 }
+
+#[test]
+fn roles_of_a_release_take_only_the_image_it_names() {
+    use policy::state::ReleaseImage;
+    for role in [Role::Kernel, Role::Db, Role::Drone] {
+        let mut s = solo_dev();
+        let v = if role == Role::Drone {
+            view_with_egress(&s)
+        } else {
+            view(&s)
+        };
+        let (name, body) = valid(&s, role);
+        let reference = body["Image"].as_str().unwrap().to_string();
+        let (image, digest) = reference.split_once("@sha256:").unwrap();
+        // Not named by the chosen release (nothing chosen, or another digest): refused.
+        s.release_images = Some(vec![]);
+        assert_deny(&create(&s, &v, &name, &body), "image.not_in_release");
+        s.release_images = Some(vec![ReleaseImage {
+            role,
+            name: image.into(),
+            digest: "0".repeat(64),
+        }]);
+        assert_deny(&create(&s, &v, &name, &body), "image.not_in_release");
+        // Named for another role: refused; named for this role: allowed.
+        s.release_images = Some(vec![ReleaseImage {
+            role: Role::Runner,
+            name: image.into(),
+            digest: digest.into(),
+        }]);
+        assert_deny(&create(&s, &v, &name, &body), "image.not_in_release");
+        s.release_images = Some(vec![ReleaseImage {
+            role,
+            name: image.into(),
+            digest: digest.into(),
+        }]);
+        assert_allow(&create(&s, &v, &name, &body));
+    }
+    // A helper is not bound to the release.
+    let mut s = solo_dev();
+    s.release_images = Some(vec![]);
+    let (name, body) = valid(&s, Role::DbCli);
+    assert_allow(&create(&s, &view(&s), &name, &body));
+}

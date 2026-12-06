@@ -359,11 +359,13 @@ pub fn check_release(
             return bad(path, &format!("images names the unknown role {role}"));
         }
         let target = format!("images/{}/{}.json", i.name, i.version);
+        // A release that is not withdrawn itself names no withdrawn target; a withdrawn
+        // release may (the publisher withdraws an image together with its releases).
         match files.get(&target) {
-            Some(TargetFile::Image(t)) if t.roles.iter().any(|x| x == role) && !t.withdrawn => {}
-            Some(TargetFile::Image(t)) if t.withdrawn => {
+            Some(TargetFile::Image(t)) if t.withdrawn && !r.withdrawn => {
                 return bad(path, &format!("{role}: {target} is withdrawn"))
             }
+            Some(TargetFile::Image(t)) if t.roles.iter().any(|x| x == role) => {}
             Some(TargetFile::Image(_)) => {
                 return bad(
                     path,
@@ -385,6 +387,9 @@ pub fn check_release(
         for (name, version) in map {
             let target = format!("{dir}/{name}/{version}.json");
             match files.get(&target) {
+                Some(TargetFile::Package(k, t)) if *k == kind && t.withdrawn && !r.withdrawn => {
+                    return bad(path, &format!("{target} is withdrawn"))
+                }
                 Some(TargetFile::Package(k, _)) if *k == kind => {}
                 _ => return bad(path, &format!("{target} is not a target of this state")),
             }

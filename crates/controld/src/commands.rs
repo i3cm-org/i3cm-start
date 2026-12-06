@@ -379,6 +379,30 @@ impl Shared {
             })
             .unwrap_or_default();
         let lists = org_list(&self.cfg);
+        // State directories set aside by reset-state, beside ctl/.
+        let ctl_dir = paths.ctl();
+        let discarded: Vec<String> = ctl_dir
+            .parent()
+            .and_then(|p| std::fs::read_dir(p).ok())
+            .map(|d| {
+                let mut v: Vec<String> = d
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter(|n| n.starts_with("ctl.discarded-"))
+                    .collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        let running = yaml.as_ref().and_then(|y| y.release.clone());
+        // The chosen release is the one the controller handed to the proxy; until `upgrade`
+        // exists it is the running one.
+        let chosen = self
+            .ctl
+            .try_lock()
+            .ok()
+            .and_then(|c| c.release.as_ref().map(|r| r.set.clone()))
+            .or_else(|| running.clone());
         let mut data = json!({
             "instance": yaml.as_ref().map(|y| y.instance.clone()),
             "mode": yaml.as_ref().map(|y| y.mode.clone()),
@@ -387,7 +411,10 @@ impl Shared {
             "stage": log.last_done(),
             "ready": log.ready,
             "stopped": yaml.as_ref().map(|y| y.stopped),
-            "release": yaml.as_ref().and_then(|y| y.release.clone()),
+            "release": running,
+            "releaseChosen": chosen,
+            "previousRelease": yaml.as_ref().and_then(|y| y.previous_release.as_ref().map(|p| p.set.clone())),
+            "discarded": discarded,
             "runtime": probe.as_ref().map(|p| json!({
                 "kind": if p.podman { "podman" } else { "docker" },
                 "version": p.version, "apiVersion": p.api_version})),
@@ -433,9 +460,13 @@ impl Shared {
             "ready",
             "stopped",
             "release",
+            "releaseChosen",
             "kernel",
         ] {
             line(&mut text, k, &data[k]);
+        }
+        for d in &discarded {
+            text.push_str(&format!("{:<12} {d}\n", "set aside"));
         }
         for b in &basis {
             text.push_str(&format!(
@@ -1202,15 +1233,27 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     }
     let content =
         crate::certs::take_incoming(&c.cfg.paths, &incoming, policy::archive::MAX_PACKAGE_FILE)?;
+    // The same name with another content: the new one replaces it; the line of the log
+    // names both checksums.
+    let previous = installed
+        .packages
+        .iter()
+        .find(|p| p.file == file)
+        .map(|p| p.sha256.clone());
     let p = c.dev_install(&file, &sha, &content)?;
-    Ok(Answer::ok(
-        format!(
-            "{name} {version} installed (sha256 {sha}, {} bytes); the kernel restarted\n\
-             next: an admin of the tenant activates it (POST /v1/modules/{name}/activate)\n",
-            p.size
-        ),
-        data(json!(p.size), false),
-    ))
+    let mut d = data(json!(p.size), false);
+    let mut text = format!(
+        "{name} {version} installed (sha256 {sha}, {} bytes); the kernel restarted\n",
+        p.size
+    );
+    if let Some(old) = &previous {
+        d["previousSha256"] = json!(old);
+        text.push_str(&format!("it replaces the content with sha256 {old}\n"));
+    }
+    text.push_str(&format!(
+        "next: an admin of the tenant activates it (POST /v1/modules/{name}/activate)\n"
+    ));
+    Ok(Answer::ok(text, d))
 }
 
 /// The volumes that hold the data of an instance.

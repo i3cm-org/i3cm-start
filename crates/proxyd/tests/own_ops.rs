@@ -259,3 +259,70 @@ fn releases_are_checked_against_the_state_they_come_with() {
         "{b}"
     );
 }
+
+#[test]
+fn the_choice_carries_its_images_and_the_previous_one() {
+    let e = env("previous");
+    let r = e.start();
+    let choose = |body: &str| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            body.as_bytes(),
+        )
+    };
+    let mut files = org_files_for_releases();
+    for (set, serial) in [("2026.10", 4), ("2026.11", 5), ("2026.12", 6)] {
+        files.insert(
+            format!("releases/{set}.json"),
+            release_file(set, serial, &[], false),
+        );
+    }
+    let update = |n: u64, files: &Files| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(n, files),
+        )
+        .0
+    };
+    assert_eq!(update(1, &files), 200);
+    assert_eq!(choose(r#"{"set":"2026.10"}"#).0, 200);
+    let l = r.proxy.latch();
+    assert_eq!(
+        l.release.images["kernel"],
+        format!("ghcr.io/i3cm-org/i3cm-base@sha256:{DIGEST}")
+    );
+    assert!(l.previous_release.is_none());
+    // A higher serial pushes the choice so far to the previous one.
+    assert_eq!(choose(r#"{"set":"2026.11"}"#).0, 200);
+    assert_eq!(r.proxy.latch().previous_release.unwrap().set, "2026.10");
+    // keepPrevious: the previous stays, the displaced choice goes.
+    assert_eq!(choose(r#"{"set":"2026.12","keepPrevious":true}"#).0, 200);
+    let l = r.proxy.latch();
+    assert_eq!(
+        (
+            l.release.set.as_str(),
+            l.previous_release.unwrap().set.as_str()
+        ),
+        ("2026.12", "2026.10")
+    );
+    // dropPrevious only together with the set chosen now.
+    let (s, b) = choose(r#"{"set":"2026.11","dropPrevious":true}"#);
+    assert_eq!(s, 403, "{b}");
+    assert_eq!(choose(r#"{"set":"2026.12","dropPrevious":true}"#).0, 200);
+    assert!(r.proxy.latch().previous_release.is_none());
+    // The choice survives a later state that no longer names it.
+    let mut later = org_files_for_releases();
+    later.insert(
+        "releases/2027.01.json".into(),
+        release_file("2027.01", 6, &[], false),
+    );
+    assert_eq!(update(2, &later), 200);
+    assert_eq!(r.proxy.latch().release.images.len(), 6);
+    // Another set with the same serial: stale.
+    let (s, b) = choose(r#"{"set":"2027.01"}"#);
+    assert_eq!((s, b["code"].as_str()), (403, Some("release.stale")), "{b}");
+}

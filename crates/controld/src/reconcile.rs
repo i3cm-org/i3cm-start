@@ -154,7 +154,11 @@ impl Ctl {
     // ASSUMPTION: the free space of the host is not visible through the proxy, so the rules
     // "below 20 % at once" and "below 10 % pull nothing" are not applied in this build.
     pub fn clean_images(&mut self) -> Result<Vec<String>, Stop> {
-        let wanted = self.wanted_images();
+        let mut wanted = self.wanted_images();
+        // The images of the previous release stay as well.
+        if let Some(p) = self.yaml.as_ref().and_then(|y| y.previous_release.as_ref()) {
+            wanted.extend(p.images.iter().cloned());
+        }
         let path = self.cfg.paths.ctl_file("images.json");
         let Some(bytes) = crate::files::read_optional(&path)? else {
             return Ok(vec![]);

@@ -128,6 +128,22 @@ fn references_point_to_targets_of_the_same_state() {
     assert!(check(&files, &release(&[]))
         .unwrap_err()
         .contains("withdrawn"));
+    // A withdrawn release may name it (the publisher withdraws both together).
+    let mut r = release(&[]);
+    r["withdrawn"] = json!(true);
+    check(&files, &r).unwrap();
+    // A withdrawn module: only a withdrawn release may name it.
+    let mut files = state();
+    let mut v: Value = serde_json::from_slice(&files["modules/base-mail/1.4.0.json"]).unwrap();
+    v["withdrawn"] = json!(true);
+    files.insert(
+        "modules/base-mail/1.4.0.json".into(),
+        serde_json::to_vec(&v).unwrap(),
+    );
+    assert!(check(&files, &release(&[]))
+        .unwrap_err()
+        .contains("withdrawn"));
+    check(&files, &r).unwrap();
     // A module that is not a target.
     let mut r = release(&[]);
     r["modules"]["base-chat"] = json!("1.0.0");

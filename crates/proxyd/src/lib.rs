@@ -173,6 +173,24 @@ pub struct Proxy {
     pub(crate) started: i64,
 }
 
+/// The images of the chosen release and of the previous choice, per role.
+fn release_images(l: &store::Latch) -> Vec<policy::state::ReleaseImage> {
+    l.previous_release
+        .iter()
+        .chain(std::iter::once(&l.release))
+        .flat_map(|r| r.images.iter())
+        .filter_map(|(role, reference)| {
+            let role = policy::role::Role::parse(role)?;
+            let (name, digest) = reference.split_once("@sha256:")?;
+            Some(policy::state::ReleaseImage {
+                role,
+                name: name.to_string(),
+                digest: digest.to_string(),
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn source_of(name: &str) -> Source {
     Source::of_list(name)
 }
@@ -709,6 +727,7 @@ impl Proxy {
                 })
                 .collect(),
             backup_open: l.backup_open.clone(),
+            release_images: Some(release_images(l)),
             runtime: probe.runtime,
             userns_blocks: probe.userns_blocks,
             block_limit: probe.block_limit,
@@ -905,6 +924,9 @@ fn first_latch(cfg: &Config) -> Latch {
         releases: vec![],
         backup_open: None,
         backup_closed_up_to: String::new(),
+        previous_release: None,
+        release_once: vec![],
+        rejoin_once: vec![],
         avoid_subnets: vec![],
         sha256: String::new(),
     }

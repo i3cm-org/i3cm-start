@@ -103,6 +103,7 @@ impl Inputs {
             host_routes: vec![],
             dev_packages: vec![],
             backup_open: None,
+            release_images: None,
             runtime: self.runtime,
             userns_blocks: self.userns_blocks,
             block_limit: 1,

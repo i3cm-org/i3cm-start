@@ -67,6 +67,9 @@ pub struct ReleaseInfo {
     pub features: Vec<String>,
     /// Withdrawn.
     pub withdrawn: bool,
+    /// The image per role: canonical name and digest (64 hex digits), from the image targets
+    /// of the same state.
+    pub images: BTreeMap<String, (String, String)>,
 }
 
 /// A verified trust update, ready to be applied with [`ProxyState::apply_trust_update`].
@@ -365,11 +368,29 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                     skip(&mut out, path, "trust.target_invalid", e.detail);
                     continue;
                 }
+                let images = r
+                    .images
+                    .iter()
+                    .filter_map(|(role, i)| {
+                        let target = format!("images/{}/{}.json", i.name, i.version);
+                        match verified.files.get(&target) {
+                            Some(TargetFile::Image(t)) => Some((
+                                role.clone(),
+                                (
+                                    t.name.clone(),
+                                    t.digest.trim_start_matches("sha256:").to_string(),
+                                ),
+                            )),
+                            _ => None,
+                        }
+                    })
+                    .collect();
                 out.releases.push(ReleaseInfo {
                     set: r.set.clone(),
                     serial: r.serial,
                     features: r.kernel.features.clone(),
                     withdrawn: r.withdrawn,
+                    images,
                 });
             }
             TargetFile::Reserved(r) => {
