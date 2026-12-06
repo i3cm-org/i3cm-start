@@ -1059,8 +1059,15 @@ fn a_reset_the_proxy_refuses_ends_the_rest_and_brings_back_the_case() {
     );
 }
 
-static RACE_ID: Mutex<Option<String>> = Mutex::new(None);
-static RACE_ASIDE: Mutex<Option<String>> = Mutex::new(None);
+// Per test thread: the tests run at the same time.
+thread_local! {
+    static RACE_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static RACE_ASIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn race_id() -> String {
+    RACE_ID.with(|r| r.borrow().clone().unwrap())
+}
 
 /// A second `reset-state --confirm` (B) runs into the first (A): B starts its R1 right after
 /// the R1 of A and overtakes A before its R3.
@@ -1077,7 +1084,7 @@ fn race(tag: &str, overtake: fn(&TestHost<'_>)) -> (Fakes, Shared, Answer) {
             assert_eq!(b.code, 0, "{b:?}");
             // Both calls get the same id.
             assert_eq!(b.data["id"], out.as_ref().unwrap().data["id"]);
-            *RACE_ID.lock().unwrap() = b.data["id"].as_str().map(str::to_string);
+            RACE_ID.with(|r| *r.borrow_mut() = b.data["id"].as_str().map(str::to_string));
         }
     });
     h.before_r3 = Some(overtake);
@@ -1090,17 +1097,17 @@ fn two_resets_at_once_share_one_id_and_succeed_only_with_the_state_set_aside() {
     use std::sync::atomic::Ordering;
     // B does R2 and R3 before A's R3: A finds the directory B set aside.
     let (f, shared, a) = race("reset-race-r3", |h| {
-        let id = RACE_ID.lock().unwrap().clone().unwrap();
+        let id = race_id();
         let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
         assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
         let to =
             controld::reset::set_aside(&h.f.dir.join("state").join("ctl"), &id, now()).unwrap();
-        *RACE_ASIDE.lock().unwrap() = Some(to.display().to_string());
+        RACE_ASIDE.with(|r| *r.borrow_mut() = Some(to.display().to_string()));
     });
     assert_eq!(a.code, 0, "{a:?}");
     assert_eq!(
         a.data["setAside"].as_str(),
-        RACE_ASIDE.lock().unwrap().as_deref()
+        RACE_ASIDE.with(|r| r.borrow().clone()).as_deref()
     );
     assert!(!f.ctl("start.yaml").exists());
     assert!(controld::commands::RESTART_ASKED.load(Ordering::SeqCst));
@@ -1115,7 +1122,7 @@ fn two_resets_at_once_share_one_id_and_succeed_only_with_the_state_set_aside() {
 fn a_reset_rolled_back_by_a_second_call_still_sets_the_state_aside() {
     // B does R2 with the same id and rolls back: A goes on and really sets ctl/ aside.
     let (f, _shared, a) = race("reset-race-rollback", |h| {
-        let id = RACE_ID.lock().unwrap().clone().unwrap();
+        let id = race_id();
         let body = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
         assert_eq!(h.admin("POST", "/admin/reset-state", &body).unwrap().0, 200);
         let b = h
