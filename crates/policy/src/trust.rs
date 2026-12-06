@@ -72,6 +72,8 @@ pub struct ReleaseInfo {
     /// The image per role: canonical name and digest (64 hex digits), from the image targets
     /// of the same state.
     pub images: BTreeMap<String, (String, String)>,
+    /// The version per role, as the release names it.
+    pub versions: BTreeMap<String, String>,
 }
 
 /// A verified trust update, ready to be applied with [`ProxyState::apply_trust_update`].
@@ -394,6 +396,11 @@ pub fn check_trust_update(state: &ProxyState, body: &[u8]) -> Check<TrustUpdate>
                     withdrawn: r.withdrawn,
                     start: (r.start.min.clone(), r.start.max.clone()),
                     images,
+                    versions: r
+                        .images
+                        .iter()
+                        .map(|(role, i)| (role.clone(), i.version.clone()))
+                        .collect(),
                 });
             }
             TargetFile::Reserved(r) => {

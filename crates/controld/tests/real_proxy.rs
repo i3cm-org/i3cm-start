@@ -279,6 +279,10 @@ fn a_backup_is_written_checked_and_closed() {
     assert_eq!(m["complete"], true);
     assert_eq!(m["release"], "2026.12");
     assert_eq!(m["postgresMajor"], 17);
+    assert_eq!(m["serial"], 3);
+    assert_eq!(m["kernel"], "0.11.3");
+    assert_eq!(m["kernelDigest"], format!("sha256:{}", digest(0x22)));
+    assert_eq!(m["dbDigest"], format!("sha256:{}", digest(0x11)));
     assert_eq!(m["files"].as_array().unwrap().len(), 3);
     // The proxy closed the volume with the manifest; op.json is empty.
     assert!(proxy.latch().backup_open.is_none());

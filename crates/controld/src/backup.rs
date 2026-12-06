@@ -77,8 +77,10 @@ pub fn parse_checksums(out: &[u8]) -> Option<Vec<(String, String)>> {
 }
 
 /// The major version of PostgreSQL from the version of its image target (`17.2` → 17).
+/// The leading whole number of a version (`17.2` gives 17).
 fn postgres_major(version: &str) -> Option<u64> {
-    version.split('.').next()?.parse().ok()
+    let digits: String = version.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 impl Ctl {
@@ -287,13 +289,19 @@ impl Ctl {
             run(self, DbCommand::RestoreList, "pg_restore --list")?;
             let sums = parse_checksums(&run(self, DbCommand::Checksums, "checksums")?)
                 .ok_or_else(|| Stop::failed("backup.failed", "the checksums could not be read"))?;
-            // The versions of the chosen images, as the list names their digests.
+            // The versions of the chosen images: from the proxy's choice; for a choice of an
+            // earlier build that does not carry them, as the list names their digests.
             let choice = self.choice.clone();
             let view = self.view.clone();
             let image_version = |role: &str| {
-                let (name, digest) = choice.as_ref()?.image(role)?;
+                let c = choice.as_ref()?;
+                if let Some(v) = c.versions.get(role) {
+                    return Some(v.clone());
+                }
+                let (name, digest) = c.image(role)?;
                 tuf::images::version_by_digest(view.as_ref()?, &name, &digest)
             };
+            let digest_of = |role: &str| choice.as_ref()?.image(role).map(|(_, d)| d);
             let y = self.yaml().clone();
             // ASSUMPTION: the fixed db-cli commands read checksums but no lengths; the
             // manifest carries `length: null` until a command gives them.
@@ -308,6 +316,8 @@ impl Ctl {
                 "serial": choice.as_ref().map(|c| c.serial),
                 "kernel": image_version("kernel"),
                 "postgresMajor": image_version("db").as_deref().and_then(postgres_major),
+                "kernelDigest": digest_of("kernel"),
+                "dbDigest": digest_of("db"),
                 "files": sums.iter().map(|(n, h)| json!({"name": n, "length": null, "sha256": h}))
                     .collect::<Vec<_>>(),
                 "complete": true,
@@ -376,5 +386,8 @@ mod tests {
         assert_eq!(s[1], ("blobs.tar".to_string(), h('b')));
         assert!(parse_checksums(b"nothing").is_none());
         assert_eq!(postgres_major("17.2"), Some(17));
+        assert_eq!(postgres_major("17"), Some(17));
+        assert_eq!(postgres_major("16rc1"), Some(16));
+        assert_eq!(postgres_major("x17"), None);
     }
 }

@@ -610,7 +610,8 @@ impl Proxy {
         // holds them; the controller renders only from these.
         let brief = |r: &crate::store::ReleaseDoc| {
             (!r.set.is_empty()).then(|| {
-                json!({"set": r.set, "serial": r.serial, "features": r.features, "images": r.images})
+                json!({"set": r.set, "serial": r.serial, "features": r.features,
+                       "images": r.images, "versions": r.versions})
             })
         };
         Answer::json(
@@ -812,6 +813,15 @@ impl Proxy {
                 latch.release.images = r.images.clone();
                 changed = true;
             }
+            // The versions (state of an earlier build) are filled only from the same set,
+            // serial and digests.
+            if latch.release.versions.is_empty()
+                && !r.versions.is_empty()
+                && latch.release.images == r.images
+            {
+                latch.release.versions = r.versions.clone();
+                changed = true;
+            }
             if changed {
                 if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
                     return a;
@@ -874,6 +884,7 @@ impl Proxy {
             serial: r.serial,
             features: r.features.clone(),
             images: r.images.clone(),
+            versions: r.versions.clone(),
         };
         if b.drop_previous {
             latch.previous_release = None;
@@ -1049,6 +1060,7 @@ impl Proxy {
                         min: r.start.0.clone(),
                         max: r.start.1.clone(),
                     }),
+                    versions: r.versions.clone(),
                 })
                 .collect();
         }

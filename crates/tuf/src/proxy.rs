@@ -46,6 +46,9 @@ pub struct ChosenRelease {
     /// Image per role.
     #[serde(default)]
     pub images: BTreeMap<String, String>,
+    /// Version per role, from the release.
+    #[serde(default)]
+    pub versions: BTreeMap<String, String>,
 }
 
 impl ChosenRelease {

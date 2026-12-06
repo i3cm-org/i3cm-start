@@ -164,6 +164,19 @@ fn release_features_come_from_the_verified_target() {
         json!({"set": "2026.12", "serial": 5, "features": ["cli-out", "events"]})
     );
     assert_eq!(r.proxy.latch().release.serial, 5);
+    // The choice carries the version per image, also in the state the controller reads.
+    let (s, t) = send(&r.controller_socket, "GET", "/i3cm/trust", b"");
+    assert_eq!(s, 200);
+    assert_eq!(t["release"]["versions"]["kernel"], "1.0.0", "{t}");
+    assert_eq!(
+        r.proxy
+            .latch()
+            .release
+            .versions
+            .get("kernel")
+            .map(String::as_str),
+        Some("1.0.0")
+    );
     // The serial never falls; a withdrawn release is refused.
     let (s, b) = send(
         &r.controller_socket,

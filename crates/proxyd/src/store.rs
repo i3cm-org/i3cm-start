@@ -266,6 +266,10 @@ pub struct ReleaseDoc {
     /// The image per role: `<name>@sha256:<hex>`; survives every trust update.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub images: BTreeMap<String, String>,
+    /// The version per role from the release (for the manifest of a backup); empty in a
+    /// state of an earlier build until the choice is asked for again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub versions: BTreeMap<String, String>,
 }
 
 /// One verified release.
@@ -287,6 +291,9 @@ pub struct ReleaseTableDoc {
     /// version until the next trust update).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<StartDoc>,
+    /// The version per role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub versions: BTreeMap<String, String>,
 }
 
 /// The versions of i3cm-start a release admits, both included.
