@@ -1370,6 +1370,7 @@ impl Ctl {
         // mark, and a new one is issued for the tenant that exists by then.
         let mut tenant_exists = false;
         let mut token = None;
+        let mut orphan_since: Option<i64> = None;
         if let Some(b) = read_optional(&token_path)? {
             let t = String::from_utf8(b).unwrap_or_default();
             if valid_token(&t) && k.me(&t)?.is_valid() {
@@ -1405,6 +1406,12 @@ impl Ctl {
                         "the controller is ending; no start token is issued",
                     ));
                 }
+                // A mark without a file: an earlier run asked for a token and ended before the
+                // file was written. The token it may have got is found and revoked below, with
+                // the new one (an administrator sees all tokens of the tenant).
+                if let Some(m) = issued.tokens.iter().find(|t| t.tenant == tenant) {
+                    orphan_since = trustcheck::time::parse(&m.issued);
+                }
                 // The mark comes first: whatever happens after it, the next run finds a record
                 // that leads to the revocation of a token in the file.
                 issued.tokens.retain(|t| t.tenant != tenant);
@@ -1418,10 +1425,44 @@ impl Ctl {
         };
         self.wait_synced(&token)?;
         let id = k.own_token_id(&token, self.cfg.now())?;
+        if let Some(since) = orphan_since {
+            self.revoke_orphans(&token, &id, since)?;
+        }
         for t in issued.tokens.iter_mut().filter(|t| t.tenant == tenant) {
             t.token_id = id.clone();
         }
         issued.write(&issued_path)
+    }
+
+    /// Revokes the start tokens an interrupted run may have got without writing them: tokens
+    /// of the own account, of kind `bearer`, valid, created since the mark of that run
+    /// (`since`, with a tolerance of 5 seconds), other than the current one. Before "ready"
+    /// nobody else holds a token of this account, so nothing else matches.
+    fn revoke_orphans(&self, token: &str, current: &str, since: i64) -> Result<(), Stop> {
+        let k = self.kernel();
+        let TokenState::Valid(me) = k.me(token)? else {
+            return Ok(());
+        };
+        for t in k.tokens(token)? {
+            let created = t
+                .created_at
+                .as_deref()
+                .and_then(crate::kernel::kernel_time)
+                .map(|(c, _)| c);
+            if t.account == me.account
+                && t.kind == "bearer"
+                && t.revoked_at.is_none()
+                && t.id != current
+                && created.is_some_and(|c| c >= since - 5)
+            {
+                k.revoke_self(token, &t.id)?;
+                self.cfg.out.notice(
+                    "tenant.token_revoked",
+                    "revoked a start token of an interrupted run that never reached its file",
+                );
+            }
+        }
+        Ok(())
     }
 
     fn mark(&self, tenant: &str, login: &str, file: &str) -> IssuedToken {

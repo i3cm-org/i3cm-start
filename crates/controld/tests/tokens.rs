@@ -54,9 +54,17 @@ fn the_mark_is_written_before_the_token_file() {
         .collect();
     assert_eq!(cli[..3], ["init-tenant", "init-tenant", "create-token"]);
     drop(w);
-    // Only the token printed by the first run is left; it was never in a file and expires
-    // within a day.
-    assert_eq!(live_admin_tokens(&f), ["i3cm_start_token_1"]);
+    // The token printed by the first run never reached its file; the second run found it
+    // through its mark and revoked it with the new token.
+    assert!(
+        live_admin_tokens(&f).is_empty(),
+        "{:?}",
+        live_admin_tokens(&f)
+    );
+    assert!(f
+        .lines()
+        .iter()
+        .any(|l| l.starts_with("i3cm-start: notice tenant.token_revoked")));
 }
 
 #[test]
