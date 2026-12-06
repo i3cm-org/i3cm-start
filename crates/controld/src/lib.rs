@@ -9,6 +9,7 @@ pub mod out;
 pub mod runtime;
 pub mod state;
 pub mod stop;
+pub mod token;
 
 #[cfg(test)]
 pub(crate) mod testutil;
