@@ -1153,3 +1153,67 @@ fn an_answer_nobody_takes_is_dropped_after_its_deadline() {
     // The proxy serves the next caller.
     assert_eq!(send(&r.controller_socket, "GET", "/i3cm/trust", b"").0, 200);
 }
+
+#[test]
+fn after_a_writer_gave_up_the_gate_runs_empty_and_reset_calls_still_wait() {
+    let (hold, handler) = Hold::new();
+    let e = env_with("gate-refuse", Some(handler));
+    let mut cfg = e.config(true);
+    cfg.gate_wait = Duration::from_millis(300);
+    let r = proxyd::start(cfg).unwrap();
+    let (sock, admin) = (r.controller_socket.clone(), r.admin_socket.clone());
+    let id = br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#;
+    let s1 = sock.clone();
+    let holder = hold.hold(move || {
+        send(
+            &s1,
+            "POST",
+            "/v1.44/containers/create?name=i3cm-basis-kernel",
+            br#"{"Image":"x"}"#,
+        )
+    });
+    let (s, v) = send(&admin, "POST", "/admin/reset-state", id);
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+    // While the holder holds: new changing calls are turned away at once, at both sockets.
+    let t = Instant::now();
+    let (s, v) = send(&sock, "POST", "/i3cm/host", br#"{"host":"h1"}"#);
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+    let (s, v) = send(
+        &admin,
+        "POST",
+        "/admin/invite",
+        br#"{"tenant":"acme","login":"bob"}"#,
+    );
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+    assert!(t.elapsed() < Duration::from_millis(250));
+    // The calls of the reset are not turned away: they wait for the gate themselves.
+    let t = Instant::now();
+    let (s, v) = send(&admin, "POST", "/admin/reset-state", id);
+    assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+    assert!(t.elapsed() >= Duration::from_millis(300));
+    // Once the holder is done, the gate is free: R2 gets it at once, and the refusal ends.
+    hold.let_go();
+    holder.join().unwrap();
+    let t = Instant::now();
+    assert_eq!(send(&admin, "POST", "/admin/reset-state", id).0, 200);
+    assert!(t.elapsed() < Duration::from_millis(250));
+    assert!(r.proxy.latch().reset.is_some());
+    // In the window a stop passes the window without t or with t of at most 10, not with 30.
+    for (target, in_window) in [
+        ("/v1.44/containers/abc/stop", false),
+        ("/v1.44/containers/abc/stop?t=10", false),
+        ("/v1.44/containers/abc/stop?t=30", true),
+        ("/v1.44/containers/abc/stop?t=x", true),
+    ] {
+        let (s, v) = send(&sock, "POST", target, b"");
+        assert_eq!(
+            v["code"].as_str() == Some("reset.in_progress"),
+            in_window,
+            "{target}: {s} {v}"
+        );
+    }
+    assert_eq!(send(&admin, "POST", "/admin/reset-abort", id).0, 200);
+    // After the refusal: changing calls are taken again.
+    let (s, v) = send(&sock, "POST", "/i3cm/host", br#"{"host":"h1"}"#);
+    assert_eq!(s, 200, "{v}");
+}

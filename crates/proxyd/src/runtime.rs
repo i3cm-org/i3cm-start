@@ -113,6 +113,22 @@ pub fn get_within(
     read_response(&mut r, false)
 }
 
+/// A reading call that is done within `deadline` as a whole, the connect included; a
+/// runtime that does not answer in time is an error (its call is left to end by itself).
+pub fn get_by(socket: &Path, target: &str, deadline: Duration) -> Result<Response, RuntimeError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (socket, target2) = (socket.to_path_buf(), target.to_string());
+    std::thread::spawn(move || {
+        let _ = tx.send(get_within(&socket, &target2, deadline));
+    });
+    rx.recv_timeout(deadline).unwrap_or_else(|_| {
+        err(format!(
+            "{target}: no answer within {} ms",
+            deadline.as_millis()
+        ))
+    })
+}
+
 /// Sends one request and returns the answer with its body as a stream.
 pub fn call_stream(
     socket: &Path,

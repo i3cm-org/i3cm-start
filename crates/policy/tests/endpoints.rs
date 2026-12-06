@@ -852,3 +852,68 @@ fn take_file() {
     v.out_file_ready = false;
     assert_deny(&call(&s, &v, "POST", "/i3cm/take-file"), "take_file.empty");
 }
+
+/// The set of `POST` paths the policy admits at all is pinned: a new changing endpoint that
+/// answers as a stream (`attach`, `exec`, `wait`, …) needs a decision about the gate of a
+/// reset before it may be added here.
+#[test]
+fn the_set_of_admitted_post_paths_is_pinned() {
+    let s = solo_dev();
+    let v = view(&s);
+    let candidates = [
+        "/v1.44/containers/create",
+        "/v1.44/containers/abc/start",
+        "/v1.44/containers/abc/stop",
+        "/v1.44/containers/abc/restart",
+        "/v1.44/containers/abc/kill",
+        "/v1.44/containers/abc/wait",
+        "/v1.44/containers/abc/attach",
+        "/v1.44/containers/abc/exec",
+        "/v1.44/containers/abc/resize",
+        "/v1.44/containers/abc/update",
+        "/v1.44/containers/abc/rename",
+        "/v1.44/containers/abc/pause",
+        "/v1.44/containers/abc/unpause",
+        "/v1.44/containers/prune",
+        "/v1.44/exec/abc/start",
+        "/v1.44/exec/abc/resize",
+        "/v1.44/images/create",
+        "/v1.44/images/load",
+        "/v1.44/images/abc/push",
+        "/v1.44/images/abc/tag",
+        "/v1.44/images/prune",
+        "/v1.44/build",
+        "/v1.44/commit",
+        "/v1.44/networks/create",
+        "/v1.44/networks/abc/connect",
+        "/v1.44/networks/abc/disconnect",
+        "/v1.44/networks/prune",
+        "/v1.44/volumes/create",
+        "/v1.44/volumes/prune",
+        "/v1.44/session",
+        "/v1.44/swarm/init",
+        "/v1.44/plugins/pull",
+        "/v1.44/auth",
+    ];
+    let admitted: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|t| match call(&s, &v, "POST", t) {
+            policy::Verdict::Allow => true,
+            policy::Verdict::Deny(d) => {
+                !matches!(d.code, "endpoint.not_allowed" | "network.connect")
+            }
+        })
+        .collect();
+    assert_eq!(
+        admitted,
+        [
+            "/v1.44/containers/create",
+            "/v1.44/containers/abc/start",
+            "/v1.44/containers/abc/stop",
+            "/v1.44/images/create",
+            "/v1.44/networks/create",
+            "/v1.44/volumes/create",
+        ]
+    );
+}

@@ -336,6 +336,9 @@ impl Proxy {
 }
 
 /// The answer to every changing call while a reset-state is begun.
+/// Longest `t` of a stop in the window of a reset, seconds.
+pub const WINDOW_MAX_STOP: u64 = 10;
+
 fn window_answer() -> Answer {
     Answer::deny(
         409,
@@ -354,11 +357,24 @@ impl Proxy {
         let path = head.path();
         if head.method == "POST" {
             if let Ok(segs) = normalize_path(path) {
+                // In the window a stop is taken only with `t` of at most 10 s, or without `t`
+                // (the runtime's own 10 s then, the templates set no StopTimeout): every
+                // holder of the gate is done within the wait of reset-abort and reset-done.
+                let short = head
+                    .target
+                    .split_once('?')
+                    .map(|(_, q)| {
+                        q.split('&')
+                            .filter_map(|kv| kv.strip_prefix("t="))
+                            .all(|t| t.parse::<u64>().is_ok_and(|t| t <= WINDOW_MAX_STOP))
+                    })
+                    .unwrap_or(true);
                 if path.starts_with("/v1.44/")
                     && segs.len() == 3
                     && segs[0] == "containers"
                     && segs[2] == "stop"
                     && !self.cfg.own_container.starts_with(segs[1].as_str())
+                    && short
                 {
                     return None;
                 }

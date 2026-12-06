@@ -61,6 +61,9 @@ pub const MAX_ADMIN_CONNECTIONS: usize = 8;
 /// Longest wait for a client to take one write of an answer; then the connection is closed
 /// and the gate set free.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// After a writer gave up, how long new changing calls are turned away at most while a
+/// holder has the gate (as long as the longest stop).
+pub const GATE_REFUSE_MAX: Duration = Duration::from_secs(600);
 /// Longest wait of `reset-state`, `reset-abort` and `reset-done` for the gate.
 pub const GATE_WAIT: Duration = Duration::from_secs(30);
 /// Deadline for reading the data volumes under the gate.
@@ -209,6 +212,11 @@ pub struct Proxy {
     /// Writers waiting for the gate; changing calls that come meanwhile are refused at once
     /// (checked before the gate is taken, never while it is held).
     pub(crate) writers_waiting: AtomicUsize,
+    /// Calls holding the read side of the gate now.
+    pub(crate) gate_holders: AtomicUsize,
+    /// After a writer gave up (`reset.busy`): until when new changing calls are still turned
+    /// away while a holder has the gate; cleared once a `reset-*` gets the gate.
+    pub(crate) refusing_until: Mutex<Option<Instant>>,
     pub(crate) ctl_connections: AtomicUsize,
     pub(crate) admin_connections: AtomicUsize,
     pub(crate) halted: AtomicBool,
@@ -351,13 +359,45 @@ impl Answer {
     }
 }
 
+/// The read side of the gate, counted while held.
+pub(crate) struct GateRead<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, ()>,
+    holders: &'a AtomicUsize,
+}
+
+impl Drop for GateRead<'_> {
+    fn drop(&mut self) {
+        self.holders.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Proxy {
-    /// The read side of the gate for a changing call; refused at once while a writer waits.
-    pub(crate) fn read_gate(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, Answer> {
+    /// The read side of the gate for a changing call. Refused at once while a writer waits,
+    /// and after a writer gave up for as long as a holder still has the gate (at most
+    /// [`GATE_REFUSE_MAX`], and only until a `reset-*` gets the gate): so the gate runs
+    /// empty and the repeated command gets it.
+    pub(crate) fn read_gate(&self) -> Result<GateRead<'_>, Answer> {
         if self.writers_waiting.load(Ordering::SeqCst) > 0 {
             return Err(Answer::busy());
         }
-        Ok(self.gate.read().unwrap_or_else(|p| p.into_inner()))
+        {
+            let mut until = self
+                .refusing_until
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(t) = *until {
+                if Instant::now() < t && self.gate_holders.load(Ordering::SeqCst) > 0 {
+                    return Err(Answer::busy());
+                }
+                *until = None;
+            }
+        }
+        let guard = self.gate.read().unwrap_or_else(|p| p.into_inner());
+        self.gate_holders.fetch_add(1, Ordering::SeqCst);
+        Ok(GateRead {
+            _guard: guard,
+            holders: &self.gate_holders,
+        })
     }
 
     /// The write side of the gate, waited for at most `gate_wait`; otherwise
@@ -371,6 +411,11 @@ impl Proxy {
                 Err(std::sync::TryLockError::Poisoned(p)) => break Ok(p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
+                        *self
+                            .refusing_until
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(Instant::now() + GATE_REFUSE_MAX);
                         break Err(Answer::deny(
                             409,
                             "reset.busy",
@@ -381,6 +426,12 @@ impl Proxy {
                 }
             }
         };
+        if got.is_ok() {
+            *self
+                .refusing_until
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
         self.writers_waiting.fetch_sub(1, Ordering::SeqCst);
         got
     }
@@ -619,6 +670,8 @@ impl Proxy {
             backup_lock: Mutex::new(()),
             gate: std::sync::RwLock::new(()),
             writers_waiting: AtomicUsize::new(0),
+            gate_holders: AtomicUsize::new(0),
+            refusing_until: Mutex::new(None),
             ctl_connections: AtomicUsize::new(0),
             admin_connections: AtomicUsize::new(0),
             halted: AtomicBool::new(false),

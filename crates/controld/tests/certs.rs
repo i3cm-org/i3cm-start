@@ -27,6 +27,8 @@ struct TestHost<'a> {
     stdin: Vec<u8>,
     typed: RefCell<Vec<String>>,
     refuse_admin: bool,
+    /// Changing admin calls are turned away by the gate (`409 reset.busy`).
+    admin_busy: bool,
     /// The proxy's state answers `development: false`.
     not_development: bool,
     admin_calls: RefCell<Vec<String>>,
@@ -47,6 +49,12 @@ type Tamper = fn(&TestHost<'_>, &mut CommandRequest, &mut Option<Answer>);
 impl Host for TestHost<'_> {
     fn admin(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Value), String> {
         self.admin_calls.borrow_mut().push(path.to_string());
+        if self.admin_busy && method == "POST" {
+            return Ok((
+                409,
+                serde_json::json!({"code": "reset.busy", "message": "a reset waits"}),
+            ));
+        }
         if self.refuse_admin && method == "POST" {
             return Ok((
                 403,
@@ -194,6 +202,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         stdin: root.to_vec(),
         typed: RefCell::new(vec![]),
         refuse_admin: false,
+        admin_busy: false,
         not_development: false,
         admin_calls: RefCell::new(vec![]),
         tamper: None,
@@ -1585,4 +1594,20 @@ fn two_reset_calls_at_once_take_turns_at_the_lock() {
             .or_default() += 1;
     }
     eprintln!("{seen:?}");
+}
+
+#[test]
+fn admin_commands_turned_away_by_the_gate_end_with_exit_5() {
+    let (f, shared, repo) = started("admin-busy");
+    let mut h = host(&f, &shared, b"");
+    h.admin_busy = true;
+    let mut r = req("invite", &[("--tenant", "dev")]);
+    r.positional = vec!["bob".into()];
+    let a = controld::hostcmd::run(&h, &r);
+    assert_eq!((a.code, a.id.as_deref()), (5, Some("reset.busy")), "{a:?}");
+    let mut h = host(&f, &shared, &repo.root);
+    h.admin_busy = true;
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!((a.code, a.id.as_deref()), (5, Some("reset.busy")), "{a:?}");
+    assert!(!f.ctl("trust/lists/acme").exists());
 }

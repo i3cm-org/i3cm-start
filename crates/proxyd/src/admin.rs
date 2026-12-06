@@ -478,7 +478,7 @@ impl Proxy {
     fn data_volumes(&self) -> Result<Vec<String>, Answer> {
         // Read under the gate, with a deadline of its own: a runtime that does not answer
         // gives 502 and nothing changed.
-        let r = crate::runtime::get_within(
+        let r = crate::runtime::get_by(
             &self.cfg.runtime_socket,
             "/v1.44/volumes",
             self.cfg.gate_runtime_deadline,
