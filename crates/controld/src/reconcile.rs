@@ -44,6 +44,13 @@ impl Ctl {
             }
             self.cfg.out.notice(e.code(), e.detail());
         }
+        // An open restart of the kernel is finished here as in S0 (not while stopped).
+        if !self.yaml.as_ref().is_some_and(|y| y.stopped) && self.continue_kernel_restart()? {
+            self.cfg.out.notice(
+                "kernel_restart.continued",
+                "finished the open restart of the kernel",
+            );
+        }
         let reason = match Operation::read(&paths.ctl_file("op.json"))? {
             Some(op) => Some(format!("operation {}", op.op)),
             None if self.yaml.as_ref().is_some_and(|y| y.stopped) => Some("stopped".into()),

@@ -427,3 +427,59 @@ fn an_open_backup_never_blocks_the_start() {
         .iter()
         .any(|i| i["id"] == "backup.leftover" && i["state"] == "ok"));
 }
+
+fn open_kernel_restart(f: &Fakes) {
+    std::fs::write(
+        f.ctl("op.json"),
+        serde_json::json!({"format": 1, "op": "kernel-restart", "step": "restart",
+            "state": "running", "started": tuf::format_time(now()), "params": {}})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_open_kernel_restart_is_continued_only_by_the_commands_that_may() {
+    let f = Fakes::with_real_proxy("kr-continue");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    // The kernel stands, the restart is open.
+    c.proxy.stop("i3cm-basis-kernel", 1).unwrap();
+    open_kernel_restart(&f);
+    let s = shared_of(&f, c);
+    for name in ["stop-all", "backup"] {
+        let a = s.handle(command(name));
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (5, Some("ctl.busy")),
+            "{name}: {a:?}"
+        );
+    }
+    let mut repair = command("repair");
+    let a = s.handle(repair.clone());
+    assert_eq!(a.code, 5, "{a:?}");
+    repair
+        .options
+        .insert("--confirm".into(), vec![String::new()]);
+    let a = s.handle(repair);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(!f.ctl("op.json").exists());
+    assert!(f.w().kernel_up);
+    // start-all continues it as well; and so does the reconcile.
+    for how in ["start-all", "reconcile"] {
+        s.ctl
+            .lock()
+            .unwrap()
+            .proxy
+            .stop("i3cm-basis-kernel", 1)
+            .unwrap();
+        open_kernel_restart(&f);
+        if how == "start-all" {
+            assert_eq!(s.handle(command("start-all")).code, 0);
+        } else {
+            s.ctl.lock().unwrap().reconcile().unwrap();
+        }
+        assert!(!f.ctl("op.json").exists(), "{how}");
+        assert!(f.w().kernel_up, "{how}");
+    }
+}

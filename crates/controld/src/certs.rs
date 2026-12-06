@@ -577,12 +577,7 @@ impl Ctl {
     /// effect. A failed restart leaves the entry marked as waiting for it.
     pub fn finish_dev_install(&mut self, file: &str) -> Result<DevPackage, Stop> {
         // A restart left open by a failed attempt is finished, not begun again.
-        let op = crate::state::Operation::read(&self.cfg.paths.ctl_file("op.json"))?;
-        if op.as_ref().is_some_and(|o| o.op == "kernel-restart") {
-            self.open_op = op;
-            self.s6_open_restart()?;
-            self.open_op = None;
-        } else {
+        if !self.continue_kernel_restart()? {
             self.restart_kernel()?;
         }
         let path = self.cfg.paths.ctl_file("dev-installed.json");

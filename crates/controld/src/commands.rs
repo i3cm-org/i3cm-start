@@ -220,7 +220,13 @@ impl Shared {
                 return a;
             }
             // A restart of the kernel left open by dev-install is finished by dev-install.
-            let same = op.op == name || (op.op == "kernel-restart" && name == "dev-install");
+            // An open restart of the kernel is continued only by commands that restart the
+            // kernel themselves or bring up a running one.
+            let continues = op.op == "kernel-restart"
+                && (name == "dev-install"
+                    || name == "start-all"
+                    || (name == "repair" && req.has("--confirm")));
+            let same = op.op == name || continues;
             if CHANGING.contains(&name) && !same {
                 return self.refused(
                     &req,
@@ -713,6 +719,18 @@ pub fn stop_all(c: &mut Ctl) -> Result<Answer, Stop> {
 /// kernel, ui (missing members come with the next reconcile).
 pub fn start_all(c: &mut Ctl) -> Result<Answer, Stop> {
     set_stopped(c, false)?;
+    // The base set runs again first; an open restart of the kernel is finished with it.
+    let continued = start_members(c)?;
+    if c.continue_kernel_restart()? {
+        c.cfg.out.notice(
+            "kernel_restart.continued",
+            "finished the open restart of the kernel",
+        );
+    }
+    Ok(continued)
+}
+
+fn start_members(c: &mut Ctl) -> Result<Answer, Stop> {
     let prefix = c.prefix();
     let containers = c.proxy.containers()?;
     let mut lines = Vec::new();
@@ -1315,6 +1333,13 @@ pub fn drifting(c: &Ctl) -> Result<Vec<(Member, String, String)>, Stop> {
 /// under the operation `repair` in `op.json`. An open `repair` (a step failed, or the
 /// controller ended in it) is continued by the same command, also when no drift is left.
 pub fn repair(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
+    // With --confirm an open restart of the kernel is finished before anything else.
+    if req.has("--confirm") && c.continue_kernel_restart()? {
+        c.cfg.out.notice(
+            "kernel_restart.continued",
+            "finished the open restart of the kernel",
+        );
+    }
     let open = Operation::read(&c.cfg.paths.ctl_file("op.json"))?.filter(|o| o.op == "repair");
     let drift = drifting(c)?;
     let prefix = c.prefix();

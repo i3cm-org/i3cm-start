@@ -1208,6 +1208,19 @@ impl Ctl {
         Ok(())
     }
 
+    /// Finishes a restart of the kernel that `op.json` holds open, read afresh (commands and
+    /// the reconcile call it between passes). Returns whether one was open.
+    pub fn continue_kernel_restart(&mut self) -> Result<bool, Stop> {
+        let op = Operation::read(&self.cfg.paths.ctl_file("op.json"))?;
+        if !op.as_ref().is_some_and(|o| o.op == "kernel-restart") {
+            return Ok(false);
+        }
+        self.open_op = op;
+        self.s6_open_restart()?;
+        self.open_op = None;
+        Ok(true)
+    }
+
     /// Finishes a `repair` that `op.json` names as open (after a crash or a failed step):
     /// the containers it named are checked and created anew where needed.
     pub fn continue_repair(&mut self) -> Result<Vec<String>, Stop> {
