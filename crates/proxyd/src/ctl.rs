@@ -1269,6 +1269,22 @@ impl Proxy {
                 Err(a) => return a,
             }
         }
+        // Deleting the open backup volume strikes it from backupOpen: under the same lock, and
+        // only while it is still open (a backup closed meanwhile is never deleted).
+        if method == "DELETE" {
+            if let Some(name) = path.strip_prefix("/v1.44/volumes/") {
+                if let Some(VolumeKind::Backup(_)) = classify_volume(&state.prefix(), name) {
+                    start_guard = Some(self.backup_lock.lock().unwrap_or_else(|p| p.into_inner()));
+                    if self.lock().latch.backup_open.as_deref() != Some(name) {
+                        return Answer::deny(
+                            403,
+                            "volume.protected",
+                            "backups are never deleted, except the open one",
+                        );
+                    }
+                }
+            }
+        }
         if method == "POST" && segs.len() == 3 && segs[0] == "containers" && segs[2] == "start" {
             start_guard = Some(self.backup_lock.lock().unwrap_or_else(|p| p.into_inner()));
             match self.check_start(state, view, segs[1]) {
@@ -1643,13 +1659,20 @@ impl Proxy {
 
     /// The answer to deleting the open backup volume the runtime does not know.
     fn clear_backup_open(&self, name: &str) -> Answer {
+        let _guard = self.backup_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut inner = self.lock();
+        if inner.latch.backup_open.as_deref() != Some(name) {
+            return Answer::deny(
+                403,
+                "volume.protected",
+                "backups are never deleted, except the open one",
+            );
+        }
         let mut latch = inner.latch.clone();
         latch.backup_open = None;
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;
         }
-        let _ = name;
         Answer::json(200, json!({ "cleared": true }))
     }
 
