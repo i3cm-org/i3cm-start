@@ -181,6 +181,8 @@ Stop, say what you found and what the person can do, and wait:
 - the documentation contradicts this file or the handover: the documentation wins; report it;
 - no development instance, no development tenant, or no account of your own in it;
 - `dev-install` refuses (not a development instance, a reserved name): report its message;
+- `dev-install` answers `command.not_implemented`: it is not yet available in this release;
+  report that and install the package no other way;
 - a step would need the secret key's content, a tag, a write to the kernel, or an installation
   in an instance with real data;
 - the same check fails three times in a row: report instead of trying variations.

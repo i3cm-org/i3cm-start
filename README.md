@@ -20,8 +20,94 @@
 
 ## Quickstart
 
+> **Status:** pre-release. The image is not published yet; the commands on this page describe
+> the target interface. Do not run them until a release exists. What is marked "not yet
+> available" is not built yet.
+
 ```sh
+podman run --rm -it -v $XDG_RUNTIME_DIR/podman/podman.sock:/run/podman.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
+```
+
+With Docker:
+
+```sh
+docker run --rm -it -v /var/run/docker.sock:/run/docker.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
+```
+
+`<version>` is on the [release page](https://github.com/i3cm-org/i3cm-start/releases/latest);
+always name a version, never `latest`. Verify the image first; see "Check before you run"
+below.
+
+**What the command does.** This run is a starter. It creates a volume for the state and a
+second, lasting container named `i3cm-start` from the same image, hardened and with
+`--restart always`, hands over to it and then only reads its output. The lasting container
+starts everything else: PostgreSQL, the i3cm kernel with its browser UI, and the modules of
+the signed release list. Progress comes as lines `i3cm-start: stage <n>/10 …`. When you see
+
+```
+i3cm-start: ready http://localhost:8090
+```
+
+the starter ends and the instance keeps running. `i3cm-start: halted <id> …` and
+`i3cm-start: waiting <id> …` name what is wrong and the next step. Running the same command
+again creates nothing; it reads along until "ready".
+
+Then get your sign-in link in your own terminal:
+
+```sh
+podman exec -it i3cm-start i3cm-start invite --print --tenant <tenant>
+```
+
+`<tenant>` is the working tenant: `main`, or `dev` on a development instance. The link
+works once and is valid for 72 hours. A new link does not cancel an older one that is still
+open; the older one stays valid until it expires.
+
+**`up single --development`** creates a development instance. **It is for trying, not for
+real data:** it lets you sign in without TLS on `localhost`, and the instance also accepts
+module packages without a trusted signature. It cannot become a backend later. `up single`
+without `--development` is not yet available: it needs a kernel that offers a single seat
+without TLS, so for now add `--development` to the command.
+
+**Podman is recommended**, rootless. If its socket is off:
+`systemctl --user enable --now podman.socket`.
+
+**Docker works as well**, with the socket of your Docker: `/var/run/docker.sock` (Docker
+Desktop: always this path), or with rootless Docker `$XDG_RUNTIME_DIR/docker.sock`. Two
+drawbacks: the Docker socket is usually equal to root on the machine (unless Docker runs
+rootless), and Docker cannot enforce image signatures, so the check rests on `i3cm-start`
+alone.
+
+**macOS and Windows (not tested yet):** Podman Desktop (`podman machine`) or Docker Desktop.
+The socket path is the one inside the machine:
+`podman info --format '{{.Host.RemoteSocket.Path}}'`, not the forwarded socket on your
+computer. Apple's `container` tool and the container tool built into WSL are not supported.
+
+**SELinux** (Fedora, RHEL, CentOS Stream; not tested yet): add
+`--security-opt label=disable` to the command, so that this one container may open your
+socket. Without it the starter reports `start.socket_denied`. Never relabel the socket (`:z`,
+`:Z`, `chcon`) and never switch SELinux off for it.
+
+### Replacing i3cm-start with a newer version
+
+The same command with the new version and `--replace`, by you, at the machine:
+
+```sh
+podman run --rm -it -v $XDG_RUNTIME_DIR/podman/podman.sock:/run/podman.sock ghcr.io/i3cm-org/i3cm-start:<new version> up single --replace
+```
+
+Give the same switches as at the first start. Without `--replace` an existing container is
+never replaced: the starter ends with `start.exists_other_image` or
+`start.exists_other_args`. The state volume and your data stay.
+
+### The long form
+
+For those who pin the digest, write a systemd or Quadlet unit, or want nothing created for
+them. A container that has the state volume mounted is itself the lasting one:
+
+```sh
+podman volume create --label i3cm.start=i3cm i3cm-start-state
 podman run -d --name i3cm-start --restart always --stop-timeout 30 \
+  --label i3cm.start=i3cm \
   --network podman \
   --read-only --tmpfs /run --tmpfs /tmp \
   --cap-drop ALL --cap-add SETUID --cap-add SETGID \
@@ -29,45 +115,21 @@ podman run -d --name i3cm-start --restart always --stop-timeout 30 \
   -v "$XDG_RUNTIME_DIR/podman/podman.sock:/run/i3cm/runtime.sock" \
   -v i3cm-start-state:/var/lib/i3cm-start \
   ghcr.io/i3cm-org/i3cm-start@sha256:<digest> \
-  solo --development --tenant dev --login admin --port 8090
+  up single --development --tenant dev --login admin --port 8090
 ```
 
-> **Status:** pre-release. The image is not published yet; the commands on this page describe
-> the target interface. Do not run them until a release exists.
+With Docker: `docker` instead of `podman`, without `--network podman` and without
+`--security-opt label=disable`. Volume and container carry the label `i3cm.start=<instance>`
+(`i3cm` unless you set `--instance`); without it `i3cm-start` treats them as foreign and does
+not touch them. Follow the output with `podman logs -f i3cm-start`.
 
-Verify the image first; see "Check before you run" below. `<digest>` is on the
-[release page](https://github.com/i3cm-org/i3cm-start/releases/latest).
-
-That one container starts everything else: PostgreSQL, the i3cm kernel with its browser UI at
-`http://localhost:8090`, and the modules of the signed release list. When
-`podman logs i3cm-start` says "ready", get your sign-in link in your own terminal:
-
-```sh
-podman exec -it i3cm-start i3cm-start invite --print
-```
-
-**`--development` is for trying, not for real data.** It lets you sign in without TLS on
-`localhost`, and the instance then also accepts module packages without a trusted signature.
-Until the kernel offers a single seat without it, `solo` needs this switch to sign in at all.
-
-**Podman is recommended**, rootless. If its socket is off:
-`systemctl --user enable --now podman.socket`.
-
-**Docker works as well.** The same command with `docker`, without `--network podman` and
-without `--security-opt label=disable`, and with the socket of your Docker:
-`/var/run/docker.sock` (Docker Desktop: always this path), or with rootless Docker
-`$XDG_RUNTIME_DIR/docker.sock`. Two drawbacks: the Docker socket is usually equal to root on
-the machine (unless Docker runs rootless), and Docker cannot enforce image signatures, so the
-check rests on `i3cm-start` alone.
-
-**macOS and Windows:** Podman Desktop (`podman machine`) or Docker Desktop. The socket path is
-the one inside the machine: `podman info --format '{{.Host.RemoteSocket.Path}}'`, not the
-forwarded socket on your computer. Apple's `container` tool and the container tool built into
-WSL are not supported yet.
-
-**SELinux** (Fedora, RHEL, CentOS Stream): `label=disable` in the command lets this one
-container open your socket. Never relabel the socket (`:z`, `:Z`, `chcon`) and never switch
-SELinux off for it.
+| Part | Why |
+|---|---|
+| `--network podman` | the container must start in a bridge network; the default of rootless Podman does not work |
+| `--security-opt label=disable` | SELinux hosts only (not tested yet); see above |
+| `--stop-timeout 30` | on shutdown `i3cm-start` revokes its start tokens; the default of 10 s is too short |
+| `--restart always` | keeps the container while the runtime runs; see "After a restart of the machine" |
+| `@sha256:<digest>` | the long form always names a digest, never a tag |
 
 ## Check before you run
 
@@ -84,24 +146,46 @@ cosign verify --key cosign.pub --insecure-ignore-tlog=true \
 
 The images are signed with this fixed key and without a transparency log entry, hence
 `--insecure-ignore-tlog=true`. Compare the checksum with a second source before you trust it
-(the release page names it as well).
+(the release page names it as well). `<digest>` is on the release page too.
 
-Prompt 2 below does this for you and compares the key with a second source.
+The short command names the image by a version tag. The lasting container is created from
+the exact image the starter runs in, and `i3cm-start` then compares that image with the
+digests its signed list names; on a single seat a mismatch is reported as a notice
+(`start.self_unlisted`, `start.self_unverifiable`), it does not stop the start. If you want
+the digest pinned in the command itself, use the long form.
+
+Prompt 2 below does the check for you and compares the key with a second source.
 
 ## Switches
 
-| Mode and switch | Meaning | Default |
-|---|---|---|
-| `solo` | single seat on this machine | — |
-| `--development` (`solo` only) | development instance: sign-in without TLS, unsigned packages accepted, cannot become a backend | off |
-| `--tenant <name>` (`solo` only) | name of the working tenant | `main`; with `--development`: `dev` |
-| `--login <login>` (`solo` only) | login of the first person | `admin` |
-| `--port <n>` (`solo` only) | port of the UI at `127.0.0.1` | 8090 |
-| `backend --name <public name> --operator <login>` | backend with TLS for several people | — |
-| `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
+A single seat and a backend are one build with two profiles. They run the same containers
+and differ only in configuration: how the instance is reached and whether TLS is on. In
+both, the person who starts the instance is its operator.
 
-A backend needs a preparation of the host as root, and has further switches for its ports:
-`docs/backend.md` (written with the first release).
+| Profile and switch | Meaning | Default |
+|---|---|---|
+| `up single` | single seat: reachable only on this machine (`http://localhost:<port>`), without TLS | — |
+| `up backend` (not yet available) | backend: reachable from the network (`https://<name>`); needs `--name <public name>` and `--operator <login>` | — |
+| `--development` (`single` only) | development instance: sign-in without TLS, unsigned packages accepted, cannot become a backend. Required for `single` for now | off |
+| `--tenant <name>` | name of a working tenant the start creates | `single`: `main`, with `--development`: `dev`; `backend`: none |
+| `--login <login>` (`backend`: `--operator <login>`) | login of the first person, who becomes the operator of the instance | `single`: `admin`; `backend`: required |
+| `--port <n>` | port of the UI at `127.0.0.1` (`single`; `backend --behind-proxy`) | 8090 |
+| `--name <public name>` (`backend` only) | DNS name of the instance | — |
+| `--behind-proxy [--port <n>]` (`backend` only) | TLS ends at a web server you already run on the host; the instance listens only at `127.0.0.1:<n>` | port 8090 |
+| `--http-port <n> --https-port <m>` (`backend` only) | publish these ports instead of 80 and 443 | 80, 443 |
+| `--replace` (short command only) | replace an existing `i3cm-start` container that has another image or other switches | off |
+| `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
+| `--avoid-subnet <CIDR>` (up to eight times) | networks of the host that no network of the instance may overlap (LAN, VPN); IPv4 only | none |
+| `--restore <volume>` (not yet available) | start from a backup | — |
+| `up` without a profile | continue an instance that already has a state, in its stored profile | — |
+
+The command asks no question and takes no secret as an argument. At the first run the
+switches are stored; a later run with other switches halts with `start.args_differ` instead
+of overwriting them. A single seat is bound to `127.0.0.1`; other programs on the same
+machine can reach it, other machines cannot.
+
+A backend needs a preparation of the host as root: `docs/backend.md` (written with the first
+release).
 
 ## After a restart of the machine
 
@@ -112,23 +196,32 @@ A backend needs a preparation of the host as root, and has further switches for 
 | Podman rootless, Linux | `systemctl --user enable podman-restart.service`; to start without your login as well: `loginctl enable-linger <user>` (as root) |
 | Docker rootless | `systemctl --user enable docker`, and linger as above |
 | Docker with a root daemon | nothing |
-| macOS, Windows | start the machine: `podman machine start`, or Docker Desktop |
+| macOS, Windows (not tested yet) | start the machine: `podman machine start`, or Docker Desktop |
 
-`podman exec i3cm-start i3cm-start check` tells you what is missing.
+`podman exec i3cm-start i3cm-start check` tells you what is missing (`host.no_autostart`).
 
 ## Commands for later
 
-All as `podman exec i3cm-start i3cm-start <command>` (or `docker exec …`); `help` lists them.
+All as `podman exec i3cm-start i3cm-start <command>` (or `docker exec …`); `help` lists them,
+and every command takes `--json`.
 
 | Command | What it does |
 |---|---|
-| `status`, `check`, `version` | state, what is missing on the host, versions and digests of the release |
+| `status`, `check`, `version` | state, what is missing on the host, versions of the release of the running instance |
 | `catalog` | what can be had from the signed list: modules with purpose, needs, containers, reach and disk space |
-| `invite [<login>] --print` (with `exec -it`) | a new sign-in link on your terminal; without `--print` only the path of its file |
+| `invite --print [--tenant <name>]` (with `exec -it`) | a new sign-in link for the first person, on your terminal; without `--print` only the path of its file. For other accounts: not yet available |
 | `stop-all`, `start-all` | stop and start the whole instance; data stays |
-| `backup` | a checked backup into a new volume; it holds the instance's secrets |
-| `dev-install <name>-<version>.tar.gz` | development instance only: install a module package you built; the package comes on stdin (`podman exec -i i3cm-start i3cm-start dev-install <file> < <file>`) |
-| `add-cert`, `confirm-cert` | trust a signed list of your own |
+| `repair [--confirm]` | show what differs from the release in the base containers; with `--confirm` create them anew |
+| `list-certs` | the signed lists this instance trusts |
+| `backup` (not yet available) | a checked backup into a new volume; it holds the instance's secrets |
+| `upgrade <release> --confirm` (not yet available) | move kernel and database to another release of the list, after a backup, by a person at the machine |
+| `dev-install <name>-<version>.tar.gz` (not yet available) | development instance only: install a module package you built; the package comes on stdin |
+| `add-cert`, `confirm-cert`, `remove-cert` (not yet available) | trust a signed list of your own, or stop trusting it |
+
+Exit codes are the same for all commands: 0 done, 2 wrong call, 3 a prerequisite is missing,
+4 halted on a named case that needs you, 5 busy, 10 the start is still running. Modules and
+drones are not installed by a command here: they are ordered as objects in the instance, by
+an account with the right to do so.
 
 There is no command that deletes data. To remove an instance, list what belongs to it with
 `status --resources` and remove those containers, networks and volumes with your runtime.
@@ -148,8 +241,8 @@ only from you, and stop instead of improvising when something is missing.
 | # | Prompt | When | Needs | Afterwards |
 |---|---|---|---|---|
 | 1 | [Workshop](prompts/1-workshop.md) | you want to develop modules, with a private repository for notes, decisions and pinned sources | Git, GitHub CLI (signed in) | 2, 3, then 7 |
-| 2 | [Start i3cm](prompts/2-start.md) | you want a running instance; the agent checks the image, starts it and proposes modules and containers from the catalogue | Podman or Docker; GitHub CLI, `cosign` | 3 |
-| 3 | [Dock an agent](prompts/3-dock-agent.md) | an agent shall work in a running instance under an account of its own | a running instance; an invitation from its browser UI | 4, 5 or 7 |
+| 2 | [Start i3cm](prompts/2-start.md) | you want a running instance; the agent checks the image, starts it with the short command and proposes modules and containers from the catalogue | Podman or Docker; GitHub CLI, `cosign` | 3 |
+| 3 | [Dock an agent](prompts/3-dock-agent.md) | an agent shall work in a running instance under an account of its own | a running instance; an invitation from its browser UI, for which your account needs the profile `base:agentInviter` | 4, 5 or 7 |
 | 4 | [Chaos to wiki](prompts/4-chaos-to-wiki.md) | you have a pile of documents and no structure | 3, invited "with my rights", with the file system mounted | 6 |
 | 5 | [Import a wiki](prompts/5-import-wiki.md) | you have a wiki in Markdown and want it in i3cm as it is | as 4 | 6 |
 | 6 | [Wiki to application](prompts/6-wiki-to-application.md) | a way of working has proven itself and shall become a module with rights, checks and a UI | 4 or 5, in a development tenant | 7 |
@@ -166,8 +259,10 @@ an object with a type and a history from the first line.
 
 ## Building
 
-The source is a Cargo workspace with six crates so far: `i3cm-start` (`crates/i3cm-start`), the
-one program of the image (PID 1, the roles `proxyd` and `controld`, and the commands); `policy`
+The source is a Cargo workspace with seven crates so far: `i3cm-start` (`crates/i3cm-start`), the
+one program of the image (PID 1, the starter, the roles `proxyd` and `controld`, and the
+commands); `controld` (`crates/controld`), the controller that brings the instance up in
+stages and serves the commands; `policy`
 (`crates/policy`), the rules the socket proxy applies to every runtime call; `trustcheck`
 (`crates/trustcheck`), the offline verification of signed lists (no network, no TLS); `proxyd`
 (`crates/proxyd`), the socket proxy itself (standard library only, Unix sockets); `tuf`

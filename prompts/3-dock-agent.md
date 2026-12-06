@@ -46,7 +46,17 @@ You need three things. Ask for what is missing, in one message, and nothing else
 
 ### Main way: the person invites you in the browser
 
-The person opens "Invite agent" in the instance's browser UI and chooses a kind:
+**First: the right to invite.** The dialog "Invite agent" appears only for an account that
+holds the profile `base:agentInviter` in the tenant. After a fresh start of an instance
+nobody holds it, not even the first person. So before anything else, tell the person:
+"To invite an agent, your account needs the profile `base:agentInviter`. A tenant
+administrator assigns it to you in the browser UI (Administration, profiles); on a fresh
+single seat that administrator is you." You do not assign it, and you do not ask for a wider
+profile instead. If the instance does not know this profile or has no such dialog, it does
+not offer this way yet: use the fallback below, and promise nothing about the dialog that
+the dialog does not show itself.
+
+Then the person opens "Invite agent" in the instance's browser UI and chooses a kind:
 
 | Kind | You get | For |
 |---|---|---|
@@ -81,9 +91,8 @@ repository, created first: `mkdir -p -m 700 ~/.config/i3cm-agent && cd ~/.config
 - Delete the invitation file. If redeeming fails with "used" or "expired", tell the person at
   once: someone else may have used it, and they can revoke it in the dialog.
 
-The dialog needs a right of its own on the person's account. If the person does not find
-"Invite agent", or the instance answers `invitation.not_human`, it does not offer this way:
-use the fallback.
+If the person holds `base:agentInviter` and still does not find "Invite agent", or the
+instance answers `invitation.not_human`, it does not offer this way: use the fallback.
 
 ### Fallback: the tenant administrator creates the account
 
@@ -252,7 +261,8 @@ revoke it and issue a new one. A token unused for 90 days lapses.
 ## Final report
 
 1. Address, tenant, your account's name and its profiles (from `/v1/me`); which way you came
-   (invitation "read only" or "with my rights", or the administrator).
+   (invitation "read only" or "with my rights", or the administrator), and who assigned
+   `base:agentInviter` to the person, if that was needed.
 2. Where the token file is (path only) and until when the token is valid.
 3. Which entry you use (API, tools over HTTP, mount with its path).
 4. What you read (`/guide/agents`, and `/v1/guides` if the server has it).
