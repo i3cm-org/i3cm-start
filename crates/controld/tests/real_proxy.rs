@@ -1343,3 +1343,51 @@ fn x26_15_repair_checks_before_it_deletes_and_renders_from_the_choice() {
     );
     assert!(!f.ctl("op.json").exists());
 }
+
+#[test]
+fn x26_15_a_struck_or_withdrawn_set_keeps_the_choice_after_a_restart() {
+    for case in ["struck", "withdrawn"] {
+        let mut f = Fakes::with_real_proxy(&format!("x26-15-{case}"));
+        let mut c = Ctl::new(f.config());
+        c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+        let before = f.proxyd.as_ref().unwrap().proxy.latch().release.clone();
+        drop(c);
+        if case == "struck" {
+            f.repo.files.remove("releases/2026.12.json");
+        } else {
+            raise_serial(&mut f, before.serial + 1);
+            let mut rel: serde_json::Value =
+                serde_json::from_slice(&f.repo.files["releases/2026.12.json"]).unwrap();
+            rel["withdrawn"] = serde_json::json!(true);
+            f.repo.files.insert(
+                "releases/2026.12.json".into(),
+                serde_json::to_vec(&rel).unwrap(),
+            );
+        }
+        f.repo.publish(2);
+        let mut c = Ctl::new(f.config());
+        c.run()
+            .unwrap_or_else(|e| panic!("{case}: {e}\n{:#?}", f.lines()));
+        let code = if case == "struck" {
+            "release.unknown"
+        } else {
+            "release.withdrawn"
+        };
+        assert!(
+            f.lines()
+                .iter()
+                .any(|l| l.starts_with(&format!("i3cm-start: notice {code}"))),
+            "{case}: {:#?}",
+            f.lines()
+        );
+        assert_eq!(f.proxyd.as_ref().unwrap().proxy.latch().release, before);
+        assert!(c.images.kernel.ends_with(&digest(0x22)));
+        c.forget_list_fetch();
+        let pass = c.reconcile().unwrap();
+        assert!(pass.drift.is_empty(), "{case}: {pass:?}");
+        let s = shared_of(&f, c);
+        let a = s.handle(confirm("repair"));
+        assert_eq!(a.code, 0, "{case}: {a:?}");
+        assert_eq!(a.data["drift"], serde_json::json!([]), "{case}");
+    }
+}

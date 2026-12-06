@@ -949,3 +949,26 @@ fn a_waiting_reset_turns_new_changing_calls_away_and_the_admin_socket_keeps_the_
     assert_eq!(s, 200);
     assert!(r.proxy.latch().reset.is_none());
 }
+
+#[test]
+fn an_admin_invite_begun_before_a_reset_is_refused_after_it() {
+    let e = env("admin-held");
+    let r = e.start();
+    let body = br#"{"tenant":"acme","login":"bob"}"#;
+    let held = hold(&r.admin_socket, "POST", "/admin/invite", body.len());
+    std::thread::sleep(Duration::from_millis(300));
+    let (s, v) = send(
+        &r.admin_socket,
+        "POST",
+        "/admin/reset-state",
+        br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#,
+    );
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = finish(held, body);
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (409, Some("reset.in_progress")),
+        "{v}"
+    );
+    assert!(r.proxy.latch().invite_once.is_empty());
+}
