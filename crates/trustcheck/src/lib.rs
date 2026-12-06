@@ -24,6 +24,7 @@ pub mod strict;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod time;
+pub mod version;
 
 pub use files::{
     ImageTarget, PackageKind, PackageRef, PackageTarget, ReleaseTarget, Reserved, TargetFile,

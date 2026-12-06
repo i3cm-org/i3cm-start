@@ -182,3 +182,19 @@ fn the_range_of_i3cm_start_must_be_readable() {
     r["start"] = json!({"min": "0.1.0-rc.1", "max": "1.0.0+build.5"});
     check(&state(), &r).unwrap();
 }
+
+#[test]
+fn a_range_whose_lower_bound_lies_above_the_upper_one_is_refused() {
+    let mut r = release(&[]);
+    r["start"] = json!({"min": "0.9.0", "max": "0.1.0"});
+    let e = check(&state(), &r).unwrap_err();
+    assert!(
+        e.contains("start.min 0.9.0 lies above start.max 0.1.0"),
+        "{e}"
+    );
+    // Pre-releases order before their release; equal bounds hold.
+    r["start"] = json!({"min": "0.1.0", "max": "0.1.0-rc.1"});
+    assert!(check(&state(), &r).is_err());
+    r["start"] = json!({"min": "0.1.0-rc.1", "max": "0.1.0-rc.1"});
+    check(&state(), &r).unwrap();
+}
