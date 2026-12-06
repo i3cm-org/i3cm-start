@@ -320,7 +320,7 @@ fn exit_codes_while_the_start_runs_and_unknown_ones_are_not_implemented() {
     assert_eq!(run(&s, "status", &[], &[]).code, 10);
     assert_eq!(run(&s, "stop-all", &[], &[]).code, 5);
     std::fs::remove_file(f.ctl("op.json")).unwrap();
-    let a = run(&s, "backup", &[], &[]);
+    let a = run(&s, "restore", &[], &[]);
     assert_eq!(
         (a.code, a.id.as_deref()),
         (1, Some("command.not_implemented"))

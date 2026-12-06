@@ -387,6 +387,17 @@ impl Proxy {
         }
     }
 
+    /// `DELETE /volumes/{name}`; "not there" counts as done. The proxy lets the controller
+    /// delete only volumes it may (of the backups only the open one).
+    pub fn volume_remove(&self, name: &str) -> Result<(), Stop> {
+        let r = self.call("DELETE", &format!("{API}/volumes/{name}"), &[])?;
+        if r.ok() || r.status == 404 {
+            Ok(())
+        } else {
+            Err(Proxy::refused(&format!("remove volume {name}"), &r))
+        }
+    }
+
     /// The standard output of a container, at most `tail` lines, without following.
     pub fn logs(&self, name: &str, tail: u64) -> Result<Vec<u8>, Stop> {
         let r = self.call(

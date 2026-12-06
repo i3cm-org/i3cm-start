@@ -560,6 +560,15 @@ impl Ctl {
         probe.check()?;
         self.probe = Some(probe);
         self.open_op = Operation::read(&paths.ctl_file("op.json"))?;
+        // An interrupted backup is never continued: its volume (without `complete`) goes.
+        if self.open_op.as_ref().is_some_and(|o| o.op == "backup") {
+            if let Some(v) = self.abandon_backup()? {
+                self.cfg.out.notice(
+                    "backup.abandoned",
+                    &format!("{v} had no complete mark and is deleted"),
+                );
+            }
+        }
         if let Some(op) = &self.open_op {
             if op.op != "kernel-restart" && op.op != "repair" {
                 return Err(Stop::halt(

@@ -306,6 +306,8 @@ pub struct World {
     pub hardened: bool,
     pub invites: u32,
     pub kernel_cli: Vec<Vec<String>>,
+    /// Commands of db-cli one-shots (but checksums).
+    pub db_cli: Vec<Vec<String>>,
     pub trust_updates: u32,
     pub release: Option<String>,
     /// `listed` of `GET /i3cm/self`.
@@ -485,7 +487,17 @@ fn run_one_shot(w: &mut World, role: Role, cmd: &[String], env: &[String]) -> (i
         return (*code, b"failed\n".to_vec());
     }
     match role {
-        Role::DbCli => (0, b"accepting connections\n".to_vec()),
+        Role::DbCli if first == "sha256sum" => {
+            let out: String = cmd[1..]
+                .iter()
+                .map(|p| format!("{}  {p}\n", "ab".repeat(32)))
+                .collect();
+            (0, out.into_bytes())
+        }
+        Role::DbCli => {
+            w.db_cli.push(cmd.to_vec());
+            (0, b"accepting connections\n".to_vec())
+        }
         Role::KernelCli => {
             assert!(
                 env.iter()
@@ -684,19 +696,30 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
         ("PUT", ["containers", id, "archive"]) => {
             let name = w.container_name(id).unwrap();
             let c = w.container(&name).unwrap().clone();
+            let backup = w.boxes[&c.id]
+                .spec
+                .host_config
+                .as_ref()
+                .and_then(|h| h.mounts.clone())
+                .unwrap_or_default()
+                .iter()
+                .find(|m| m.target.as_deref() == Some("/backup"))
+                .and_then(|m| m.source.clone())
+                .unwrap_or_default();
             let volume = match c.role() {
                 Some(Role::Secret) => "i3cm-basis-secret",
                 Some(Role::Pkg) => "i3cm_pkg",
+                Some(Role::DbCli) => backup.as_str(),
                 _ => panic!("archive into {name}"),
-            };
+            }
+            .to_string();
             let (file, mode, uid, content) = untar(body).expect("tar");
             let content = if file == "trusted-keys" {
                 b"5a5a\n".to_vec()
             } else {
                 content
             };
-            w.files
-                .insert((volume.to_string(), file), (mode, uid, content));
+            w.files.insert((volume, file), (mode, uid, content));
             (200, vec![])
         }
         ("POST", ["images", "create"]) => {
@@ -761,6 +784,14 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             .filter(|n| w.state.owns(&n.labels))
             .map(|n| json!({"Name": n.name, "Labels": n.labels}))
             .collect::<Vec<_>>()})),
+        ("DELETE", ["volumes", name]) => {
+            let before = w.view.volumes.len();
+            w.view.volumes.retain(|v| v.name != *name);
+            if w.view.volumes.len() == before {
+                return (404, br#"{"message":"no such volume"}"#.to_vec());
+            }
+            (204, vec![])
+        }
         ("POST", ["volumes", "create"]) => {
             let v: Value = serde_json::from_slice(body).unwrap();
             let name = v["Name"].as_str().unwrap().to_string();
@@ -907,9 +938,22 @@ fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, 
                 .containers
                 .iter()
                 .map(|c| {
+                    let mounts: Vec<Value> = w.boxes[&c.id]
+                        .spec
+                        .host_config
+                        .as_ref()
+                        .and_then(|h| h.mounts.clone())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|m| m.r#type.as_deref() == Some("volume"))
+                        .map(|m| {
+                            json!({"Type": "volume", "Name": m.source, "Destination": m.target,
+                                        "RW": m.read_only != Some(true)})
+                        })
+                        .collect();
                     json!({"Id": c.id, "Names": [format!("/{}", c.name)], "Created": now(),
                        "State": w.boxes[&c.id].status, "Labels": c.labels,
-                       "Mounts": [], "NetworkSettings": {"Networks": {}}})
+                       "Mounts": mounts, "NetworkSettings": {"Networks": {}}})
                 })
                 .collect();
             return ok(json!(v));
@@ -1197,6 +1241,7 @@ impl Fakes {
             hardened: true,
             invites: 0,
             kernel_cli: vec![],
+            db_cli: vec![],
             trust_updates: 0,
             release: None,
             listed: "unverifiable".into(),

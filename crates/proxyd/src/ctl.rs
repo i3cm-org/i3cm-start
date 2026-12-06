@@ -1113,6 +1113,15 @@ impl Proxy {
                 latch_changed = true;
             }
         }
+        // The open backup volume deleted (an abandoned backup): no backup is open any more.
+        if method == "DELETE" {
+            if let Some(name) = path.strip_prefix("/v1.44/volumes/") {
+                if latch.backup_open.as_deref() == Some(name) {
+                    latch.backup_open = None;
+                    latch_changed = true;
+                }
+            }
+        }
         if method == "POST" && path == "/v1.44/images/create" {
             let query = target.split_once('?').map(|(_, q)| q);
             let from = parse_query(query)

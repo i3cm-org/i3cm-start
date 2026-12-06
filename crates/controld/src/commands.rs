@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The commands this build serves; every other command answers `command.not_implemented`.
-pub const SERVED: [&str; 12] = [
+pub const SERVED: [&str; 14] = [
     "status",
     "check",
     "invite",
@@ -35,10 +35,12 @@ pub const SERVED: [&str; 12] = [
     "confirm-cert",
     "remove-cert",
     "dev-install",
+    "backup",
+    "reset-state",
 ];
 
 /// The commands that change something.
-pub const CHANGING: [&str; 8] = [
+pub const CHANGING: [&str; 9] = [
     "stop-all",
     "start-all",
     "invite",
@@ -47,18 +49,24 @@ pub const CHANGING: [&str; 8] = [
     "confirm-cert",
     "remove-cert",
     "dev-install",
+    "backup",
 ];
 
 /// The commands that talk to the admin socket of the proxy (the `exec` side as user 0); the
 /// controller does its part when the `exec` side calls it. `invite` needs it only for an
 /// account the proxy does not know.
-pub const ADMIN: [&str; 5] = [
+pub const ADMIN: [&str; 6] = [
     "add-cert",
     "confirm-cert",
     "remove-cert",
     "dev-install",
     "invite",
+    "reset-state",
 ];
+
+/// Set when the controller must begin again (after `reset-state`); `main` then ends the
+/// process with 0 and PID 1 starts it anew.
+pub static RESTART_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Exit code of a busy controller (also while the start runs).
 pub const EXIT_BUSY: i32 = 5;
@@ -126,6 +134,11 @@ impl Shared {
                 format!("{name}: not implemented yet"),
                 "use a later release of i3cm-start",
             );
+        }
+        // `reset-state` is the way out of a named case and of a start that cannot go on.
+        if name == "reset-state" {
+            let r = self.changing(&req, |c, r| reset_state(c, r, &self.halted));
+            return r.unwrap_or_else(data_err);
         }
         let status = name == "status";
         // 1. A named case.
@@ -215,6 +228,7 @@ impl Shared {
             "confirm-cert" => self.changing(&req, confirm_cert),
             "remove-cert" => self.changing(&req, remove_cert),
             "dev-install" => self.changing(&req, dev_install),
+            "backup" => self.changing(&req, backup),
             _ => unreachable!("served"),
         };
         r.unwrap_or_else(data_err)
@@ -1046,6 +1060,108 @@ fn dev_install(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             p.size
         ),
         data(json!(p.size), false),
+    ))
+}
+
+/// The volumes that hold the data of an instance.
+const DATA_VOLUMES: [&str; 3] = ["_pgdata", "_modules", "_data"];
+
+/// `reset-state --confirm`, the controller's two parts around the admin socket. With
+/// `--check`: refused with 3 while a data volume exists. With `--commit`: `ctl/` is renamed
+/// (never deleted) and the controller begins again.
+fn reset_state(
+    c: &mut Ctl,
+    req: &CommandRequest,
+    halted: &Mutex<Option<Stop>>,
+) -> Result<Answer, Stop> {
+    let paths = c.cfg.paths.clone();
+    let args = crate::state::StartArgs::read(&paths.start_args())?;
+    let prefix = policy::names::InstanceName::new(&args.instance)
+        .map(|n| n.prefix())
+        .map_err(|_| files::unknown_format(&paths.start_args(), "invalid instance name"))?;
+    let volumes = c.proxy.volumes()?;
+    let present: Vec<String> = DATA_VOLUMES
+        .iter()
+        .map(|s| format!("{prefix}{s}"))
+        .filter(|n| volumes.iter().any(|v| &v.name == n))
+        .collect();
+    if !present.is_empty() {
+        return Ok(Answer::fail(
+            EXIT_PREREQUISITE,
+            "reset.data_present",
+            format!("data volumes exist: {}", present.join(", ")),
+            "the state belongs to these data; use restore, or start a new instance beside it \
+             with --instance",
+        ));
+    }
+    let ctl = paths.ctl();
+    if req.has("--check") {
+        return Ok(Answer::ok(String::new(), json!({"state": ctl.exists()})));
+    }
+    if !req.has("--commit") {
+        return Ok(Answer::fail(
+            2,
+            "call.invalid",
+            "reset-state is run through the exec side",
+            "i3cm-start reset-state --confirm",
+        ));
+    }
+    // ASSUMPTION: the set-aside directory is named `ctl.discarded-<time>` (an English name in
+    // place of the one the documentation of the profile gives).
+    let aside = paths.state.join(format!(
+        "ctl.discarded-{}",
+        crate::backup::stamp(c.cfg.now())
+    ));
+    let moved = if ctl.exists() {
+        std::fs::rename(&ctl, &aside).map_err(|e| {
+            Stop::failed(
+                "reset.rename",
+                format!("cannot rename {}: {e}", ctl.display()),
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+    *halted.lock().unwrap_or_else(|p| p.into_inner()) = Some(Stop::halt(
+        "state.reset",
+        "the state was set aside; the controller begins again",
+        "wait for the next start of the controller",
+    ));
+    RESTART_ASKED.store(true, Ordering::SeqCst);
+    let (text, aside) = if moved {
+        let a = aside.display().to_string();
+        (
+            format!("state set aside as {a}; the start begins again\n"),
+            Some(a),
+        )
+    } else {
+        (
+            "no state to set aside; the start begins again\n".into(),
+            None,
+        )
+    };
+    Ok(Answer::ok(
+        text,
+        json!({"setAside": aside, "proxyReset": true}),
+    ))
+}
+
+/// `backup [--json]`: a new backup volume, checked by reading back.
+fn backup(c: &mut Ctl, _req: &CommandRequest) -> Result<Answer, Stop> {
+    let b = c.backup()?;
+    let files: Vec<Value> = b.manifest["files"].as_array().cloned().unwrap_or_default();
+    let mut text = format!("backup {} complete\n", b.volume);
+    for f in &files {
+        text.push_str(&format!(
+            "  {:<12} sha256 {}\n",
+            f["name"].as_str().unwrap_or(""),
+            f["sha256"].as_str().unwrap_or("")
+        ));
+    }
+    Ok(Answer::ok(
+        text,
+        json!({"volume": b.volume, "manifest": b.manifest}),
     ))
 }
 

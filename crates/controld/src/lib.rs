@@ -3,6 +3,7 @@
 //! network, and owns the state below `ctl/`.
 
 pub mod actions;
+pub mod backup;
 pub mod basis;
 pub mod certs;
 pub mod commands;
@@ -65,6 +66,15 @@ pub fn main(cfg: Config) -> i32 {
         let mut c = run::Ctl::new(term_cfg.clone());
         if c.load_for_term().is_ok() {
             c.revoke_on_term(until);
+        }
+    });
+    // After `reset-state` the process ends with 0 (once the answer is out); PID 1 starts the
+    // controller anew.
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if commands::RESTART_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::process::exit(0);
         }
     });
     match drive(&cfg) {

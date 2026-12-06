@@ -76,6 +76,7 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
         "remove-cert" => remove_cert(host, req),
         "dev-install" => dev_install(host, req),
         "invite" => invite(host, req),
+        "reset-state" => reset_state(host, req),
         other => Answer::fail(
             1,
             "command.not_implemented",
@@ -83,6 +84,20 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
             "i3cm-start help",
         ),
     }
+}
+
+/// `reset-state --confirm`: the controller checks that no data volume exists, the proxy goes
+/// back to "before ready", then the controller sets `ctl/` aside and begins again.
+fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let a = host.controller(&with_option(req, "--check", ""));
+    if a.code != 0 {
+        return a;
+    }
+    let r = host.admin("POST", "/admin/reset-state", b"");
+    if !matches!(&r, Ok((s, _)) if *s < 300) {
+        return admin_failed("reset-state", r);
+    }
+    host.controller(&with_option(req, "--commit", ""))
 }
 
 fn add_cert(host: &dyn Host, req: &CommandRequest) -> Answer {

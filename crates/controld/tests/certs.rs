@@ -486,3 +486,40 @@ fn another_account_is_invited_after_a_one_time_approval() {
     );
     assert_eq!(h.admin_calls.borrow().len(), 1);
 }
+
+#[test]
+fn reset_state_sets_the_state_aside_only_without_data() {
+    use std::sync::atomic::Ordering;
+    let (f, shared, _) = started("reset-state");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, b"");
+    let reset = || req("reset-state", &[("--confirm", "")]);
+    // Data volumes exist: refused before the proxy is touched.
+    let a = controld::hostcmd::run(&h, &reset());
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("reset.data_present")),
+        "{a:?}"
+    );
+    assert!(h.admin_calls.borrow().is_empty());
+    assert!(proxy.latch().ready);
+    // A state without data (the data volumes are gone): set aside, the proxy back to
+    // "before ready", the controller begins again.
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    let a = controld::hostcmd::run(&h, &reset());
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(h.admin_calls.borrow().as_slice(), ["/admin/reset-state"]);
+    assert!(!proxy.latch().ready);
+    let aside = a.data["setAside"].as_str().unwrap().to_string();
+    assert!(aside.contains("ctl.discarded-"), "{aside}");
+    assert!(std::path::Path::new(&aside).join("start.yaml").exists());
+    assert!(!f.ctl("start.yaml").exists());
+    assert!(controld::commands::RESTART_ASKED.load(Ordering::SeqCst));
+    assert_eq!(
+        shared.halt().map(|h| h.code().to_string()).as_deref(),
+        Some("state.reset")
+    );
+}

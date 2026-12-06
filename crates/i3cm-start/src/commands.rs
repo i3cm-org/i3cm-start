@@ -157,7 +157,7 @@ mod tests {
     fn requests_and_answers() {
         let c = command(&["invite", "admin", "--tenant", "dev", "--json"]);
         assert!(served(c.name));
-        assert!(!served("backup"));
+        assert!(!served("restore"));
         let r = request(&c);
         assert_eq!(r.command, "invite");
         assert_eq!(r.positional, ["admin"]);

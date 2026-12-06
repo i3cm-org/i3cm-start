@@ -199,3 +199,123 @@ fn the_own_image_listed_or_not_through_the_real_proxy() {
         .any(|l| l
             == "i3cm-start: notice start.self_unlisted the own image is not named by the list"));
 }
+
+#[test]
+fn a_backup_is_written_checked_and_closed() {
+    use controld::commands::Shared;
+    use controld::ctlsock::CommandRequest;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    let f = Fakes::with_real_proxy("backup");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let s = Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let backup = || {
+        s.handle(CommandRequest {
+            command: "backup".into(),
+            positional: vec![],
+            options: Default::default(),
+        })
+    };
+    let backups = |f: &Fakes| -> Vec<String> {
+        f.w()
+            .view
+            .volumes
+            .iter()
+            .filter(|v| v.name.starts_with("i3cm-backup-"))
+            .map(|v| v.name.clone())
+            .collect()
+    };
+    // A failing dump leaves nothing behind.
+    f.w().exit_by_cmd.insert("pg_dump".into(), 1);
+    let a = backup();
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("backup.failed")),
+        "{a:?}"
+    );
+    assert!(backups(&f).is_empty());
+    assert!(proxy.latch().backup_open.is_none());
+    assert!(!f.ctl("op.json").exists());
+    f.w().exit_by_cmd.clear();
+    // A whole backup.
+    let a = backup();
+    assert_eq!(a.code, 0, "{a:?}\n{:#?}", f.lines());
+    let volume = a.data["volume"].as_str().unwrap().to_string();
+    assert_eq!(backups(&f), std::slice::from_ref(&volume));
+    let (mode, uid, manifest) = f
+        .w()
+        .files
+        .get(&(volume.clone(), "manifest.json".to_string()))
+        .cloned()
+        .expect("manifest");
+    assert_eq!((mode, uid), (0o444, 999));
+    let m: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(m["complete"], true);
+    assert_eq!(m["release"], "2026.12");
+    assert_eq!(m["postgresMajor"], 17);
+    assert_eq!(m["files"].as_array().unwrap().len(), 3);
+    // The proxy closed the volume with the manifest; op.json is empty.
+    assert!(proxy.latch().backup_open.is_none());
+    assert!(!f.ctl("op.json").exists());
+    let firsts: Vec<String> = f.w().db_cli.iter().map(|c| c[0].clone()).collect();
+    assert!(
+        firsts.ends_with(&[
+            "pg_dump".into(),
+            "tar".into(),
+            "tar".into(),
+            "pg_restore".into()
+        ]),
+        "{firsts:?}"
+    );
+    // The same name again is never written.
+    let a = backup();
+    if a.code != 0 {
+        assert_eq!(a.id.as_deref(), Some("backup.exists"), "{a:?}");
+    }
+    // A closed backup cannot be deleted through the proxy.
+    let c = s.ctl.lock().unwrap();
+    assert!(c.proxy.volume_remove(&volume).is_err());
+    drop(c);
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    assert!(log.contains("\"backup\""));
+}
+
+#[test]
+fn an_interrupted_backup_is_deleted_by_the_next_run() {
+    let f = Fakes::with_real_proxy("backup-cut");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    // A backup cut off after its volume exists: op.json names it.
+    let name = format!("i3cm-backup-{}", controld::backup::stamp(now() - 3600));
+    c.proxy
+        .volume_create(&name, &controld::runtime::basis_labels("i3cm", ""))
+        .unwrap();
+    std::fs::write(
+        f.ctl("op.json"),
+        serde_json::json!({"format": 1, "op": "backup", "step": "dump", "state": "running",
+            "started": tuf::format_time(now()), "params": {"volume": name}})
+        .to_string(),
+    )
+    .unwrap();
+    f.w().exit_by_cmd.clear();
+    drop(c);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(f.w().view.volumes.iter().all(|v| v.name != name));
+    assert!(f
+        .proxyd
+        .as_ref()
+        .unwrap()
+        .proxy
+        .latch()
+        .backup_open
+        .is_none());
+    assert!(!f.ctl("op.json").exists());
+    assert!(f.lines().iter().any(|l| l.contains("backup.abandoned")));
+}

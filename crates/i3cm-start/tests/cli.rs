@@ -55,7 +55,7 @@ fn exit_codes_and_json() {
     }
 
     // Not built yet: 1.
-    let (c, v, _) = run(&["backup", "--json"]);
+    let (c, v, _) = run(&["adopt", "--json"]);
     assert_eq!(c, 1);
     assert_eq!(v["error"]["id"], "command.not_implemented");
     // Served by the controller, which does not run here: 1.
