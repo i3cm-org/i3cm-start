@@ -41,6 +41,12 @@ struct NameBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ListBody {
+    list: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RevokeBody {
     kind: String,
     id: String,
@@ -117,6 +123,7 @@ impl Proxy {
                 "this admin call is blocked until the command that uses it is built",
             ),
             "reset-state" => self.reset_state(&body),
+            "forget-list-versions" => self.forget_list_versions(&body),
             "cert-add" => self.cert_add(&body),
             "cert-confirm" => self.cert_confirm(&body),
             "cert-remove" => self.cert_remove(&body),
@@ -126,6 +133,34 @@ impl Proxy {
             self.log_admin(call);
         }
         answer
+    }
+
+    /// `POST /admin/forget-list-versions {list}`: the targets version of this one list goes
+    /// back to 0; nothing else changes (the chain of roots and the highest time stay).
+    fn forget_list_versions(&self, body: &[u8]) -> Answer {
+        let b: ListBody = match parse_strict(body) {
+            Ok(b) => b,
+            Err(a) => return a,
+        };
+        let mut inner = self.lock();
+        if !inner.lists.contains_key(&b.list) {
+            return Answer::deny(403, "trust.unknown_list", "the proxy knows no such list");
+        }
+        let mut latch = inner.latch.clone();
+        if let Some(v) = latch.targets_version.get_mut(&b.list) {
+            *v = 0;
+        }
+        let mut trust = inner.trust.clone();
+        if let Some(l) = trust.lists.get_mut(&b.list) {
+            l.targets_version = 0;
+        }
+        if let Err(a) = self.persist(&mut inner, Some(trust), Some(latch), None) {
+            return a;
+        }
+        if let Some(l) = inner.lists.get_mut(&b.list) {
+            l.targets_version = 0;
+        }
+        Answer::json(200, json!({ "list": b.list, "targetsVersion": 0 }))
     }
 
     /// A new id for a one-time approval: 128 random bits.

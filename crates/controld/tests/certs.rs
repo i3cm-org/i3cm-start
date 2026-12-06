@@ -830,3 +830,44 @@ fn add_cert_takes_the_values_of_the_call_and_its_own_checksum() {
     assert_eq!((a.code, a.id.as_deref()), (7, Some("cert.sha256")), "{a:?}");
     assert!(proxy.latch().own_lists.is_empty());
 }
+
+#[test]
+fn trust_reset_forgets_the_version_of_one_list() {
+    let (f, shared, _) = started("trust-reset");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, b"");
+    let before = proxy.latch().targets_version["org"];
+    assert!(before > 0);
+    let a = controld::hostcmd::run(
+        &h,
+        &req("trust-reset", &[("--list", "org"), ("--confirm", "")]),
+    );
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(a.text.contains("warning"), "{}", a.text);
+    assert_eq!(a.data["previousVersion"], before);
+    assert_eq!(proxy.latch().targets_version["org"], 0);
+    assert!(proxy.latch().ready);
+    // Two lines: before the admin call with exit null, after it with the result.
+    let log = std::fs::read_to_string(f.ctl("log/host-actions.jsonl")).unwrap();
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| v["cmd"] == "trust-reset")
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0]["exit"].is_null());
+    assert_eq!(lines[1]["exit"], 0);
+    // An unknown list, a name of another form, and the command socket alone.
+    let a = controld::hostcmd::run(
+        &h,
+        &req("trust-reset", &[("--list", "nope"), ("--confirm", "")]),
+    );
+    assert_eq!(a.id.as_deref(), Some("trust.unknown_list"), "{a:?}");
+    let a = controld::hostcmd::run(
+        &h,
+        &req("trust-reset", &[("--list", "../x"), ("--confirm", "")]),
+    );
+    assert_eq!(a.code, 2);
+    let a = shared.handle(req("trust-reset", &[("--list", "org"), ("--confirm", "")]));
+    assert_eq!(a.code, 2);
+}

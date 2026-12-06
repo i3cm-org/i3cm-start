@@ -335,6 +335,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "set the state aside and begin again (state without data)",
     },
     CommandSpec {
+        name: "trust-reset",
+        min: 0,
+        max: 0,
+        options: &[("--list", One), ("--confirm", Flag)],
+        required: &["--list"],
+        usage: "trust-reset --list <k> --confirm",
+        summary: "let the proxy forget the version of one list (the way out of trust.stale)",
+    },
+    CommandSpec {
         name: "stop-all",
         min: 0,
         max: 0,
@@ -694,7 +703,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
 /// before anything else happens.
 pub fn confirm_missing(c: &Command) -> bool {
     let needs = match c.name {
-        "restore" | "upgrade" | "reset-state" => true,
+        "restore" | "upgrade" | "reset-state" | "trust-reset" => true,
         "mode" => c.positional[0] == "single" || c.positional[0] == "solo",
         _ => false,
     };

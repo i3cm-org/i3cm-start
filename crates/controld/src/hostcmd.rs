@@ -103,6 +103,7 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
         "dev-install" => dev_install(host, req),
         "invite" => invite(host, req),
         "reset-state" => reset_state(host, req),
+        "trust-reset" => trust_reset(host, req),
         other => Answer::fail(
             1,
             "command.not_implemented",
@@ -124,6 +125,56 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
         return admin_failed("reset-state", r);
     }
     host.controller(&req.at_step("commit", &[]))
+}
+
+/// `trust-reset --list <k> --confirm`: the proxy forgets the version of this one list. The
+/// controller does nothing but write the lines of the log (before with `exit` null, after
+/// with the result).
+fn trust_reset(host: &dyn Host, req: &CommandRequest) -> Answer {
+    let list = req.value("--list").unwrap_or_default().to_string();
+    if list != "org" {
+        if let Err(e) = crate::names::ShortName::new(&list) {
+            return Answer::from_stop(&e);
+        }
+    }
+    let state = match host.admin("GET", "/admin/state", b"") {
+        Ok((200, v)) => v,
+        other => return admin_failed("state", other),
+    };
+    // A list the proxy knows but has not fetched yet has no version; the proxy decides
+    // whether it knows the list.
+    let previous = state["targetsVersion"][&list].as_u64().unwrap_or(0);
+    let prev = previous.to_string();
+    let a = host.controller(&req.at_step("log", &[("previous", &prev)]));
+    if a.code != 0 {
+        return a;
+    }
+    let body = serde_json::to_vec(&json!({ "list": list })).expect("JSON");
+    let r = host.admin("POST", "/admin/forget-list-versions", &body);
+    let answer = match r {
+        Ok((200, _)) => {
+            let mut text = format!(
+                "the proxy forgot the version {previous} of the list {list}; it takes any valid, \
+                 unexpired version of it again, also an older one\n"
+            );
+            if list == "org" {
+                text.push_str(
+                    "warning: an older version of the list of i3cm-org can undo withdrawals until \
+                     the next fetch brings the newest\n",
+                );
+            }
+            Answer::ok(text, json!({"list": list, "previousVersion": previous}))
+        }
+        other => admin_failed("forget-list-versions", other),
+    };
+    let exit = answer.code.to_string();
+    let mut hand: Vec<(&str, &str)> = vec![("previous", &prev), ("exit", &exit)];
+    let err = answer.id.clone().unwrap_or_default();
+    if !err.is_empty() {
+        hand.push(("error", &err));
+    }
+    let _ = host.controller(&req.at_step("log", &hand));
+    answer
 }
 
 /// The values of `add-cert` from the person's call, in the form of the admin call.

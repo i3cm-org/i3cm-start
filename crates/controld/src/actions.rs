@@ -118,6 +118,28 @@ impl ActionLog {
         }
     }
 
+    /// Writes one line the `exec` side asks for (`step: log`): the command with its
+    /// arguments, `exit` null before the admin call and the result after it.
+    pub fn log_step(
+        &mut self,
+        cfg: &Config,
+        req: &CommandRequest,
+        detail: Value,
+        exit: Option<i32>,
+        error: Option<String>,
+    ) {
+        let mut v = line(
+            cfg.now(),
+            &req.command,
+            args(req),
+            &Answer::ok("", detail),
+            None,
+        );
+        v["exit"] = json!(exit);
+        v["error"] = json!(error);
+        self.append(cfg, &v, true);
+    }
+
     /// Logs one changing command and its answer; `refused`: it did not run (busy, start
     /// running, a named case).
     pub fn log(&mut self, cfg: &Config, req: &CommandRequest, a: &Answer, refused: bool) {

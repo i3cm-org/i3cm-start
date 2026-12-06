@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The commands this build serves; every other command answers `command.not_implemented`.
-pub const SERVED: [&str; 14] = [
+pub const SERVED: [&str; 15] = [
     "status",
     "check",
     "invite",
@@ -37,6 +37,7 @@ pub const SERVED: [&str; 14] = [
     "dev-install",
     "backup",
     "reset-state",
+    "trust-reset",
 ];
 
 /// The commands that change something.
@@ -55,13 +56,14 @@ pub const CHANGING: [&str; 9] = [
 /// The commands that talk to the admin socket of the proxy (the `exec` side as user 0); the
 /// controller does its part when the `exec` side calls it. `invite` needs it only for an
 /// account the proxy does not know.
-pub const ADMIN: [&str; 6] = [
+pub const ADMIN: [&str; 7] = [
     "add-cert",
     "confirm-cert",
     "remove-cert",
     "dev-install",
     "invite",
     "reset-state",
+    "trust-reset",
 ];
 
 /// Set when the controller must begin again (after `reset-state`); `main` then ends the
@@ -151,6 +153,34 @@ impl Shared {
                 format!("{name}: not implemented yet"),
                 "use a later release of i3cm-start",
             );
+        }
+        // `trust-reset` changes only the proxy; the controller writes the lines of the log the
+        // exec side asks for, also in a named case (it is the way out of `trust.stale`).
+        if name == "trust-reset" {
+            if !req.is_step("log") {
+                return Answer::fail(
+                    2,
+                    "call.invalid",
+                    "trust-reset runs through the exec side as user 0",
+                    "i3cm-start trust-reset --list <k> --confirm",
+                );
+            }
+            let exit = req.handed("exit").and_then(|e| e.parse::<i32>().ok());
+            let detail = json!({
+                "list": req.value("--list"),
+                "previousVersion": req.handed("previous").and_then(|v| v.parse::<u64>().ok()),
+            });
+            self.actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .log_step(
+                    &self.cfg,
+                    &req,
+                    detail,
+                    exit,
+                    req.handed("error").map(str::to_string),
+                );
+            return Answer::ok("", Value::Null);
         }
         // `reset-state` is the way out of a named case and of a start that cannot go on.
         if name == "reset-state" {
