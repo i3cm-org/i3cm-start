@@ -38,17 +38,21 @@ impl Paths {
     pub fn ctl(&self) -> PathBuf {
         self.state.join("ctl")
     }
-    /// A file below `ctl/`.
-    pub fn ctl_file(&self, name: &str) -> PathBuf {
+    /// A file below `ctl/` (a fixed name of this build).
+    pub fn ctl_file(&self, name: &'static str) -> PathBuf {
         self.ctl().join(name)
     }
     /// `ctl/secrets/`.
     pub fn secrets(&self) -> PathBuf {
         self.ctl().join("secrets")
     }
-    /// A file below `ctl/secrets/`.
-    pub fn secret(&self, name: &str) -> PathBuf {
+    /// A file below `ctl/secrets/` with a fixed name of this build.
+    pub fn secret(&self, name: &'static str) -> PathBuf {
         self.secrets().join(name)
+    }
+    /// A file below `ctl/secrets/` with a checked name.
+    pub fn secret_file(&self, name: &crate::names::FileName) -> PathBuf {
+        self.secrets().join(name.as_str())
     }
     /// `start-args.json` written by PID 1.
     pub fn start_args(&self) -> PathBuf {
@@ -80,6 +84,14 @@ impl Paths {
     /// the command as the controller's user and removed once used.
     pub fn incoming(&self) -> PathBuf {
         self.ctl().join("incoming")
+    }
+    /// A file below `ctl/incoming/` with a checked name.
+    pub fn incoming_file(&self, name: &crate::names::FileName) -> PathBuf {
+        self.incoming().join(name.as_str())
+    }
+    /// The directory of a list of one's own below `ctl/trust/lists/`.
+    pub fn list_dir(&self, name: &crate::names::ShortName) -> PathBuf {
+        self.trust_lists().join(name.as_str())
     }
     /// The admin socket of the proxy (owner 0; only the `exec` side as user 0 uses it).
     pub fn admin_socket(&self) -> PathBuf {

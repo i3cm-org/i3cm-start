@@ -70,6 +70,17 @@ fn with_option(req: &CommandRequest, key: &str, value: &str) -> CommandRequest {
 
 /// Runs one of the admin commands; anything else is not an admin command.
 pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
+    // The short name of a list is checked for its form before anything is sent.
+    if matches!(
+        req.command.as_str(),
+        "add-cert" | "confirm-cert" | "remove-cert"
+    ) {
+        if let Some(n) = req.value("--name") {
+            if let Err(e) = crate::names::ShortName::new(n) {
+                return Answer::from_stop(&e);
+            }
+        }
+    }
     match req.command.as_str() {
         "add-cert" => add_cert(host, req),
         "confirm-cert" => confirm_cert(host, req),

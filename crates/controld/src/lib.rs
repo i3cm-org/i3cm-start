@@ -10,6 +10,7 @@ pub mod commands;
 pub mod files;
 pub mod hostcmd;
 pub mod http;
+pub mod names;
 pub mod out;
 pub mod runtime;
 pub mod state;

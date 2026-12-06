@@ -523,3 +523,46 @@ fn reset_state_sets_the_state_aside_only_without_data() {
         Some("state.reset")
     );
 }
+
+#[test]
+fn names_that_would_leave_their_directory_are_refused_everywhere() {
+    let (f, shared, _) = started("cert-names");
+    let h = host(&f, &shared, b"{}");
+    std::fs::create_dir_all(f.ctl("trust/lists")).unwrap();
+    let long = "a".repeat(200);
+    let bad = ["..", "../..", "/etc", "a/b", "a\0b", "", long.as_str(), "."];
+    for cmd in ["add-cert", "confirm-cert", "remove-cert"] {
+        for n in bad {
+            let mut opts = vec![("--name", n)];
+            if cmd == "add-cert" {
+                opts.push(("--url", "https://lists.acme.example/"));
+            }
+            // At the exec side, before anything is sent.
+            let a = controld::hostcmd::run(&h, &req(cmd, &opts));
+            assert_eq!(
+                (a.code, a.id.as_deref()),
+                (2, Some("call.invalid")),
+                "{cmd} {n:?}"
+            );
+            // Straight at the command socket, also with the internal switches.
+            for extra in [None, Some("--commit"), Some("--rollback")] {
+                let mut o = opts.clone();
+                if let Some(x) = extra {
+                    o.push((x, ""));
+                }
+                let a = shared.handle(req(cmd, &o));
+                assert_eq!(a.code, 2, "{cmd} {n:?} {extra:?}: {a:?}");
+            }
+        }
+    }
+    assert!(h.admin_calls.borrow().is_empty());
+    // Nothing of the state is gone.
+    assert!(f.ctl("start.yaml").exists());
+    assert!(f.ctl("trust/org").exists());
+    assert!(f.ctl("secrets").exists());
+    // list-certs ignores a directory that does not have the name of a list.
+    std::fs::create_dir_all(f.ctl("trust/lists/Bad.Name")).unwrap();
+    let a = shared.handle(req("list-certs", &[]));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(!a.text.contains("Bad.Name"));
+}

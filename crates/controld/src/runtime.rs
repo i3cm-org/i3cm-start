@@ -176,6 +176,28 @@ pub enum ImageRemoval {
     Refused(Stop),
 }
 
+/// A container or volume name goes into the path of a request only in the form the runtime
+/// gives names: `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 128 bytes.
+pub fn object_name(name: &str) -> Result<&str, Stop> {
+    let b = name.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c));
+    if ok {
+        Ok(name)
+    } else {
+        Err(Stop::failed(
+            "call.invalid",
+            format!(
+                "{:?} is not a name of a container or volume",
+                name.escape_debug().to_string()
+            ),
+        ))
+    }
+}
+
 /// Percent-encodes a query value.
 pub fn encode(s: &str) -> String {
     let mut out = String::new();
@@ -308,6 +330,7 @@ impl Proxy {
 
     /// `inspect` of a container; `None` when the proxy does not show it.
     pub fn inspect(&self, name: &str) -> Result<Option<Value>, Stop> {
+        object_name(name)?;
         let r = self.call("GET", &format!("{API}/containers/{name}/json"), &[])?;
         match r.status {
             404 => Ok(None),
@@ -355,6 +378,7 @@ impl Proxy {
 
     /// `POST /containers/{name}/start`; "already started" counts as done.
     pub fn start(&self, name: &str) -> Result<(), Stop> {
+        object_name(name)?;
         let r = self.call("POST", &format!("{API}/containers/{name}/start"), &[])?;
         if r.ok() || r.status == 304 {
             Ok(())
@@ -365,6 +389,7 @@ impl Proxy {
 
     /// `POST /containers/{name}/stop?t=<grace>`; "already stopped" counts as done.
     pub fn stop(&self, name: &str, grace: u64) -> Result<(), Stop> {
+        object_name(name)?;
         let r = self.call(
             "POST",
             &format!("{API}/containers/{name}/stop?t={grace}"),
@@ -379,6 +404,7 @@ impl Proxy {
 
     /// `DELETE /containers/{name}` (without `force`); "not there" counts as done.
     pub fn remove(&self, name: &str) -> Result<(), Stop> {
+        object_name(name)?;
         let r = self.call("DELETE", &format!("{API}/containers/{name}"), &[])?;
         if r.ok() || r.status == 404 {
             Ok(())
@@ -390,6 +416,7 @@ impl Proxy {
     /// `DELETE /volumes/{name}`; "not there" counts as done. The proxy lets the controller
     /// delete only volumes it may (of the backups only the open one).
     pub fn volume_remove(&self, name: &str) -> Result<(), Stop> {
+        object_name(name)?;
         let r = self.call("DELETE", &format!("{API}/volumes/{name}"), &[])?;
         if r.ok() || r.status == 404 {
             Ok(())
@@ -400,6 +427,7 @@ impl Proxy {
 
     /// The standard output of a container, at most `tail` lines, without following.
     pub fn logs(&self, name: &str, tail: u64) -> Result<Vec<u8>, Stop> {
+        object_name(name)?;
         let r = self.call(
             "GET",
             &format!("{API}/containers/{name}/logs?stdout=1&stderr=0&tail={tail}"),
@@ -413,6 +441,7 @@ impl Proxy {
 
     /// `PUT /containers/{name}/archive?path=<dir>`: one file into a never started helper.
     pub fn put_archive(&self, name: &str, dir: &str, tar: &[u8]) -> Result<(), Stop> {
+        object_name(name)?;
         let r = self.call_binary(
             "PUT",
             &format!("{API}/containers/{name}/archive?path={}", encode(dir)),
@@ -670,5 +699,25 @@ mod tests {
         raw.extend_from_slice(b"d");
         assert_eq!(demux_stdout(&raw), b"abcd");
         assert_eq!(demux_stdout(b"plain text"), b"plain text");
+    }
+
+    #[test]
+    fn object_names_in_paths() {
+        assert!(object_name("i3cm-basis-kernel").is_ok());
+        assert!(object_name("i3cm_pgdata").is_ok());
+        assert!(object_name(&"a".repeat(64)).is_ok());
+        let long = "a".repeat(129);
+        for bad in [
+            "",
+            "..",
+            "../containers/x",
+            "a/b",
+            "a?b",
+            "a\0b",
+            "-a",
+            long.as_str(),
+        ] {
+            assert!(object_name(bad).is_err(), "{bad:?}");
+        }
     }
 }

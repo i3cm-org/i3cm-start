@@ -555,7 +555,17 @@ impl Shared {
         let mut lists = vec![org];
         let own = self.cfg.paths.trust_lists();
         if let Ok(d) = std::fs::read_dir(&own) {
-            let mut dirs: Vec<_> = d.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            // Only directories (not links) with the name of a list.
+            let mut dirs: Vec<_> = d
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(crate::names::is_short_name)
+                })
+                .map(|e| e.path())
+                .collect();
             dirs.sort();
             for p in dirs {
                 if let Ok((l, _)) = tuf::lists::load_list(&p) {
@@ -729,6 +739,10 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             "i3cm-start invite <login> --tenant <m>",
         ));
     }
+    let path = match c.invite_path(&tenant, &login) {
+        Ok(p) => p,
+        Err(e) => return Ok(Answer::from_stop(&e)),
+    };
     // Another account than the person of the start needs the one-time approval at the admin
     // socket of the proxy; the `exec` side gives it and calls again with `--approved` (the
     // proxy checks the approval itself when the kernel-cli container is created).
@@ -760,7 +774,6 @@ pub fn invite(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
             }
         },
     };
-    let path = c.invite_path(&tenant, &login);
     // An older invitation can only exist if its file was there; its latest expiry is the
     // time of that file plus the longest validity.
     // ASSUMPTION: the validity of the older invitation is not recorded; the longest one
@@ -846,8 +859,10 @@ impl Shared {
 
 fn name_option(req: &CommandRequest) -> Result<String, Box<Answer>> {
     match req.value("--name") {
-        Some(n) if !n.is_empty() => Ok(n.to_string()),
-        _ => Err(Box::new(Answer::fail(
+        Some(n) => crate::names::ShortName::new(n)
+            .map(|n| n.as_str().to_string())
+            .map_err(|e| Box::new(Answer::from_stop(&e))),
+        None => Err(Box::new(Answer::fail(
             2,
             "call.invalid",
             "--name is required",

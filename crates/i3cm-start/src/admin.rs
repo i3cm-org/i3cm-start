@@ -109,12 +109,13 @@ pub fn copy_limited(
     name: &str,
     max: u64,
 ) -> Result<String, String> {
+    let name = controld::names::FileName::new(name).map_err(|e| e.detail().to_string())?;
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(name);
+    let path = dir.join(name.as_str());
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -266,6 +267,13 @@ mod tests {
         assert!(!dir.join("b.json").exists());
         assert!(copy_limited(&mut &b""[..], &dir, "c.json", 3).is_err());
         assert!(!dir.join("c.json").exists());
+        for bad in ["../x", "/etc/x", "a/b", "", "..", "a\0b"] {
+            assert!(
+                copy_limited(&mut &b"abc"[..], &dir, bad, 10).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(copy_limited(&mut &b"abc"[..], &dir, &"a".repeat(129), 10).is_err());
         let n = incoming_name("root.json");
         assert!(n.starts_with("root-") && n.ends_with(".json"), "{n}");
         let _ = std::fs::remove_dir_all(&dir);

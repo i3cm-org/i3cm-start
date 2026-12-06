@@ -9,6 +9,7 @@ use crate::basis::{self, BaseSet, Images, Inputs, Member};
 use crate::config::{ensure_dir, Config};
 use crate::files::{self, read_optional, write_state};
 use crate::kernel::{Kernel, TokenState};
+use crate::names::FileName;
 use crate::runtime::{basis_labels, Probe, Proxy};
 use crate::state::{
     Issued, IssuedToken, Lock, Operation, StageLog, StartArgs, StartYaml, BACKEND, SOLO,
@@ -188,13 +189,13 @@ pub fn link_from_invite(out: &[u8]) -> Option<String> {
 }
 
 /// File name of the invitation link of a tenant and login below `ctl/secrets/`.
-pub fn invite_file(tenant: &str, login: &str) -> String {
-    format!("invite-{tenant}-{login}.txt")
+pub fn invite_file(tenant: &str, login: &str) -> Result<FileName, Stop> {
+    FileName::new(format!("invite-{tenant}-{login}.txt"))
 }
 
 /// File name of the start token of a tenant below `ctl/secrets/`.
-pub fn bootstrap_file(tenant: &str) -> String {
-    format!("bootstrap-{tenant}.token")
+pub fn bootstrap_file(tenant: &str) -> Result<FileName, Stop> {
+    FileName::new(format!("bootstrap-{tenant}.token"))
 }
 
 impl Ctl {
@@ -1417,8 +1418,8 @@ impl Ctl {
         self.proxy.persons(&[(tenant.clone(), login.clone())])?;
         let issued_path = self.cfg.paths.secret("issued.json");
         let mut issued = Issued::read(&issued_path)?;
-        let file = bootstrap_file(&tenant);
-        let token_path = self.cfg.paths.secret(&file);
+        let file = bootstrap_file(&tenant)?;
+        let token_path = self.cfg.paths.secret_file(&file);
         let k = self.kernel();
         // A token left by an earlier run counts only if it has the form of a token and the
         // kernel takes it; a refused one (expired after a long pause) is dropped with its
@@ -1447,7 +1448,9 @@ impl Ctl {
             Some(t) => {
                 // A file without its mark (written by an older build): the mark is added.
                 if !issued.tokens.iter().any(|t| t.tenant == tenant) {
-                    issued.tokens.push(self.mark(&tenant, &login, &file));
+                    issued
+                        .tokens
+                        .push(self.mark(&tenant, &login, file.as_str()));
                     issued.format = 1;
                     issued.write(&issued_path)?;
                 }
@@ -1470,7 +1473,9 @@ impl Ctl {
                 // The mark comes first: whatever happens after it, the next run finds a record
                 // that leads to the revocation of a token in the file.
                 issued.tokens.retain(|t| t.tenant != tenant);
-                issued.tokens.push(self.mark(&tenant, &login, &file));
+                issued
+                    .tokens
+                    .push(self.mark(&tenant, &login, file.as_str()));
                 issued.format = 1;
                 issued.write(&issued_path)?;
                 let token = self.issue_start_token(&tenant, &login, tenant_exists)?;
@@ -1622,8 +1627,8 @@ impl Ctl {
         let mut issued = Issued::read(&issued_path)?;
         let k = self.kernel();
         while let Some(t) = issued.tokens.first().cloned() {
-            let path = self.cfg.paths.secret(&t.file);
-            if let Some(b) = read_optional(&path)? {
+            let path = self.token_path(&t.file);
+            if let Some(b) = self.token_bytes(&t.file)? {
                 let token = String::from_utf8(b).unwrap_or_default();
                 if valid_token(&token) && k.me(&token)?.is_valid() {
                     let id = if t.token_id.is_empty() {
@@ -1655,7 +1660,9 @@ impl Ctl {
                         }
                     }
                 }
-                std::fs::remove_file(&path).map_err(|e| files::write_failed(&path, e))?;
+                if let Some(path) = &path {
+                    std::fs::remove_file(path).map_err(|e| files::write_failed(path, e))?;
+                }
             }
             issued.tokens.remove(0);
             issued.format = 1;
@@ -1688,7 +1695,9 @@ impl Ctl {
                 break;
             }
             k.timeout = left;
-            let path = self.cfg.paths.secret(&t.file);
+            let Some(path) = self.token_path(&t.file) else {
+                continue;
+            };
             let Ok(Some(b)) = read_optional(&path) else {
                 continue;
             };
@@ -1735,7 +1744,7 @@ impl Ctl {
 
     fn s10(&mut self) -> Result<(), Stop> {
         let (tenant, login) = self.start_person()?;
-        let path = self.cfg.paths.secret(&invite_file(&tenant, &login));
+        let path = self.cfg.paths.secret_file(&invite_file(&tenant, &login)?);
         if !(self.log.done("S10") && path.exists()) {
             let link = self.invite(&tenant, &login, None)?;
             write_state(&path, link.as_bytes(), 0o600)?;
@@ -1772,8 +1781,24 @@ impl Ctl {
     }
 
     /// The path of the link file of a tenant and login.
-    pub fn invite_path(&self, tenant: &str, login: &str) -> PathBuf {
-        self.cfg.paths.secret(&invite_file(tenant, login))
+    pub fn invite_path(&self, tenant: &str, login: &str) -> Result<PathBuf, Stop> {
+        Ok(self.cfg.paths.secret_file(&invite_file(tenant, login)?))
+    }
+
+    /// The content of a token file named in `issued.json`; a name that is not a plain file
+    /// name counts as no file.
+    fn token_bytes(&self, file: &str) -> Result<Option<Vec<u8>>, Stop> {
+        match self.token_path(file) {
+            Some(p) => read_optional(&p),
+            None => Ok(None),
+        }
+    }
+
+    /// The path of a token file named in `issued.json`, if the name is a plain file name.
+    fn token_path(&self, file: &str) -> Option<PathBuf> {
+        FileName::new(file)
+            .ok()
+            .map(|f| self.cfg.paths.secret_file(&f))
     }
 }
 
@@ -1850,7 +1875,11 @@ mod tests {
             Some("http://localhost:8090/#invite=xyz")
         );
         assert_eq!(link_from_invite(b"error: tenant unknown\n"), None);
-        assert_eq!(invite_file("dev", "admin"), "invite-dev-admin.txt");
+        assert_eq!(
+            invite_file("dev", "admin").unwrap().as_str(),
+            "invite-dev-admin.txt"
+        );
+        assert!(invite_file("..", "x/y").is_err());
         let v = serde_json::json!({"RepoDigests": ["a/b@sha256:00"]});
         assert!(repo_digest_matches(&v, "a/b@sha256:00", "sha256:00"));
         assert!(!repo_digest_matches(&v, "a/c@sha256:11", "sha256:11"));

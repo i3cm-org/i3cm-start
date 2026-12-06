@@ -7,6 +7,7 @@
 //! and the keys after `confirm-cert` at its admin socket); the controller cannot add trust.
 
 use crate::files::{self, read_optional};
+use crate::names::{FileName, ShortName};
 use crate::run::Ctl;
 use crate::stop::Stop;
 use serde_json::{json, Value};
@@ -80,8 +81,10 @@ fn same_list(a: &ListFile, b: &ListFile) -> bool {
 
 impl Ctl {
     /// The directory of a list of one's own.
-    pub fn list_dir(&self, name: &str) -> PathBuf {
-        self.cfg.paths.trust_lists().join(name)
+    /// The name must have the form of a short name (exit 2 otherwise): it is joined onto a
+    /// directory.
+    pub fn list_dir(&self, name: &str) -> Result<PathBuf, Stop> {
+        Ok(self.cfg.paths.list_dir(&ShortName::new(name)?))
     }
 
     /// The lists of one's own below `ctl/trust/lists/`, read strictly.
@@ -143,7 +146,7 @@ impl Ctl {
             }
         }
         // Fetch and verify with the given root as anchor.
-        let dir = self.list_dir(&a.name);
+        let dir = self.list_dir(&a.name)?;
         let cache_dir = dir.join("cache");
         let mut cache = if existing.is_some() {
             tuf::Cache::load(&cache_dir).map_err(|e| files::unknown_format(&cache_dir, e))?
@@ -219,7 +222,7 @@ impl Ctl {
 
     /// Takes back a pending list whose entry the proxy refused.
     pub fn cert_rollback(&self, name: &str) -> Result<(), Stop> {
-        let dir = self.list_dir(name);
+        let dir = self.list_dir(name)?;
         match tuf::lists::load_list(&dir) {
             Ok((l, _)) if l.pending => remove_dir(&dir),
             _ => Ok(()),
@@ -239,7 +242,7 @@ impl Ctl {
                 EXIT_USAGE,
             ));
         }
-        let dir = self.list_dir(name);
+        let dir = self.list_dir(name)?;
         let (mut list, root) = tuf::lists::load_list(&dir).map_err(|e| {
             Stop::failed_with("cert.unknown", format!("no list {name}: {e}"), EXIT_USAGE)
         })?;
@@ -257,7 +260,7 @@ impl Ctl {
     /// Fetches a confirmed list of one's own and hands it to the proxy; returns the notices
     /// (entries dropped by the namespace rules, expiry).
     pub fn refresh_own(&mut self, list: &ListFile, root: &[u8]) -> Result<Vec<String>, Stop> {
-        let dir = self.list_dir(&list.name);
+        let dir = self.list_dir(&list.name)?;
         let cache_dir = dir.join("cache");
         let mut cache =
             tuf::Cache::load(&cache_dir).map_err(|e| files::unknown_format(&cache_dir, e))?;
@@ -327,7 +330,7 @@ impl Ctl {
     /// holds only that list; it is reported and the rest goes on.
     pub fn refresh_own_lists(&mut self) -> Result<(), Stop> {
         for list in self.own_lists()?.into_iter().filter(|l| !l.pending) {
-            let dir = self.list_dir(&list.name);
+            let dir = self.list_dir(&list.name)?;
             let root = match std::fs::read(dir.join("root.json")) {
                 Ok(r) => r,
                 Err(e) => return Err(files::write_failed(&dir, e)),
@@ -359,7 +362,7 @@ impl Ctl {
     // ASSUMPTION: without deployments in this build, "something still depends on it" means
     // the list carries images or packages in its last verified state.
     pub fn cert_dependants(&self, name: &str) -> Result<Vec<String>, Stop> {
-        let cache_dir = self.list_dir(name).join("cache");
+        let cache_dir = self.list_dir(name)?.join("cache");
         if !cache_dir.exists() {
             return Ok(Vec::new());
         }
@@ -388,7 +391,7 @@ impl Ctl {
                 EXIT_USAGE,
             ));
         }
-        let dir = self.list_dir(name);
+        let dir = self.list_dir(name)?;
         if dir.exists() {
             remove_dir(&dir)?;
         }
@@ -418,7 +421,22 @@ fn notice_code(code: &str) -> &'static str {
         .unwrap_or("list.notice")
 }
 
+/// Removes the directory of a list of one's own: only a direct child of `ctl/trust/lists/`
+/// that is a real directory (not a link) holding `list.json`.
 fn remove_dir(dir: &Path) -> Result<(), Stop> {
+    let is_list_dir = dir.parent().is_some_and(|p| p.ends_with("trust/lists"))
+        && dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::names::is_short_name)
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        && dir.join("list.json").is_file();
+    if !is_list_dir {
+        return Err(Stop::failed(
+            "cert.not_a_list",
+            format!("{} is not the directory of a list", dir.display()),
+        ));
+    }
     std::fs::remove_dir_all(dir).map_err(|e| files::write_failed(dir, e))
 }
 
@@ -427,31 +445,15 @@ fn remove_dir(dir: &Path) -> Result<(), Stop> {
 // shared temporary directory) and removed once read; the start removes leftovers.
 /// Removes a handed-over file that will not be used.
 pub fn discard_incoming(paths: &crate::config::Paths, name: &str) {
-    if valid_incoming(name) {
-        let _ = std::fs::remove_file(paths.incoming().join(name));
+    if let Ok(f) = FileName::new(name) {
+        let _ = std::fs::remove_file(paths.incoming_file(&f));
     }
-}
-
-fn valid_incoming(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
 /// Reads a file handed over in `ctl/incoming/` (at most `max` bytes) and removes it. The
 /// name is a plain file name made by the `exec` side.
 pub fn take_incoming(paths: &crate::config::Paths, name: &str, max: u64) -> Result<Vec<u8>, Stop> {
-    if !valid_incoming(name) {
-        return Err(Stop::failed_with(
-            "call.invalid",
-            "invalid name of a handed-over file",
-            EXIT_USAGE,
-        ));
-    }
-    let path = paths.incoming().join(name);
+    let path = paths.incoming_file(&FileName::new(name)?);
     let meta = std::fs::symlink_metadata(&path)
         .map_err(|e| Stop::failed_with("call.invalid", format!("{name}: {e}"), EXIT_USAGE))?;
     if !meta.is_file() || meta.len() > max {
