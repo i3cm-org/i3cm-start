@@ -7,11 +7,13 @@
 #                  registries against the prefixes written below. Their SHA-256 become the build
 #                  arguments of the image (never trust/SHA256SUMS of the same checkout).
 #   trust-vectors  the client against repositories it did not make itself (securesystemslib,
-#                  python-tuf, and X8: a list made by the signing tool of the list); x8.json must
-#                  pin exactly the workflows on main of the list.
+#                  python-tuf, and X8: a list made by the signing tool of the list), and the
+#                  entries the signing tool accepts read by the proxy's reader; x8.json must pin
+#                  exactly the signing workflows, tool and configuration on main of the list.
 #   tag-probe      tag = version of the workspace = version named by the proxy.
 #
 # On branches a list that cannot be read is a warning; at a tag it stops the release.
+# Not done here (planned): reading the anchors and the version back from the finished image.
 name: ci
 
 on:
@@ -103,6 +105,7 @@ jobs:
           for t in securesystemslib_canonical_vectors python_tuf_repository_is_accepted \
                    python_tuf_older_state_after_newer_is_a_rollback python_tuf_variants_are_refused \
                    x8_list_made_by_the_signing_tool_of_the_workflows \
+                   entries_are_read_alike_by_the_list_and_the_proxy \
                    built_in_root_is_version_1_of_the_list_and_signs_itself; do
             grep -q "^test $t \.\.\. ok$" "$out" || { echo "::error::vector test $t did not pass"; exit 1; }
           done
@@ -134,7 +137,7 @@ jobs:
               if f".github/workflows/{wf.name}" not in x8["files"]:
                   bad.append(f".github/workflows/{wf.name} (not pinned)")
           if bad:
-              sys.exit(f"X8 was made for other files of the list ({', '.join(bad)}): a changed workflow needs a new X8")
+              sys.exit(f"X8 was made for other files of the list ({', '.join(bad)}): a changed workflow, tool or configuration needs a new X8")
           print(f"X8 of {x8['date']} pins the workflows of the list at {x8['commit']}")
           PY
 
@@ -144,7 +147,7 @@ jobs:
 
   ci:
     needs: anchors
-    uses: i3cm-org/.github/.github/workflows/push.yml@7ee6a0e125026bf11575319a9e8f7c3679a4a0d6 # main 2026-12-07
+    uses: i3cm-org/.github/.github/workflows/push.yml@43f94ac57717b1277ef82bc1d9e7d6a51946f911 # main 2026-12-07, rewrite-timestamp
     with:
       kind: rust-workspace
       public: true
@@ -172,7 +175,7 @@ jobs:
   release:
     needs: [anchors, trust-vectors, tag-probe, ci]
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    uses: i3cm-org/.github/.github/workflows/release.yml@7ee6a0e125026bf11575319a9e8f7c3679a4a0d6 # main 2026-12-07
+    uses: i3cm-org/.github/.github/workflows/release.yml@43f94ac57717b1277ef82bc1d9e7d6a51946f911 # main 2026-12-07, rewrite-timestamp
     permissions:
       contents: write
       packages: write

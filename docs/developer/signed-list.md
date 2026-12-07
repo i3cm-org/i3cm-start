@@ -41,23 +41,32 @@ The list of i3cm-org lives in the repository
 
 - **`main`** holds the entries, one file per target under `entries/` (`images/`, `modules/`,
   `workers/`, `releases/`, `keys/`, `reserved.json`), the public keys and expiry periods of the
-  four roles (`tuf-config.json`), and the signing tool. Entries come by pull request; the
-  workflow `entries-check` checks each pull request without any key.
+  four roles (`tuf-config.json`), and the signing tool with its tests. Entries come by pull
+  request; the workflow `entries-check` runs every check of the publication on each pull
+  request, without any key, and the workflow `network-check` runs the network checks against a
+  local registry with throwaway keys whenever the tool changes.
 - **`tuf`** holds the signed state: `metadata/` and `targets/` as above. Only the workflows
   write it, one commit per state.
 - The signing tool is [python-tuf](https://github.com/theupdateframework/python-tuf) with
   securesystemslib, pinned by hash ([0023](../decisions/0023-the-list-is-signed-with-python-tuf.md)).
   It checks every entry before it signs: the strict form of each kind, names and versions
-  against the path, `roles: ["start"]` alone and only for the image of `i3cm-start`, every
-  reference of a release, serials unique and rising over the published state, no valid release
-  pointing to a withdrawn target, `start.min` ≤ `start.max`; at publication also the cosign
-  signature of own images and the SHA-256, length and signature of packages.
+  against the path, image names in canonical form, the bounds of the reader of `i3cm-start`
+  (64-bit serials and versions, at most 64 kernel features), `roles: ["start"]` alone, only for
+  the image of `i3cm-start` and only as an own image signed with cosign, every reference of a
+  release, serials unique, no valid release pointing to a withdrawn target, `start.min` ≤
+  `start.max`, every package under a prefix of `reserved.json`. Against every state published
+  before: an image, module or worker target never changes (only `withdrawn` from `false` to
+  `true`; anything else is a new version), a changed release set has a higher `serial`, and
+  serials never go back. With network access also the cosign signature of own images, the
+  SHA-256, length and ed25519 signature of packages, and the packed size of images
+  (`imageBytes`); a missing `cosign` or `skopeo` stops the run. The tool is stricter than the
+  reader of `i3cm-start` in places, never more lenient: a test vector checks this (below).
 
 | Workflow | When | Signs |
 |---|---|---|
-| `tuf-publish` | after a merge into `main` that changes `entries/` | `targets`, `snapshot`, `timestamp` |
-| `tuf-timestamp` | daily | `timestamp`; `snapshot` when less than 10 days are left, `targets` when less than 60 are left; opens an issue when the root expires within 90 days or the workflow fails twice in a row |
-| `tuf-root` | by hand | the next root, signed by the old and the new root key, then `targets`, `snapshot`, `timestamp` again |
+| `tuf-publish` | after a merge into `main` that changes `entries/`, or started by `tuf-timestamp` when entries on `main` are still unsigned | `targets`, `snapshot`, `timestamp` |
+| `tuf-timestamp` | daily | `timestamp`; `snapshot` when less than 10 days are left, `targets` when less than 60 are left; opens one issue per root when it expires within 90 days and one within 60 days, and one when the workflow fails twice in a row |
+| `tuf-root` | by hand | the next root, signed by the old and the new root key, in a job that holds only the root keys; then, in a second job with the other keys, `targets`, `snapshot`, `timestamp` again |
 
 | Role | Expires after | Key |
 |---|---|---|
@@ -66,8 +75,10 @@ The list of i3cm-org lives in the repository
 | `snapshot` | 30 days | one ed25519 key, threshold 1 |
 | `timestamp` | 7 days | one ed25519 key, threshold 1 |
 
-The four keys are secrets of the list's repository, apart from the key that signs images. A new
-key for `targets`, `snapshot` or `timestamp` needs a new root, not a new image of `i3cm-start`.
+The four keys are secrets of the list's repository, apart from the key that signs images. The
+root key is only ever used in a job of its own, so it can be kept in a protected environment
+apart from the other three. A new key for `targets`, `snapshot` or `timestamp` needs a new root,
+not a new image of `i3cm-start`.
 `targets` signs every path itself; the client also follows delegated roles, so `images/` and
 `modules/` can be delegated later.
 
@@ -81,11 +92,15 @@ libraries (`trust-vectors/gen/`); the tests need no Python.
 |---|---|---|
 | `canonical.json`: canonical JSON of NUL and control characters, characters outside the BMP, key order, integers at the 64-bit limits, refused floats | securesystemslib `encode_canonical` | `trustcheck`, `canonical_vectors` |
 | `python-tuf/`: root chain over two versions, a delegated role, consistent snapshots; variants with one changed byte in metadata and in a target, an expired timestamp, a missing signature for the threshold, an older state after a newer one | python-tuf | `tuf`, `trust_vectors` |
-| `x8/` and `x8.json` (X8): a list made by the signing tool of the list of i3cm-org, called as its workflows call it, in six stages with a change of the root key and the timestamp key, and the renewal of expiring roles | the signing tool, with throwaway keys | `tuf`, `trust_vectors` |
+| `x8/` and `x8.json` (X8): a list made by the signing tool of the list of i3cm-org, called as its workflows call it (each call with only the keys of its job), in six stages with a change of the root key and the timestamp key, and the renewal of expiring roles | the signing tool, with throwaway keys | `tuf`, `trust_vectors` |
+| `entries.json`: complete sets of entries, each with one change, and whether the signing tool accepts them; what the tool accepts, the reader of the proxy must take, and what both must refuse | the signing tool (`check`) | `tuf`, `trust_vectors` |
 
 `x8.json` names the commit of the list's repository and the SHA-256 of its three signing
-workflows and of the tool. The release check `trust-vectors` compares them with `main` of the
-list: a changed workflow needs a new X8 before the next release.
+workflows, of the tool, its pinned libraries and of `tuf-config.json`; `entries.json` must be
+made with the same tool. The release check `trust-vectors` compares them with `main` of the
+list: a changed workflow, tool or configuration needs a new X8 before the next release. The
+network checks of the tool (cosign, packages, `skopeo`) do not run in X8, whose images do not
+exist; the workflow `network-check` of the list's repository tests them.
 
 ## Image targets
 
@@ -100,10 +115,13 @@ list: a changed workflow needs a new X8 before the next release.
   "roles": ["kernel", "kernel-cli", "pkg"],
   "source": "own",
   "cosignKey": "cosign-1",
-  "imageBytes": {"linux/amd64": 41234567},
+  "imageBytes": {"linux/amd64": 41234567, "linux/arm64": 39876543},
   "withdrawn": false
 }
 ```
+
+In the list of i3cm-org, `imageBytes` is written by the publishing workflow, read with `skopeo`
+from the registry; an entry on `main` never carries it.
 
 | Field | Meaning |
 |---|---|
@@ -113,7 +131,7 @@ list: a changed workflow needs a new X8 before the next release.
 | `source` | `own`, `foreign` or `mirror` (with `origin`) |
 | `cosignKey` | name of a key under `keys/` with which the image is signed, or `null` |
 | `asset` | for role `assets` only: the name of the asset volume (*open question:* tool models as a volume or as an image; nothing uses this role yet) |
-| `platforms`, `imageBytes` | information only. `imageBytes` may be any JSON value and is not checked; `catalog --json` passes it on as it is, the text form does not show it. The form in the example (bytes per platform) is a convention, not a rule |
+| `platforms`, `imageBytes` | information only. `i3cm-start` takes `imageBytes` as any JSON value and does not check it; `catalog --json` passes it on as it is, the text form does not show it. The list of i3cm-org writes the packed bytes per platform, as in the example; for a list of one's own that form is a convention, not a rule |
 | `withdrawn` | a withdrawn image is not pulled for new containers |
 
 ## Module and worker targets
@@ -134,7 +152,10 @@ list: a changed workflow needs a new X8 before the next release.
 
 The controller fetches the package and its signature and checks both lengths and SHA-256
 against the target. The kernel checks the package signature against `trusted-keys` when it
-installs the package. `summary` is the only source of `catalog`; no package is fetched for it.
+installs the package. `summary` is the only source of the description in `catalog`; no package
+is fetched for it. *Planned* for the list of i3cm-org: its publishing workflow writes `summary`
+from the package. Until then its signing tool refuses a `summary` in an entry, and `catalog`
+shows the modules of that list without a description.
 
 ## Release targets
 

@@ -2,6 +2,8 @@
 # workflows are not reachable): a copy of the build context gets throwaway test anchors with
 # their own sums, the image is built twice and checked, and nothing is pushed. The image
 # carries the label org.i3cm.test=true and the tag `test`; it is never published.
+# What it shows about repeatable builds: two podman builds on this runner's platform give the
+# same image ID. The release build (docker buildx, both platforms) is a different path.
 name: image-test
 
 on:
@@ -16,9 +18,10 @@ jobs:
   image-test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
       - name: Checks of the anchor script under busybox (build image)
         run: |
           set -eu

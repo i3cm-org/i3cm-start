@@ -1,12 +1,13 @@
 {
  "registry": "i3cm-org/i3cm-registry",
- "commit": "d68bf8504f934440102a6150570292a6f95918d4",
+ "commit": "5c53561351f6c43ad643df9f58842bcebfd72cf4",
  "files": {
-  ".github/workflows/tuf-root.yml": "9e1a711fe56d97e73c2f810312dedb4ee390698b4b9ddc58e08969642ca55d26",
-  ".github/workflows/tuf-publish.yml": "e5accb99dc209b8ae593a5be3535e47a05d6c17bf0466d208fc560eaf9e8023b",
-  ".github/workflows/tuf-timestamp.yml": "cbeb85953b1ea242e6198f8266c8f2cd4b49601f996e826a300db40cd884482f",
-  "tools/tufrepo.py": "1bb3bc034b18477dd65bbc648d4d5a3b31d3e581cb7b197bc677d7ff85d96140",
-  "tools/requirements.txt": "7b3b08023a18a6a4178dd39c89404f6eb2b452101015155c20fb7f7977e093d8"
+  ".github/workflows/tuf-root.yml": "61b94d3eff082e9e7957435100b5f33c4ea45b7b04a68d77619b33607a40cd60",
+  ".github/workflows/tuf-publish.yml": "ab60dbeeb4ab72e9c755e2f29553af3d75408bd6da375f6a8d454afe0f29fc88",
+  ".github/workflows/tuf-timestamp.yml": "a1be5aab5bea10ace6b4f523fafd80872f495fd7129dbe2a4f7a7184cbe527ef",
+  "tools/tufrepo.py": "60ecdb1b3e9074128373dc9ac60327345a4355e841d600815209008480827896",
+  "tools/requirements.txt": "7b3b08023a18a6a4178dd39c89404f6eb2b452101015155c20fb7f7977e093d8",
+  "tuf-config.json": "98ca1ed9fae9ac91e2a1e4370109bded6bdd6fed34d0f3a35cdcd5d48dcd3b9c"
  },
  "date": "2026-12-07",
  "stages": [

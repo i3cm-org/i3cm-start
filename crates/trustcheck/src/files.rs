@@ -245,6 +245,9 @@ pub fn parse_target_file(path: &str, bytes: &[u8]) -> Result<TargetFile> {
         if r.set != set {
             return bad(path, "set does not match the path");
         }
+        if r.serial == 0 {
+            return bad(path, "serial must be at least 1");
+        }
         if r.kernel.features.len() > 64 || r.kernel.features.iter().any(|f| !is_set_name(f)) {
             return bad(path, "invalid kernel features");
         }
@@ -476,6 +479,7 @@ mod tests {
             ok.replace("\"set\":\"2026.12\"", "\"set\":\"2026.11\""),
             ok.replace("\"withdrawn\":false", "\"withdrawn\":false,\"x\":1"),
             ok.replace("cli-out", "CLI out"),
+            ok.replace("\"serial\":3", "\"serial\":0"),
         ] {
             assert!(parse_target_file(path, bad.as_bytes()).is_err(), "{bad}");
         }

@@ -5,16 +5,18 @@ the list of i3cm-org, exactly as its workflows run it, with throwaway keys.
     python3 -I trust-vectors/gen/x8.py <clean checkout of i3cm-org/i3cm-registry> trust-vectors
 
 The workflows tuf-root.yml, tuf-publish.yml and tuf-timestamp.yml of that repository call
-`tools/tufrepo.py root|publish|timestamp --repo <branch tuf> [--entries entries] --config
-tuf-config.json`. This script makes the same calls in six stages, with keys made from fixed
-seeds here (they sign only this test data, never a published list) and with --offline (the
-images named here do not exist). Stage 4 changes the root key (signed by the old and the new
-one, TUF_ROOT_KEY and TUF_ROOT_KEY_NEXT) and the timestamp key. Each stage is kept as it is
-under x8/<stage>/.
+`tools/tufrepo.py root --repo <branch tuf> --config tuf-config.json` (with the root keys only)
+followed by `resign` (with the other three keys only), `publish` and `timestamp`. This script
+makes the same calls in six stages, each call with only the keys its job holds, with keys made
+from fixed seeds here (they sign only this test data, never a published list) and with
+--offline (the images named here do not exist). Stage 4 changes the root key (signed by the old
+and the new one, TUF_ROOT_KEY and TUF_ROOT_KEY_NEXT) and the timestamp key. Each stage is kept as
+it is under x8/<stage>/.
 
-x8.json names the commit of the checkout, the SHA-256 of the three workflows and of the tool
-and its pinned libraries, the date, the stages with their clock, a digest of the tree x8/ and
-the cases of the test `x8` in crates/tuf (each "passed": write it only after that test passed).
+x8.json names the commit of the checkout, the SHA-256 of the three workflows, of the tool, its
+pinned libraries and of tuf-config.json, the date, the stages with their clock, a digest of the
+tree x8/ and the cases of the test `x8` in crates/tuf (each "passed": write it only after that
+test passed).
 The check `trust-vectors` of the CI compares the SHA-256 with the files on main of the list.
 """
 
@@ -37,6 +39,7 @@ PINNED = [
     ".github/workflows/tuf-timestamp.yml",
     "tools/tufrepo.py",
     "tools/requirements.txt",
+    "tuf-config.json",
 ]
 CASES = ["chain", "fresh-client", "proxy-update", "rollback", "root-needs-old-signature", "renewal"]
 START = dt.datetime(2026, 12, 7, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -108,21 +111,29 @@ def main(registry: Path, out: Path) -> None:
         shutil.rmtree(x8)
     stages = []
 
-    def stage(name, when, args, env):
-        e = {k: v for k, v in os.environ.items() if not k.startswith("TUF_")}
-        e.update(env)
-        e["TUFREPO_NOW"] = when.strftime("%Y-%m-%dT%H:%M:%SZ")
-        subprocess.run([sys.executable, "-I", str(tool), *args], env=e, check=True)
+    def stage(name, when, *calls):
+        """One stage: the calls of one workflow run, each (args, keys of its job)."""
+        now = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+        for args, env in calls:
+            e = {k: v for k, v in os.environ.items() if not k.startswith("TUF_")}
+            e.update(env)
+            e["TUFREPO_NOW"] = now
+            subprocess.run([sys.executable, "-I", str(tool), *args], env=e, check=True)
         subprocess.run([sys.executable, "-I", str(tool), "verify", "--repo", str(repo)], check=True)
         shutil.copytree(repo, x8 / name)
-        stages.append({"name": name, "time": e["TUFREPO_NOW"]})
+        stages.append({"name": name, "time": now})
 
-    keys1 = {"TUF_ROOT_KEY": ROOT[0], "TUF_TARGETS_KEY": TARGETS[0], "TUF_SNAPSHOT_KEY": SNAPSHOT[0],
-             "TUF_TIMESTAMP_KEY": TIMESTAMP[0]}
+    def root(cfg, root_keys, other_keys):
+        """tuf-root: job root (root keys only), then job resign (the other three only)."""
+        return ((["root", "--repo", str(repo), "--config", str(work / cfg)], root_keys),
+                (["resign", "--repo", str(repo), "--entries", str(entries), "--config", str(work / cfg),
+                  "--offline"], other_keys))
+
+    keys1 = {"TUF_TARGETS_KEY": TARGETS[0], "TUF_SNAPSHOT_KEY": SNAPSHOT[0], "TUF_TIMESTAMP_KEY": TIMESTAMP[0]}
     keys2 = dict(keys1, TUF_TIMESTAMP_KEY=TIMESTAMP2[0])
     write(entries, {"images/ghcr.io/i3cm-org/i3cm-start/0.1.0.json":
                     image("ghcr.io/i3cm-org/i3cm-start", "0.1.0", "a1", ["start"])})
-    stage("1-root", START, ["root", "--repo", str(repo), "--entries", str(entries), "--config", str(work / "c1.json"), "--offline"], keys1)
+    stage("1-root", START, *root("c1.json", {"TUF_ROOT_KEY": ROOT[0]}, keys1))
 
     write(entries, {
         "images/docker.io/library/postgres/17.2.json": image("docker.io/library/postgres", "17.2", "b2", ["db", "db-cli"], "foreign"),
@@ -131,23 +142,21 @@ def main(registry: Path, out: Path) -> None:
         "releases/base.json": release(1),
     })
     t = START + dt.timedelta(hours=2)
-    stage("2-publish", t, ["publish", "--repo", str(repo), "--entries", str(entries), "--config", str(work / "c1.json"), "--offline"], keys1)
+    stage("2-publish", t, (["publish", "--repo", str(repo), "--entries", str(entries), "--config", str(work / "c1.json"), "--offline"], keys1))
 
     t += dt.timedelta(days=1)
-    stage("3-timestamp", t, ["timestamp", "--repo", str(repo), "--config", str(work / "c1.json")], keys1)
+    stage("3-timestamp", t, (["timestamp", "--repo", str(repo), "--config", str(work / "c1.json")], keys1))
 
     t += dt.timedelta(hours=2)
-    stage("4-root", t, ["root", "--repo", str(repo), "--entries", str(entries), "--config", str(work / "c2.json"), "--offline"],
-          dict(keys2, TUF_ROOT_KEY_NEXT=ROOT2[0]))
+    stage("4-root", t, *root("c2.json", {"TUF_ROOT_KEY": ROOT[0], "TUF_ROOT_KEY_NEXT": ROOT2[0]}, keys2))
 
     write(entries, {"images/ghcr.io/i3cm-org/i3cm-start/0.1.1.json": image("ghcr.io/i3cm-org/i3cm-start", "0.1.1", "e5", ["start"]),
                     "releases/base.json": release(2)})
     t += dt.timedelta(hours=2)
-    stage("5-publish", t, ["publish", "--repo", str(repo), "--entries", str(entries), "--config", str(work / "c2.json"), "--offline"],
-          dict(keys2, TUF_ROOT_KEY=ROOT2[0]))
+    stage("5-publish", t, (["publish", "--repo", str(repo), "--entries", str(entries), "--config", str(work / "c2.json"), "--offline"], keys2))
 
     t += dt.timedelta(days=130)
-    stage("6-renew", t, ["timestamp", "--repo", str(repo), "--config", str(work / "c2.json")], dict(keys2, TUF_ROOT_KEY=ROOT2[0]))
+    stage("6-renew", t, (["timestamp", "--repo", str(repo), "--config", str(work / "c2.json")], keys2))
     shutil.rmtree(work)
 
     doc = {

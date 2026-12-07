@@ -4,8 +4,9 @@
 #
 # What the probe proves: that the tag fits the source and that the proxy names this version.
 # What it does not prove: that the file in the published image is built from this source
-# (the release job reads the version back from the image it built), and anything about the
-# release in the signed list (its start range is checked where the list is published).
+# (reading the version back from the built image in the release job is planned, not done), and
+# anything about the release in the signed list (its start range is checked where the list is
+# published).
 name: tag-probe
 
 on:

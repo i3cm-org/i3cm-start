@@ -23,12 +23,15 @@
 #     --build-arg TRUST_WASM_KEYS_SHA256="$(sum wasm-keys)" \
 #     --platform linux/amd64,linux/arm64 --manifest i3cm-start .
 #
-# Repeatable: file times follow SOURCE_DATE_EPOCH, `created` is derived from it, and
-# `--timestamp` (podman, buildah) sets the times of the image configuration and history;
+# Meant to be repeatable: file times follow SOURCE_DATE_EPOCH, `created` is derived from it,
+# and `--timestamp` (podman, buildah) sets the times of the image configuration and history;
 # with Docker BuildKit use `--build-arg SOURCE_DATE_EPOCH=…` together with
-# `--output type=image,rewrite-timestamp=true`. The labels are information given by whoever
-# builds (`--label` can override them); the evidence is the files themselves, which a
-# release job reads back from the finished image and compares with the second source.
+# `rewrite-timestamp=true` on the output (the release workflow does). Shown so far: two podman
+# builds for one platform give the same image (workflow image-test); for the release build of
+# both platforms it is not shown yet. The labels are information given by whoever builds
+# (`--label` can override them); the evidence is the files themselves. The release job checks
+# the files of the tagged commit against the second source before the build; reading them back
+# from the finished image is planned, not done.
 #
 # Each platform is built natively (under emulation for the other one): the build stage runs
 # on the target platform, so its host target is `x86_64-unknown-linux-musl` or

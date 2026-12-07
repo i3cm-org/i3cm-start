@@ -16,11 +16,12 @@ tested against a tool it did not write. The private keys of the list may never l
    one small tool built on python-tuf and securesystemslib. The libraries are pinned by version
    and hash; the actions by commit.
 2. The tool reads the private keys only from the environment of the workflow and refuses a key
-   whose public key is not named in the list's configuration.
+   whose public key is not named in the list's configuration. The root is signed in a job that
+   holds only the root keys; the other three roles are signed in another job.
 3. Before the first release of `i3cm-start`, and again after every change of a signing workflow,
-   the client is tested against a list made by exactly this tool with throwaway keys (X8). The
-   release fails while the recorded SHA-256 of the workflows differ from those on `main` of the
-   list.
+   of the tool or of its configuration, the client is tested against a list made by exactly this
+   tool with throwaway keys (X8). The release fails while the recorded SHA-256 differ from those
+   on `main` of the list.
 4. Canonical JSON is tested against the output of securesystemslib, and the client against a
    repository made with python-tuf directly.
 
@@ -34,7 +35,10 @@ tested against a tool it did not write. The private keys of the list may never l
 ## Consequences
 
 - The workflows check entries with rules written again in Python; the proxy's own check
-  (`trustcheck`) does not run there yet. The two must be kept in step.
+  (`trustcheck`) does not run there yet. The two are kept in step by a test vector
+  (`trust-vectors/entries.json`, made with the tool): every set of entries the tool accepts must
+  be taken by the proxy's reader, and the cases both must refuse are refused by both. Where the
+  tool is stricter, the vector names it.
 - A new version of python-tuf is a change of a signing workflow and needs a new X8.
 
 ## Open questions

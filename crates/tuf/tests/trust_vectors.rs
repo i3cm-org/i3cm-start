@@ -4,7 +4,9 @@
 //!   delegated role, consistent snapshots) and variants that must be refused;
 //! - `x8/` with `x8.json` (test X8): a list made by the signing tool of the list of i3cm-org,
 //!   called as its workflows call it, in six stages with a change of the root and the timestamp
-//!   key. `x8.json` names the cases below; each must exist here and pass.
+//!   key. `x8.json` names the cases below; each must exist here and pass;
+//! - `entries.json`: the same entries checked by the signing tool of the list (made with it) and
+//!   here by the reader of the proxy: what the tool signs, the proxy must take.
 //!
 //! None of these tests is ignored or skipped: the check `trust-vectors` of the CI runs them.
 
@@ -385,6 +387,76 @@ fn x8_list_made_by_the_signing_tool_of_the_workflows() {
     }
 }
 
+// ------------------------------------------------------------------ entries, tool and proxy
+
+/// What the proxy does with the files of a state: read each strictly, image names in
+/// canonical form, every release against the others, serials unique.
+fn proxy_reads(files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    use trustcheck::files::{check_release, check_serials, parse_target_file, TargetFile};
+    let mut parsed = BTreeMap::new();
+    for (path, bytes) in files {
+        // Key targets are read by the controller only.
+        if path.starts_with("keys/") {
+            continue;
+        }
+        let f = parse_target_file(path, bytes).map_err(|e| format!("{}: {}", e.code, e.detail))?;
+        if let TargetFile::Image(t) = &f {
+            if policy::image::canonical_name(&t.name).ok().as_deref() != Some(t.name.as_str()) {
+                return Err(format!(
+                    "{path}: {:?} is not a canonical image name",
+                    t.name
+                ));
+            }
+        }
+        parsed.insert(path.clone(), f);
+    }
+    for (path, f) in &parsed {
+        if let TargetFile::Release(r) = f {
+            check_release(path, r, &parsed).map_err(|e| e.detail)?;
+        }
+    }
+    check_serials(parsed.iter().filter_map(|(p, f)| match f {
+        TargetFile::Release(r) => Some((p.as_str(), r.serial)),
+        _ => None,
+    }))
+    .map_err(|e| e.detail)
+}
+
+#[test]
+fn entries_are_read_alike_by_the_list_and_the_proxy() {
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(base().join("entries.json")).unwrap()).unwrap();
+    let x8: Value =
+        serde_json::from_slice(&std::fs::read(base().join("x8.json")).unwrap()).unwrap();
+    assert_eq!(
+        doc["tool"], x8["files"]["tools/tufrepo.py"],
+        "entries.json and x8.json were made with different signing tools"
+    );
+    let cases = doc["cases"].as_array().unwrap();
+    let mut seen = BTreeMap::new();
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let expect = c["expect"].as_str().unwrap();
+        let files: BTreeMap<String, Vec<u8>> = c["files"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().as_bytes().to_vec()))
+            .collect();
+        let got = proxy_reads(&files);
+        match expect {
+            // the tool accepts, so must the proxy; "tool-only": the tool is stricter on purpose
+            "accept" | "tool-only" => assert!(got.is_ok(), "{name}: the proxy refuses {got:?}"),
+            "both" => assert!(got.is_err(), "{name}: the tool refuses, the proxy accepts"),
+            other => panic!("{name}: unknown expectation {other}"),
+        }
+        *seen.entry(expect).or_insert(0) += 1;
+    }
+    for k in ["accept", "both", "tool-only"] {
+        assert!(seen.get(k).copied().unwrap_or(0) > 0, "no case {k}");
+    }
+}
+
 // ------------------------------------------------------------------ built-in anchor
 
 #[test]
@@ -392,6 +464,19 @@ fn built_in_root_is_version_1_of_the_list_and_signs_itself() {
     let root = std::fs::read(base().join("../trust/root.json")).unwrap();
     let r = TrustedRoot::from_trusted_bytes(&root).unwrap();
     assert_eq!(r.version, 1);
+    // from_trusted_bytes checks the signature of the root by its own root key: without it, or
+    // with one changed byte in it, the root is refused.
+    let mut doc: Value = serde_json::from_slice(&root).unwrap();
+    let sig = doc["signatures"][0]["sig"].as_str().unwrap().to_string();
+    let flipped = format!(
+        "{}{}",
+        if sig.starts_with('0') { '1' } else { '0' },
+        &sig[1..]
+    );
+    doc["signatures"][0]["sig"] = Value::String(flipped);
+    assert!(TrustedRoot::from_trusted_bytes(&serde_json::to_vec(&doc).unwrap()).is_err());
+    doc["signatures"] = serde_json::json!([]);
+    assert!(TrustedRoot::from_trusted_bytes(&serde_json::to_vec(&doc).unwrap()).is_err());
     let wasm = std::fs::read_to_string(base().join("../trust/wasm-keys")).unwrap();
     assert!(wasm.lines().any(|l| l == X8_WASM));
     let registries = std::fs::read_to_string(base().join("../trust/registries")).unwrap();
