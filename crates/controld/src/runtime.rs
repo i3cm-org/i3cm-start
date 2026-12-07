@@ -632,6 +632,31 @@ impl Proxy {
         }
     }
 
+    /// `ready` and a begun reset from `GET /i3cm/self`, asked with a short deadline at the
+    /// begin of every run. Without an answer that carries `ready` (no socket, no answer in
+    /// time, an invalid answer) the state is unknown, never "not ready":
+    /// `proxy.unavailable`.
+    pub fn ready_of_proxy(&self, deadline: Duration) -> Result<(bool, Option<String>), Stop> {
+        let unavailable = |detail: String| {
+            Stop::waiting(
+                "proxy.unavailable",
+                detail,
+                "wait; the proxy of i3cm-start is started again by the container if it ends",
+            )
+        };
+        let req = Request::new("GET", "/i3cm/self").timeout(deadline);
+        let r = http::send(&Endpoint::Unix(self.socket.clone()), &req)
+            .map_err(|e| unavailable(format!("GET /i3cm/self: {e}")))?;
+        let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+        match v["ready"].as_bool() {
+            Some(ready) => Ok((ready, v["reset"].as_str().map(str::to_string))),
+            None => Err(unavailable(format!(
+                "GET /i3cm/self: an answer without ready (status {})",
+                r.status
+            ))),
+        }
+    }
+
     /// `POST /i3cm/persons`.
     pub fn persons(&self, persons: &[(String, String)]) -> Result<(), Stop> {
         let p: Vec<Value> = persons
@@ -705,6 +730,11 @@ pub fn leak_code(code: &str) -> &'static str {
         "reset.busy",
         "release.not_approved",
         "volume.protected",
+        "volume.after_ready",
+        "release.fixed",
+        "runtime.unavailable",
+        "reset.containers_present",
+        "proxy.unavailable",
     ];
     KNOWN
         .iter()

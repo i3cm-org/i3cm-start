@@ -29,6 +29,10 @@ pub struct ProxyTrust {
     pub release: Option<ChosenRelease>,
     /// The previous choice, if any.
     pub previous_release: Option<ChosenRelease>,
+    /// The lower bound of the serial in effect (0: never chosen). After a reset-state the
+    /// choice is empty and this bound stays: `release: null` with a bound above 0 is not
+    /// "never chosen".
+    pub serial_floor: u64,
 }
 
 /// A release the proxy holds as chosen: set, serial, the kernel features and the image per
@@ -85,6 +89,8 @@ struct TrustDoc {
     release: Option<ChosenRelease>,
     #[serde(default)]
     previous_release: Option<ChosenRelease>,
+    #[serde(default)]
+    serial_floor: u64,
 }
 
 fn bad(detail: String) -> crate::Error {
@@ -115,6 +121,7 @@ impl ProxyTrust {
             lists,
             release: d.release,
             previous_release: d.previous_release,
+            serial_floor: d.serial_floor,
         })
     }
 

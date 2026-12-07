@@ -679,6 +679,26 @@ fn vol_create(state: &policy::ProxyState, body: serde_json::Value) -> policy::Ve
 }
 
 #[test]
+fn no_data_volume_is_created_on_a_ready_instance() {
+    let mut s = solo_dev();
+    let l = net_labels(&s, "basis");
+    for name in ["i3cm_pgdata", "i3cm_modules", "i3cm_data"] {
+        let body = json!({"Name": name, "Driver": "local", "Labels": l});
+        assert_allow(&vol_create(&s, body.clone()));
+        s.ready = true;
+        assert_deny(&vol_create(&s, body), "volume.after_ready");
+        s.ready = false;
+    }
+    // Other volumes of the base set stay possible after "ready".
+    s.ready = true;
+    assert_allow(&vol_create(&s, json!({"Name": "i3cm_pkg", "Labels": l})));
+    assert_allow(&vol_create(
+        &s,
+        json!({"Name": "i3cm-basis-secret", "Labels": l}),
+    ));
+}
+
+#[test]
 fn create_volumes() {
     let s = solo_dev();
     let l = net_labels(&s, "basis");

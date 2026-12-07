@@ -854,6 +854,22 @@ fn check_volume_create(state: &ProxyState, body: &[u8]) -> Check<Vec<u8>> {
             format!("{:?} is not a volume name of this instance", v.name),
         );
     };
+    // On a ready instance no data volume comes into being: they are created before "ready"
+    // (the database stage) and never after, whatever the controller computes.
+    if state.ready
+        && matches!(
+            kind,
+            VolumeKind::PgData | VolumeKind::Modules | VolumeKind::Data
+        )
+    {
+        return deny(
+            "volume.after_ready",
+            format!(
+                "{} is a data volume; on a ready instance it is never created",
+                v.name
+            ),
+        );
+    }
     let owner = kind.owner();
     let block_required = matches!(owner, Deployment::Id(_));
     let mut labels = v.labels.clone();

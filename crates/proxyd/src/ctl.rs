@@ -621,6 +621,7 @@ impl Proxy {
             json!({
                 "highestTime": inner.trust.highest_time,
                 "lists": lists,
+                "serialFloor": inner.latch.effective_floor(),
                 "release": brief(&inner.latch.release),
                 "previousRelease": inner.latch.previous_release.as_ref().and_then(brief),
             }),
@@ -878,7 +879,9 @@ impl Proxy {
                 );
             }
         }
-        if r.serial < current.serial
+        // The serial never falls below the bound in effect: the serial of the choice, or
+        // after a reset-state emptied it, the bound kept in `serialFloor`.
+        if r.serial < inner.latch.effective_floor()
             || (r.serial == current.serial && !current.set.is_empty() && current.set != r.set)
         {
             return Answer::deny(

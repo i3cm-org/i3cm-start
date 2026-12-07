@@ -645,12 +645,17 @@ fn restarted_controller(f: &Fakes) -> Shared {
     )
 }
 
-/// The data volumes go; the controller halts in the state without data.
+/// The containers and the data volumes of the instance go (reset-state asks for both); the
+/// controller halts in the state without data.
 fn halt_without_data(f: &Fakes, shared: &Shared) {
     f.w()
         .view
         .volumes
         .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    f.w()
+        .view
+        .containers
+        .retain(|c| c.labels.get("i3cm.instance").map(String::as_str) != Some("i3cm"));
     halt_by_reconcile(shared, "state.state_without_data");
 }
 

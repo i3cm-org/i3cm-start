@@ -137,14 +137,43 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
         *shared.halted.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
         Ok(shared.clone())
     };
+    // Without an answer of the proxy with `ready` the state is unknown: no stage runs, and
+    // the question is repeated after 1 s, doubling up to 30 s. In the first 10 s of the
+    // process (the proxy starts beside the controller) this is quiet: no line, no code in
+    // the state; commands end with exit 3 all the same.
+    let mut proxy_wait = times.proxy_retry;
+    let mut proxy_reported = false;
     loop {
         // A named case set meanwhile (by a command) ends the passes.
         if shared.halt().is_some() {
             return Ok(shared.clone());
         }
         let r = lock(&ctl).run();
+        let unavailable = matches!(&r, Err(e) if e.code() == "proxy.unavailable");
+        shared.proxy_down.store(unavailable, Ordering::SeqCst);
+        if !unavailable {
+            proxy_wait = times.proxy_retry;
+            proxy_reported = false;
+        }
         match r {
             Ok(_) => break,
+            Err(e) if unavailable => {
+                let quiet = {
+                    let c = lock(&ctl);
+                    !c.proxy_answered && c.born.elapsed() < times.proxy_quiet
+                };
+                if quiet {
+                    std::thread::sleep(times.proxy_retry);
+                    continue;
+                }
+                lock(&ctl).waiting = Some("proxy.unavailable");
+                if !proxy_reported {
+                    report(&out, &e);
+                    proxy_reported = true;
+                }
+                std::thread::sleep(proxy_wait);
+                proxy_wait = (proxy_wait * 2).min(times.proxy_retry_max);
+            }
             Err(e) => {
                 // The new controller after a set-aside state waits for the end of the reset
                 // without passes; the check every 5 s ends it.

@@ -454,6 +454,18 @@ impl State {
     }
 }
 
+/// The halt of a start with `--restore` while `restore` is not built.
+pub fn restore_unavailable() -> Halt {
+    Halt {
+        code: "start.restore_unavailable",
+        detail:
+            "this build of i3cm-start cannot start from a backup (--restore); nothing was created"
+                .into(),
+        next:
+            "start with the same command without --restore; an empty instance comes into being then",
+    }
+}
+
 /// Runs PID 1. A panic in one round is logged and the next round follows: PID 1 never ends
 /// on its own.
 pub fn run(start: StartArgs) -> ! {
@@ -487,6 +499,12 @@ pub fn run(start: StartArgs) -> ! {
             next: "start the durable container without --replace",
         });
     }
+    // `restore` is not built in this build: a start with `--restore` would bring up an empty
+    // instance as if the switch were not there. It halts instead, starting neither child.
+    if start.restore.is_some() {
+        let _ = limit_self();
+        halt_forever(restore_unavailable());
+    }
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     if let Err(h) = check_own_capabilities(&status)
         .and_then(|_| limit_self())
@@ -518,6 +536,20 @@ pub fn run(start: StartArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_with_restore_halts_while_restore_is_not_built() {
+        let h = restore_unavailable();
+        assert_eq!(h.code, "start.restore_unavailable");
+        assert!(h.next.contains("without --restore") && h.next.contains("empty instance"));
+        let s = crate::cli::parse(
+            &"up single --development --restore i3cm-backup-20261205T120000Z"
+                .split(' ')
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        assert!(matches!(s, Ok(crate::cli::Invocation::Start(a)) if a.restore.is_some()));
+    }
 
     #[test]
     fn own_capabilities() {

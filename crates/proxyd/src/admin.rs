@@ -334,11 +334,13 @@ impl Proxy {
         }
     }
 
-    /// `ready` false; persons, one-time approvals and development packages emptied; the
-    /// targets version of every list set to 0.
-    /// R2 of `reset-state {id}`: the proxy checks the data volumes itself and records the
-    /// reset with a snapshot of `ready`, `persons` and `host`; the lists, their versions and
-    /// the release stay.
+    /// R2 of `reset-state {id}`: the proxy checks itself that no data volume and no
+    /// container of the instance is left, records the reset with a snapshot of `ready`,
+    /// `persons`, `host`, `release` and `previousRelease`, and sets the instance back to
+    /// "before ready": persons, one-time approvals, development packages, the host and the
+    /// choice of the release are emptied. The serial of the choice stays as the lower bound
+    /// (`serialFloor`), written before the choice is emptied; the snapshot does not carry it.
+    /// The lists and their versions stay.
     fn reset_state(&self, body: &[u8]) -> Answer {
         let b: IdBody = match parse_strict(body) {
             Ok(b) => b,
@@ -353,16 +355,29 @@ impl Proxy {
             Ok(g) => g,
             Err(a) => return a,
         };
-        match self.data_volumes() {
-            Ok(found) if !found.is_empty() => {
-                return Answer::deny(
-                    403,
-                    "reset.data_present",
-                    &format!("data volumes exist: {}", found.join(", ")),
-                )
-            }
-            Ok(_) => {}
+        let view = match self.instance_view() {
+            Ok(v) => v,
             Err(a) => return a,
+        };
+        let instance = self.instance_name();
+        let found = view.data_volumes(&instance);
+        if !found.is_empty() {
+            return Answer::deny(
+                403,
+                "reset.data_present",
+                &format!("data volumes exist: {}", found.join(", ")),
+            );
+        }
+        let containers = view.instance_containers(&instance);
+        if !containers.is_empty() {
+            return Answer::deny(
+                403,
+                "reset.containers_present",
+                &format!(
+                    "containers of the instance exist: {}; nothing was changed",
+                    containers.join(", ")
+                ),
+            );
         }
         let mut inner = self.lock();
         match &inner.latch.reset {
@@ -382,11 +397,14 @@ impl Proxy {
             release: Some(latch.release.clone()),
             previous_release: latch.previous_release.clone(),
         });
+        latch.serial_floor = latch.effective_floor();
         latch.ready = false;
         latch.persons.clear();
         latch.invite_once.clear();
         latch.dev_packages.clear();
         latch.host.clear();
+        latch.release = crate::store::ReleaseDoc::default();
+        latch.previous_release = None;
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
             return a;
         }
@@ -445,19 +463,32 @@ impl Proxy {
             .as_ref()
             .is_some_and(|r| r.id == b.id);
         if begun {
-            match self.data_volumes() {
-                Ok(found) if !found.is_empty() => {
-                    return Answer::deny(
-                        403,
-                        "reset.data_present",
-                        &format!(
-                            "data volumes exist: {}; end the reset with reset-state --abort",
-                            found.join(", ")
-                        ),
-                    )
-                }
-                Ok(_) => {}
+            let view = match self.instance_view() {
+                Ok(v) => v,
                 Err(a) => return a,
+            };
+            let instance = self.instance_name();
+            let found = view.data_volumes(&instance);
+            if !found.is_empty() {
+                return Answer::deny(
+                    403,
+                    "reset.data_present",
+                    &format!(
+                        "data volumes exist: {}; end the reset with reset-state --abort",
+                        found.join(", ")
+                    ),
+                );
+            }
+            let containers = view.instance_containers(&instance);
+            if !containers.is_empty() {
+                return Answer::deny(
+                    403,
+                    "reset.containers_present",
+                    &format!(
+                        "containers of the instance exist: {}; remove them, or end the reset with reset-state --abort",
+                        containers.join(", ")
+                    ),
+                );
             }
         }
         let mut inner = self.lock();
@@ -474,44 +505,42 @@ impl Proxy {
         )
     }
 
-    /// The data volumes of this instance the runtime holds (by exact name and label).
-    fn data_volumes(&self) -> Result<Vec<String>, Answer> {
-        // Read under the gate, with a deadline of its own: a runtime that does not answer
-        // gives 502 and nothing changed.
-        let r = crate::runtime::get_by(
-            &self.cfg.runtime_socket,
-            "/v1.44/volumes",
-            self.cfg.gate_runtime_deadline,
-        )
-        .map_err(|e| Answer::runtime(&e))?;
-        if r.status != 200 {
-            return Err(Answer::deny(
-                502,
-                "runtime.unavailable",
-                &format!("/v1.44/volumes: status {}", r.status),
-            ));
-        }
-        let v: Value = serde_json::from_slice(&r.body)
-            .map_err(|e| Answer::deny(502, "runtime.unavailable", &e.to_string()))?;
-        let volumes = crate::view::parse_volumes(&v);
-        let inner = self.lock();
-        let instance = inner.latch.instance.clone();
-        drop(inner);
-        let prefix = policy::names::InstanceName::new(&instance)
-            .map(|n| n.prefix())
-            .unwrap_or(instance.clone());
-        let names: Vec<String> = ["_pgdata", "_modules", "_data"]
-            .iter()
-            .map(|s| format!("{prefix}{s}"))
-            .collect();
-        Ok(volumes
-            .iter()
-            .filter(|v| {
-                names.contains(&v.name)
-                    && v.labels.get(policy::names::LABEL_INSTANCE) == Some(&instance)
-            })
-            .map(|v| v.name.clone())
-            .collect())
+    /// The containers and volumes the runtime holds (of every instance; the functions of
+    /// the policy filter by label), read under the gate with a deadline for both reads
+    /// together: a runtime that does not answer gives 502 and nothing changed.
+    pub(crate) fn instance_view(&self) -> Result<policy::state::RuntimeView, Answer> {
+        let deadline = std::time::Instant::now() + self.cfg.gate_runtime_deadline;
+        let get = |target: &str| -> Result<Value, Answer> {
+            let left = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(std::time::Duration::from_millis(1));
+            let r = crate::runtime::get_by(&self.cfg.runtime_socket, target, left)
+                .map_err(|e| Answer::runtime(&e))?;
+            if r.status != 200 {
+                return Err(Answer::deny(
+                    502,
+                    "runtime.unavailable",
+                    &format!("{target}: status {}", r.status),
+                ));
+            }
+            serde_json::from_slice(&r.body)
+                .map_err(|e| Answer::deny(502, "runtime.unavailable", &e.to_string()))
+        };
+        let containers = crate::view::parse_containers(&get("/v1.44/containers/json?all=1")?);
+        let volumes = crate::view::parse_volumes(&get("/v1.44/volumes")?);
+        Ok(policy::state::RuntimeView {
+            containers,
+            volumes,
+            ..Default::default()
+        })
+    }
+
+    /// The instance name of the state.
+    pub(crate) fn instance_name(&self) -> policy::names::InstanceName {
+        let instance = self.lock().latch.instance.clone();
+        policy::names::InstanceName::new(&instance).unwrap_or_else(|_| {
+            policy::names::InstanceName::new("i3cm").expect("default instance name is valid")
+        })
     }
 
     /// `cert-add`: the checks that need no network; the list becomes pending.

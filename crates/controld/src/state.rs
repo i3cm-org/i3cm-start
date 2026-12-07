@@ -358,6 +358,11 @@ pub struct StageLog {
     pub run: u64,
     /// The instance reached "ready".
     pub ready: bool,
+    /// When S0 caught this file up with the ready state of the proxy (all stages up to S10
+    /// written as `ok` with that time); `null` otherwise. Missing in a file of an earlier
+    /// build.
+    #[serde(default)]
+    pub recovered: Option<String>,
     /// The latest entry per stage.
     pub stages: Vec<StageEntry>,
     /// Package files installed by the package stage, each as `<file>@sha256:<hex>` (an

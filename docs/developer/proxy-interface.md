@@ -59,7 +59,7 @@ the proxy resolved.
 | `GET /networks/{id}`, `GET /volumes/{name}` | — | an object without the label of the instance answers `404` |
 | `DELETE /networks/{id}` | — | own networks only |
 | `POST /networks/{id}/connect`, `…/disconnect` | — | never; the proxy connects only its own container (`self-connect`) |
-| `POST /volumes/create` | — | names, labels and drivers from the fixed set; a new backup volume only under the backup rule |
+| `POST /volumes/create` | — | names, labels and drivers from the fixed set; a new backup volume only under the backup rule; a data volume (`P_pgdata`, `P_modules`, `P_data`) only before ready (`volume.after_ready`) |
 | `DELETE /volumes/{name}` | — | never a data volume (`P_pgdata`, `P_modules`, `P_data`) and never a closed backup; the open backup volume only under the backup lock |
 
 ### Create
@@ -93,7 +93,7 @@ These never reach the runtime as such.
 
 | Call | Body | Answer and rules |
 |---|---|---|
-| `GET /i3cm/trust` | — | `highestTime`; per list `rootVersion`, `targetsVersion`, `targetsExpires`; `release` and `previousRelease`, each `{"set", "serial", "features": […], "images": {"<role>": "<name>@sha256:<hex>"}, "versions": {"<role>": "<version>"}}` or `null`. No documents and no keys |
+| `GET /i3cm/trust` | — | `highestTime`; per list `rootVersion`, `targetsVersion`, `targetsExpires`; `release` and `previousRelease`, each `{"set", "serial", "features": […], "images": {"<role>": "<name>@sha256:<hex>"}, "versions": {"<role>": "<version>"}}` or `null`; `serialFloor`, the lowest serial a choice may have (the serial of the choice, or after a `reset-state` the serial the emptied choice had; it never falls). No documents and no keys |
 | `GET /i3cm/self` | — | `{"ready", "reset", "imageId", "repoDigests", "listed": "yes"\|"no"\|"unverifiable", "version", "durable", "hardened"}`. Every answer of this call, errors included (`403 self.not_self`, `502`), carries `ready` and `reset` |
 | `POST /i3cm/trust-update` | the verified documents of one list | `{"list", "rootVersion", "targetsVersion", "images", "packages", "dropped": […]}`; the proxy verifies everything again (`trust.*`) |
 | `POST /i3cm/release` | `{"set", "dropPrevious": false, "keepPrevious": false}` | `{"set", "serial", "features"}`; see [Release choice](#release-choice) |
@@ -150,12 +150,17 @@ and never puts it back.
 `POST /admin/reset-state` (the second step of `reset-state`):
 
 1. The proxy checks itself whether a data volume (`P_pgdata`, `P_modules`, `P_data`) of the
-   instance exists: then `403 reset.data_present` and nothing changes.
+   instance exists: then `403 reset.data_present` and nothing changes. Then whether any
+   container with the label of the instance exists: then `403 reset.containers_present`, the
+   message names them, and nothing changes. If the runtime does not answer both listings within
+   10 s: `502 runtime.unavailable`.
 2. A reset with another id under way: `409 reset.in_progress`. The same id again: `200`, no
    change.
 3. Otherwise it records `ready`, `persons`, `host`, `release` and `previousRelease` as they
-   were, sets "before ready", empties `persons`, the approvals and `host`, and opens the window.
-   Lists of one's own and the list versions stay.
+   were, sets "before ready", empties `persons`, the approvals, `host`, `release` and
+   `previousRelease`, keeps the serial of the emptied choice as `serialFloor`, and opens the
+   window. Lists of one's own and the list versions stay. `reset-abort` restores what was
+   recorded; `serialFloor` stays.
 
 **While the window is open**, `proxy.sock` takes only `GET` calls and
 `POST /v1.44/containers/{id}/stop` for containers of the instance (never the proxy's own),
@@ -200,7 +205,7 @@ them on the command line.
 | Status | Codes |
 |---|---|
 | `400` | `body.invalid` |
-| `403` | every refusal by a rule: `endpoint.not_allowed`, `query.*`, `admin.*`, `persons.after_ready`, `release.*`, `trust.*`, `reset.data_present`, `backup.open`, `backup.name_invalid`, `start.once`, `image.not_in_release`, `self.not_self`, `volume.*`, `archive.*` |
+| `403` | every refusal by a rule: `endpoint.not_allowed`, `query.*`, `admin.*`, `persons.after_ready`, `release.*`, `trust.*`, `reset.data_present`, `reset.containers_present`, `backup.open`, `backup.name_invalid`, `start.once`, `image.not_in_release`, `self.not_self`, `volume.*`, `archive.*` |
 | `404` | `cert.unknown`, `cert.not_pending`; an object of another instance at inspect |
 | `409` | `cert.name_taken`, `reset.in_progress`, `reset.busy`, `backup.exists`, `backup.writer_running`, `state.foreign_container` |
 | `500`, `502` | the state could not be written; the runtime does not answer, or answers wrongly |

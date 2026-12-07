@@ -44,7 +44,11 @@ pub const LIST_PERIOD: Duration = Duration::from_secs(3600);
 /// The volumes of the base set the controller creates (by suffix after the prefix).
 pub const VOLUMES: [&str; 5] = ["_pgdata", "_modules", "_data", "_pkg", "-basis-secret"];
 /// The volumes that hold data.
-pub const DATA_VOLUMES: [&str; 3] = ["_pgdata", "_modules", "_data"];
+pub const DATA_VOLUMES: [&str; 3] = policy::state::DATA_VOLUME_SUFFIXES;
+/// Deadline of the question to the proxy whether the instance is ready.
+pub const PROXY_DEADLINE: Duration = Duration::from_secs(10);
+/// The stages of this build stage, in order (without S8).
+pub const STAGES: [&str; 10] = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S9", "S10"];
 
 /// The controller during one run.
 pub struct Ctl {
@@ -91,6 +95,14 @@ pub struct Ctl {
     /// When this process last fetched the list (S1 is repeated only after the period of
     /// the list fetch).
     list_fetched: Option<Instant>,
+    /// `ready` as the proxy told it at the begin of this run (`GET /i3cm/self`); never read
+    /// from `stage.json`.
+    pub proxy_ready: bool,
+    /// The proxy answered with `ready` at least once in this process (the quiet period at
+    /// the begin of the process is over then).
+    pub proxy_answered: bool,
+    /// When this process began.
+    pub born: Instant,
 }
 
 /// How a member of the base set was found.
@@ -255,6 +267,9 @@ impl Ctl {
             release_newer: None,
             waiting: None,
             list_fetched: None,
+            proxy_ready: false,
+            proxy_answered: false,
+            born: Instant::now(),
         }
     }
 
@@ -496,7 +511,8 @@ impl Ctl {
         let started = now_text(&self.cfg);
         match f(self) {
             Ok(()) => {
-                if !was_done {
+                // A stage that became `ok` inside (S0 catches stage.json up) keeps its entry.
+                if !was_done && !self.log.done(&id) {
                     self.log.begin(&id, &started);
                     self.log.end(&id, &now_text(&self.cfg), "ok", None);
                     self.write_log()?;
@@ -512,8 +528,9 @@ impl Ctl {
                     _ => "failed",
                 };
                 // A stage that ended `ok` before keeps that entry; the failure is in the line.
-                // Without the lock (a second controller) nothing is written.
-                if !was_done && self.lock.is_some() {
+                // Without the lock (a second controller) nothing is written, and on
+                // `state.ready_without_data` stage.json stays as it is.
+                if !was_done && self.lock.is_some() && e.code() != "state.ready_without_data" {
                     self.log.begin(&id, &started);
                     self.log
                         .end(&id, &now_text(&self.cfg), result, Some(e.code()));
@@ -530,45 +547,88 @@ impl Ctl {
 
     // ---------------------------------------------------------------- the run
 
-    /// Whether something of the instance is created, as the runtime shows it: a container of
-    /// a role of the base set or one of the data volumes. Networks, the package volume, the
-    /// volume of the secrets and backups do not count.
-    fn created(&self) -> Result<bool, Stop> {
-        let base = self.proxy.containers()?.into_iter().any(|c| {
-            c.labels
-                .get(policy::names::LABEL_DEPLOYMENT)
-                .map(String::as_str)
-                == Some(policy::names::BASIS)
-                && matches!(
-                    c.labels.get(policy::names::LABEL_ROLE).map(String::as_str),
-                    Some("db" | "kernel" | "ui")
-                )
-        });
-        if base {
-            return Ok(true);
-        }
-        let prefix = self.prefix();
-        let data: Vec<String> = DATA_VOLUMES
-            .iter()
-            .map(|s| format!("{prefix}{s}"))
+    /// The containers and volumes of the instance as the proxy lists them (filtered by the
+    /// label of the instance), in the form the functions of the policy take.
+    pub fn instance_view(&self) -> Result<policy::state::RuntimeView, Stop> {
+        let containers = self
+            .proxy
+            .containers()?
+            .into_iter()
+            .map(|c| policy::state::ContainerInfo {
+                id: c.id,
+                name: c.name,
+                labels: c.labels,
+                ..Default::default()
+            })
             .collect();
-        Ok(self.proxy.volumes()?.iter().any(|v| data.contains(&v.name)))
+        let volumes = self
+            .proxy
+            .volumes()?
+            .into_iter()
+            .map(|v| policy::state::VolumeInfo {
+                name: v.name,
+                labels: v.labels,
+            })
+            .collect();
+        Ok(policy::state::RuntimeView {
+            containers,
+            volumes,
+            ..Default::default()
+        })
     }
 
-    /// The way out of `release.gone` and `release.withdrawn` before "ready", for messages.
+    /// The instance name as a name of the policy.
+    pub fn instance_name(&self) -> Result<policy::names::InstanceName, Stop> {
+        let instance = match &self.yaml {
+            Some(y) => y.instance.clone(),
+            None => StartArgs::read(&self.cfg.paths.start_args())?.instance,
+        };
+        policy::names::InstanceName::new(&instance).map_err(|_| {
+            files::unknown_format(&self.cfg.paths.start_args(), "invalid instance name")
+        })
+    }
+
+    /// Whether something of the instance is created, by the rule of the policy that the
+    /// proxy asks too: a container of the roles `db`, `kernel`, `ui` of the base set or a
+    /// data volume, by name and label.
+    fn created(&self) -> Result<bool, Stop> {
+        Ok(self.instance_view()?.created(&self.instance_name()?))
+    }
+
+    /// The way out of `release.gone`, `release.withdrawn` and `basis.drift` before "ready",
+    /// for messages: it names what is there, and claims nothing about the content of the
+    /// volumes. On an instance the proxy holds as ready no line advises to remove data
+    /// volumes (this way exists only before "ready").
     fn rebuild_remedy(&self) -> String {
-        let prefix = self.prefix();
+        let (containers, volumes) = match (self.instance_view(), self.instance_name()) {
+            (Ok(v), Ok(n)) => (v.instance_containers(&n), v.data_volumes(&n)),
+            _ => (vec![], vec![]),
+        };
+        let list = |v: &[String]| {
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                v.join(", ")
+            }
+        };
         format!(
-            "remove the containers {prefix}-basis-db, {prefix}-basis-kernel and {prefix}-basis-ui and \
-             the data volumes {prefix}_pgdata, {prefix}_modules and {prefix}_data with the runtime, \
-             then run `reset-state --confirm`; the volumes hold only the initial state, or after \
-             `up --restore` the restored data, which is lost with them (the backup stays; restore again)"
+            "the proxy does not hold the instance as ready; containers of the instance: {}; \
+             data volumes: {}. Removing them with the runtime discards their content, whatever \
+             it is (after `up --restore` the restored data; the backup stays). Then run \
+             `reset-state --confirm`",
+            list(&containers),
+            list(&volumes)
         )
     }
 
     /// One run: the stages up to "ready". Returns the address.
     pub fn run(&mut self) -> Result<String, Stop> {
         self.waiting = None;
+        // "Before ready" is what the proxy says, at the begin of every run; without an answer
+        // that carries `ready` no stage runs and nothing is created (proxy.unavailable).
+        let (ready, _) = self.proxy.ready_of_proxy(PROXY_DEADLINE)?;
+        self.proxy_ready = ready;
+        self.proxy_answered = true;
         let stage_path = self.cfg.paths.ctl_file("stage.json");
         self.log = StageLog::read(&stage_path)?;
         self.log.format = 1;
@@ -581,7 +641,8 @@ impl Ctl {
         self.write_log()?;
         self.stage(1, "List", Ctl::s1)?;
         self.stage(2, "Images", Ctl::s2)?;
-        if self.log.ready {
+        // S3 to S10 never run on an instance the proxy holds as ready.
+        if self.proxy_ready {
             return self.resume();
         }
         self.stage(3, "Database password", Ctl::s3)?;
@@ -702,6 +763,78 @@ impl Ctl {
         }
     }
 
+    /// The named case for missing data volumes (none missing: nothing). All missing: on a
+    /// ready instance without the database stage in stage.json `state.ready_without_data`,
+    /// which creates nothing and advises nothing; otherwise `state.state_without_data`, whose
+    /// message names the containers of the instance that are still there (reset-state needs
+    /// them gone). Part missing: `state.partial_data`.
+    pub fn data_case(&self, missing: usize) -> Result<(), Stop> {
+        if missing == 0 {
+            return Ok(());
+        }
+        let containers = match (self.instance_view(), self.instance_name()) {
+            (Ok(v), Ok(n)) => v.instance_containers(&n),
+            _ => vec![],
+        };
+        let named = if containers.is_empty() {
+            "no container of the instance is left".to_string()
+        } else {
+            format!("containers of the instance: {}", containers.join(", "))
+        };
+        if missing == DATA_VOLUMES.len() && self.proxy_ready && !self.log.done("S4") {
+            let log = if self.log.stages.is_empty() {
+                "stage.json is missing or empty".to_string()
+            } else {
+                format!(
+                    "stage.json does not hold the database stage (last stage done: {})",
+                    self.log.last_done().unwrap_or_else(|| "none".into())
+                )
+            };
+            return Err(Stop::halt(
+                "state.ready_without_data",
+                format!(
+                    "the proxy holds the instance as ready, but no data volume with the label of \
+                     the instance exists; {log}; {named}"
+                ),
+                "nothing was created",
+            ));
+        }
+        if missing == DATA_VOLUMES.len() {
+            return Err(Stop::halt(
+                "state.state_without_data",
+                format!(
+                    "the start reached the database stage before, but the data volumes are missing; {named}"
+                ),
+                "restore the data volumes; or remove every container of the instance and run \
+                 `reset-state --confirm`",
+            ));
+        }
+        data_volumes_case(missing)
+    }
+
+    /// On a ready instance with all data volumes: stage.json is caught up with the state of
+    /// the proxy. Every stage up to S10 that is not `ok` gets an entry `ok` with the time of
+    /// now as start and end, `ready` is set and `recovered` holds the time.
+    fn catch_up_log(&mut self) -> Result<(), Stop> {
+        if self.log.ready && STAGES.iter().all(|s| self.log.done(s)) {
+            return Ok(());
+        }
+        let now = now_text(&self.cfg);
+        for id in STAGES {
+            if !self.log.done(id) {
+                self.log.begin(id, &now);
+                self.log.end(id, &now, "ok", None);
+            }
+        }
+        self.log.ready = true;
+        self.log.recovered = Some(now.clone());
+        self.cfg.out.notice(
+            "start.recovered",
+            &format!("stage.json was caught up with the ready state of the proxy at {now}"),
+        );
+        self.write_log()
+    }
+
     fn s0(&mut self) -> Result<(), Stop> {
         let paths = self.cfg.paths.clone();
         ensure_dir(&paths.ctl(), 0o700).map_err(|e| files::write_failed(&paths.ctl(), e))?;
@@ -802,8 +935,29 @@ impl Ctl {
                 "use `up single --development`",
             ));
         }
-        if self.log.done("S4") {
-            data_volumes_case(DATA_VOLUMES.iter().filter(|s| !has(s)).count())?;
+        // The data volumes, checked before anything is created. On a ready instance always,
+        // whatever stage.json says: there a data volume never comes into being again.
+        let missing = DATA_VOLUMES.iter().filter(|s| !has(s)).count();
+        if self.proxy_ready {
+            self.data_case(missing)?;
+            if missing == 0 {
+                self.catch_up_log()?;
+            }
+        } else {
+            // stage.json holds "ready", the proxy does not, and no reset is begun (checked
+            // above): a state volume from two states. The stages would run as a first start
+            // against an instance with data.
+            if self.log.ready {
+                return Err(Stop::halt(
+                    "state.ready_mismatch",
+                    "stage.json holds the instance as ready, the proxy does not, and no reset-state is begun",
+                    "restore the matching state volume; without data volumes and containers \
+                     `reset-state --confirm` starts anew",
+                ));
+            }
+            if self.log.done("S4") {
+                self.data_case(missing)?;
+            }
         }
         // Clock.
         let clock_path = paths.ctl_file("clock.json");
@@ -977,7 +1131,7 @@ impl Ctl {
             });
             return Err(tuf_stop(e));
         };
-        if !outcome.may_fetch() && !self.log.ready {
+        if !outcome.may_fetch() && !self.proxy_ready {
             return Err(Stop::failed("list.expired", "the trusted list has expired"));
         }
         let org = OrgNames::from_view(&view);
@@ -1004,10 +1158,10 @@ impl Ctl {
         // choice, never for a new one without a person.
         let held = pt.release.clone().filter(|c| !c.set.is_empty());
         let fixed = match &held {
-            Some(_) if !self.log.ready => self.created()?,
+            Some(_) if !self.proxy_ready => self.created()?,
             _ => false,
         };
-        if !self.log.ready {
+        if !self.proxy_ready {
             // The choice of this start: the existing one once something is created, else
             // the set start.yaml names (after a reset-state there is none: free choice).
             let chosen = if fixed {
@@ -1053,7 +1207,33 @@ impl Ctl {
                         None
                     }
                 },
-                None => choose_release(&view, &self.cfg.version),
+                // A free choice by the rule for the own version, never below the lower bound
+                // of the serial (after a reset-state the choice is empty, and the bound stays:
+                // `release: null` with a bound above 0 is not "never chosen").
+                None => match choose_release(&view, &self.cfg.version) {
+                    Some(r) if r.serial >= pt.serial_floor => Some(r),
+                    other => {
+                        let highest = other.map(|r| r.serial).unwrap_or(0);
+                        return Err(Stop::waiting(
+                            "start.no_release",
+                            if pt.serial_floor > 0 {
+                                format!(
+                                    "the list names no release for i3cm-start {} with a serial of at \
+                                     least {} (the lower bound kept since a reset-state); the \
+                                     highest it offers is {highest}",
+                                    self.cfg.version, pt.serial_floor
+                                )
+                            } else {
+                                format!(
+                                    "the list names no release for i3cm-start {}",
+                                    self.cfg.version
+                                )
+                            },
+                            "use an image of i3cm-start that a release of the list admits; the \
+                             start goes on by itself when the list names one",
+                        ));
+                    }
+                },
             }
         };
         if let Some(r) = &wanted {
@@ -1062,6 +1242,19 @@ impl Ctl {
                 _ if answer.ok() => {
                     self.release_newer = None;
                     self.release_reported = None;
+                }
+                // Before "ready" the proxy keeps the choice once something is created: the
+                // start waits as for a choice the list no longer names.
+                Some("release.fixed") => {
+                    return Err(Stop::waiting(
+                        "release.gone",
+                        format!(
+                            "the proxy keeps the chosen release because objects of the instance \
+                             exist; the list asks for {} serial {}",
+                            r.set, r.serial
+                        ),
+                        self.rebuild_remedy(),
+                    ));
                 }
                 // After "ready" any other choice (also the same set with a higher serial)
                 // needs the approval of a person: no error, the proxy's choice holds.
@@ -1094,17 +1287,7 @@ impl Ctl {
             }
         }
         let pt = self.proxy.trust()?;
-        // A free choice (no set in start.yaml, nothing created; after a reset-state the
-        // proxy keeps its old choice) holds only if the proxy took the release the list gives
-        // for this version; otherwise the start waits for the list.
-        let free_missed = !fixed
-            && yaml.release.is_none()
-            && !pt.release.as_ref().is_some_and(|c| {
-                wanted
-                    .as_ref()
-                    .is_some_and(|w| w.set == c.set && w.serial == c.serial)
-            });
-        let Some(choice) = pt.release.clone().filter(|_| !free_missed) else {
+        let Some(choice) = pt.release.clone() else {
             // Nothing was changed, and the remedy can come from outside (a new release in
             // the list): a missing prerequisite, checked again with the next fetch.
             return Err(Stop::waiting(
@@ -1354,6 +1537,16 @@ impl Ctl {
             return Err(foreign(&format!("{prefix}-{s}")));
         }
         let have: Vec<String> = self.proxy.volumes()?.into_iter().map(|v| v.name).collect();
+        // After "ready" a data volume is never created again: a missing one is a named case
+        // (the proxy refuses the create as well).
+        if self.proxy_ready {
+            self.data_case(
+                DATA_VOLUMES
+                    .iter()
+                    .filter(|s| !have.contains(&format!("{prefix}{s}")))
+                    .count(),
+            )?;
+        }
         for suffix in VOLUMES {
             let name = format!("{prefix}{suffix}");
             if !have.contains(&name) {
@@ -2218,6 +2411,7 @@ impl Ctl {
             write_state(&path, link.as_bytes(), 0o600)?;
         }
         self.proxy.ready()?;
+        self.proxy_ready = true;
         self.log.ready = true;
         self.write_log()?;
         let addr = self.yaml().address();

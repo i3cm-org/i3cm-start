@@ -36,9 +36,10 @@ major version (`postgresMajor`), and the files with their SHA-256. A volume with
 - **A closed backup is never opened again.** The proxy refuses to delete it, to write into it, or
   to mount it writable. There is no automatic retention: remove old backups yourself with your
   runtime, after `status --resources`.
-- **Restoring** (`restore <volume> --confirm`, `up --restore <volume>`) is *planned*. This build
-  accepts `--restore` but ignores it: the start runs as without it and creates an empty instance,
-  without a warning. This is a known defect; do not use the switch yet.
+- **Restoring** (`restore <volume> --confirm`, `up --restore <volume>`) is *planned*. Until it is
+  built, a start with `--restore` halts with `start.restore_unavailable`: PID 1 starts neither the
+  proxy nor the controller and creates nothing. Start without the switch to get an empty
+  instance.
 
 ## `reset-state`
 
@@ -48,23 +49,28 @@ never touches data, and it works only where there is no data to lose:
 | Allowed when | Typical cause |
 |---|---|
 | halted with `state.state_without_data` | the data volumes were removed, the state remains |
+| halted with `state.ready_without_data` or `state.ready_mismatch` | the data are gone for good, or the state volume is from two states; only without data volumes and containers |
 | halted with `state.reset_incomplete` | an earlier `reset-state` stopped halfway; this finishes it |
 | waiting with `release.withdrawn` or `release.gone`, before the instance was ready | the release of a first start is no longer offered |
 | waiting with `reset.finishing` | the state was set aside, the reset is not ended yet |
 
 In any other state it ends with exit 3 `reset.not_applicable`. If a data volume (`P_pgdata`,
-`P_modules`, `P_data`) exists, the proxy refuses on its own: exit 3 `reset.data_present`. In the
-waiting cases, first remove the containers and data volumes the line names. They hold only the
-initial state, or (once `up --restore` is built, *planned*) the restored data, which is lost
-with them.
+`P_modules`, `P_data`) exists, the proxy refuses on its own: exit 3 `reset.data_present`. If any
+container with the label of the instance still exists (the base set, the entrance, deployments,
+relays, one-shot containers), it refuses as well: exit 3 `reset.containers_present`, the message
+names them, nothing is changed. So first remove the containers and data volumes the line names;
+removing them discards their content, whatever it is.
 
 What happens:
 
 1. The command takes `/run/i3cm/reset.lock`; a second `reset-state` at the same time gets exit 5
    `reset.busy`. The controller stops its passes and rests under an id for this reset.
-2. The proxy records its state (`ready`, persons, host, release choice), sets "before ready" and
-   opens the reset window. In the window it takes no changing call of the controller except short
-   `stop` calls.
+2. The proxy checks itself that no data volume and no container of the instance is left,
+   records its state (`ready`, persons, host, release choice and previous choice), sets "before
+   ready", empties persons, host and the release choice, and opens the reset window. The serial of
+   the choice stays as a lower bound (`serialFloor`): the new start chooses freely by the rule
+   for its own version, but never a release with a lower serial. In the window the proxy takes no
+   changing call of the controller except short `stop` calls.
 3. The command renames `ctl/` to `ctl.discarded-<UTC time>-<id>/`, as user 0.
 4. The controller ends. PID 1 creates a new `ctl/` and starts it again; it waits with
    `waiting reset.finishing`.
@@ -86,8 +92,8 @@ with exit 1 `reset.controller_alive`; run it again or restart the container.
 touches no data. It works even when data volumes have appeared meanwhile, and then it is the only
 way out.
 
-- The proxy restores `ready`, persons, host and the release choice from its own record, and
-  closes the window.
+- The proxy restores `ready`, persons, host, the release choice and the previous choice from its
+  own record, and closes the window. The lower bound of the serial stays; it never falls.
 - A set-aside `ctl.discarded-…-<id>/` is moved back to `ctl/`. A newer `ctl/` created meanwhile
   is moved to `ctl.unused-…/`, and the restored `ctl/` gets a note about it in
   `host-actions.jsonl`.

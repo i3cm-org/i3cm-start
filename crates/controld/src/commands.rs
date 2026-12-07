@@ -106,6 +106,8 @@ pub struct Shared {
     /// The situation of a reset when the controller began to rest, halt or wait for it: the
     /// proxy's id and whether a directory set aside under it exists.
     pub reset_watch: Arc<Mutex<Option<ResetSituation>>>,
+    /// The proxy gave no answer with `ready` at the begin of the last run.
+    pub proxy_down: Arc<AtomicBool>,
 }
 
 /// The proxy's reset id and whether a directory set aside under it exists.
@@ -145,6 +147,7 @@ impl Shared {
             reset_pending: Arc::new(Mutex::new(None)),
             reset_before: Arc::new(Mutex::new(None)),
             reset_watch: Arc::new(Mutex::new(None)),
+            proxy_down: Arc::new(AtomicBool::new(false)),
             run_id: crate::files::random_hex(32).unwrap_or_else(|_| {
                 format!("{}-{}", std::process::id(), crate::config::system_now())
             }),
@@ -419,7 +422,19 @@ impl Shared {
             }
             return self.refused(&req, Answer::from_stop(&h));
         }
-        // 2. The start still runs.
+        // 2. Without an answer of the proxy the state is unknown: exit 3 with its code.
+        if self.proxy_down.load(Ordering::SeqCst) {
+            return self.refused(
+                &req,
+                Answer::fail(
+                    EXIT_PREREQUISITE,
+                    "proxy.unavailable",
+                    "the proxy of i3cm-start gives no answer; the state of the instance is unknown",
+                    "wait, then try again; i3cm-start logs shows the lines of the start",
+                ),
+            );
+        }
+        // 3. The start still runs.
         if !self.ready.load(Ordering::SeqCst) {
             let (detail, next) = (
                 "the start of the instance is still running",
@@ -617,6 +632,7 @@ impl Shared {
             "address": yaml.as_ref().map(|y| y.address()),
             "stage": log.last_done(),
             "ready": log.ready,
+            "recovered": log.recovered,
             "stopped": yaml.as_ref().map(|y| y.stopped),
             "release": running,
             "releaseChosen": chosen,
@@ -669,6 +685,7 @@ impl Shared {
             "address",
             "stage",
             "ready",
+            "recovered",
             "stopped",
             "release",
             "releaseChosen",
@@ -1504,16 +1521,23 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
     }
     let case = shared.halt().map(|h| h.code().to_string());
     // A third case: before "ready" the start waits because the chosen release is gone from
-    // the list or withdrawn; the person removed containers and data volumes (the proxy checks
-    // the volumes itself).
-    let release_case =
-        !ready && case.is_none() && matches!(c.waiting, Some("release.gone" | "release.withdrawn"));
+    // the list or withdrawn, or a container of the base set carries an image the choice does
+    // not name; the person removed containers and data volumes (the proxy checks both
+    // itself).
+    let release_case = !ready
+        && case.is_none()
+        && matches!(
+            c.waiting,
+            Some("release.gone" | "release.withdrawn" | "basis.drift")
+        );
     match req.step.as_deref() {
         Some("prepare") => {
             if !release_case
                 && !matches!(
                     case.as_deref(),
                     Some("state.state_without_data")
+                        | Some("state.ready_without_data")
+                        | Some("state.ready_mismatch")
                         | Some("state.reset_incomplete")
                         | Some("state.reset_pending")
                         | Some("reset.finishing")
@@ -1522,9 +1546,10 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                 return Ok(Answer::fail(
                     EXIT_PREREQUISITE,
                     "reset.not_applicable",
-                    "reset-state is the way out of state.state_without_data and \
-                     state.reset_incomplete, and before ready of release.gone and \
-                     release.withdrawn only",
+                    "reset-state is the way out of state.state_without_data, \
+                     state.ready_without_data, state.ready_mismatch and \
+                     state.reset_incomplete, and before ready of release.gone, \
+                     release.withdrawn and basis.drift only",
                     "i3cm-start status",
                 ));
             }
@@ -1560,6 +1585,21 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
                     format!("data volumes exist: {}", present.join(", ")),
                     "the state belongs to these data; use restore, or end a begun reset with \
                      reset-state --abort",
+                ));
+            }
+            // Every container with the label of the instance must be gone as well (the
+            // proxy checks it again in R2).
+            let containers: Vec<String> =
+                c.proxy.containers()?.into_iter().map(|c| c.name).collect();
+            if !containers.is_empty() && proxy_reset.is_none() {
+                return Ok(Answer::fail(
+                    EXIT_PREREQUISITE,
+                    "reset.containers_present",
+                    format!(
+                        "containers of the instance exist: {}; nothing was changed",
+                        containers.join(", ")
+                    ),
+                    "remove these containers with the runtime, then run reset-state --confirm again",
                 ));
             }
             // The handed id (the proxy's) holds; then the id this controller rests under (a

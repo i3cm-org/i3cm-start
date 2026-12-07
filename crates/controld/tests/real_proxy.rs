@@ -988,6 +988,24 @@ fn the_begin_of_a_reset_and_changing_calls_at_once_never_overlap() {
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     let proxy = &f.proxyd.as_ref().unwrap().proxy;
     let data = ["i3cm_pgdata", "i3cm_modules", "i3cm_data"];
+    // Data volumes come into being only before "ready": the race is run on an instance set
+    // back by a whole reset-state (containers and data volumes removed first).
+    f.w()
+        .view
+        .containers
+        .retain(|c| c.labels.get("i3cm.instance").map(String::as_str) != Some("i3cm"));
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !data.contains(&v.name.as_str()));
+    let first = format!("{:032x}", 9999);
+    for call in ["/admin/reset-state", "/admin/reset-done"] {
+        assert_eq!(
+            admin_call(&f, call, &serde_json::json!({ "id": first })).0,
+            200
+        );
+    }
+    assert!(!proxy.latch().ready && proxy.latch().reset.is_none());
     let bodies: Vec<String> = data
         .iter()
         .map(|n| {
@@ -1073,7 +1091,7 @@ fn the_begin_of_a_reset_and_changing_calls_at_once_never_overlap() {
             assert!(created >= 1, "{what}");
             assert!(proxy.latch().reset.is_none(), "{what}");
         }
-        assert!(proxy.latch().ready, "{what}");
+        assert!(!proxy.latch().ready, "{what}");
         *seen
             .entry(format!("R2 {} created {created}", r2.0))
             .or_default() += 1;
@@ -1724,4 +1742,104 @@ fn the_check_of_a_later_name_keeps_an_earlier_one_from_being_replaced() {
         after[0] != before[0] && after[1] != before[1],
         "{before:?} {after:?}"
     );
+}
+
+#[test]
+fn reset_state_empties_the_choice_and_keeps_its_serial_as_the_lower_bound() {
+    let mut f = Fakes::with_real_proxy("serial-floor");
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let latch = |f: &Fakes| f.proxyd.as_ref().unwrap().proxy.latch();
+    // On a ready instance a data volume is refused before the runtime sees the call.
+    let before = runtime_changes(&f).len();
+    let body = serde_json::json!({"Name": "i3cm_pgdata",
+                                  "Labels": controld::runtime::basis_labels("i3cm", "")});
+    let (st, v) = proxy_send(
+        &f,
+        "POST",
+        "/v1.44/volumes/create",
+        body.to_string().as_bytes(),
+        "application/json",
+    );
+    assert_eq!((st, v["code"].as_str()), (403, Some("volume.after_ready")));
+    assert_eq!(runtime_changes(&f).len(), before);
+    // A state without a lower bound does not write the field (the checksum of a file of an
+    // earlier build stays valid).
+    let file = f.dir.join("state/proxy").join(proxyd::store::LATCH);
+    assert!(!std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("serialFloor"));
+    // R2 with a container of the instance left: refused, the message names it, nothing
+    // changed.
+    let data = ["i3cm_pgdata", "i3cm_modules", "i3cm_data"];
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !data.contains(&v.name.as_str()));
+    let id = format!("{:032x}", 1);
+    let (st, v) = admin_call(&f, "/admin/reset-state", &serde_json::json!({ "id": id }));
+    assert_eq!(
+        (st, v["code"].as_str()),
+        (403, Some("reset.containers_present"))
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("i3cm-basis-ui"),
+        "{v}"
+    );
+    let l = latch(&f);
+    assert!(l.reset.is_none() && l.ready && l.release.set == "2026.12");
+    // Without containers: the choice is emptied, its serial stays as the lower bound.
+    f.w()
+        .view
+        .containers
+        .retain(|c| c.labels.get("i3cm.instance").map(String::as_str) != Some("i3cm"));
+    let (st, _) = admin_call(&f, "/admin/reset-state", &serde_json::json!({ "id": id }));
+    assert_eq!(st, 200);
+    let l = latch(&f);
+    assert!(l.release.set.is_empty() && l.previous_release.is_none());
+    assert_eq!(l.serial_floor, 3);
+    assert_eq!(
+        l.reset.as_ref().unwrap().release.as_ref().unwrap().serial,
+        3
+    );
+    let (_, t) = proxy_call(&f, "GET", "/i3cm/trust");
+    assert_eq!(t["serialFloor"], 3);
+    assert!(t["release"].is_null());
+    // --abort brings the choice back; the bound stays.
+    let (st, _) = admin_call(&f, "/admin/reset-abort", &serde_json::json!({ "id": id }));
+    assert_eq!(st, 200);
+    let l = latch(&f);
+    assert_eq!((l.release.set.as_str(), l.release.serial), ("2026.12", 3));
+    assert_eq!(l.serial_floor, 3);
+    // A whole reset, then a bound above every release of the list: the new start waits
+    // with start.no_release and names the bound and the highest serial on offer.
+    let id = format!("{:032x}", 2);
+    for call in ["/admin/reset-state", "/admin/reset-done"] {
+        assert_eq!(
+            admin_call(&f, call, &serde_json::json!({ "id": id })).0,
+            200
+        );
+    }
+    let dir = f.dir.join("state/proxy");
+    let me = std::fs::metadata(&dir).map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid()
+    });
+    let mut l: proxyd::store::Latch = proxyd::store::read(&dir, proxyd::store::LATCH, me.unwrap())
+        .unwrap()
+        .unwrap();
+    l.serial_floor = 7;
+    proxyd::store::write(&dir, proxyd::store::LATCH, &l).unwrap();
+    f.restart_proxy();
+    let (_, t) = proxy_call(&f, "GET", "/i3cm/trust");
+    assert_eq!(t["serialFloor"], 7);
+    std::fs::rename(f.dir.join("state/ctl"), f.dir.join("state/ctl.old")).unwrap();
+    let e = Ctl::new(f.config()).run().unwrap_err();
+    assert_eq!(e.code(), "start.no_release", "{e}");
+    assert!(
+        e.detail().contains("at least 7") && e.detail().contains("highest it offers is 3"),
+        "{e}"
+    );
+    assert!(latch(&f).release.set.is_empty());
 }

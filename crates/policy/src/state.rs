@@ -477,7 +477,57 @@ pub struct RuntimeView {
     pub out_file_ready: bool,
 }
 
+/// Suffixes (after the instance prefix) of the volumes that hold data.
+pub const DATA_VOLUME_SUFFIXES: [&str; 3] = ["_pgdata", "_modules", "_data"];
+
 impl RuntimeView {
+    /// The data volumes of the instance (`P_pgdata`, `P_modules`, `P_data`) the runtime
+    /// holds, by exact name **and** the label of the instance; a volume of the same name
+    /// without the label does not count.
+    pub fn data_volumes(&self, instance: &InstanceName) -> Vec<String> {
+        let prefix = instance.prefix();
+        DATA_VOLUME_SUFFIXES
+            .iter()
+            .map(|s| format!("{prefix}{s}"))
+            .filter(|n| {
+                self.volumes.iter().any(|v| {
+                    &v.name == n
+                        && v.labels.get(LABEL_INSTANCE).map(String::as_str)
+                            == Some(instance.as_str())
+                })
+            })
+            .collect()
+    }
+
+    /// "Containers of the instance": every container with the label of the instance,
+    /// whatever its role and deployment (base set, entrance, deployments, relays, one-shot
+    /// containers). `reset-state` asks for none to be left (R2, R6).
+    pub fn instance_containers(&self, instance: &InstanceName) -> Vec<String> {
+        self.containers
+            .iter()
+            .filter(|c| c.labels.get(LABEL_INSTANCE).map(String::as_str) == Some(instance.as_str()))
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// "Created": a container of the roles `db`, `kernel` or `ui` in the deployment `basis`
+    /// with the label of the instance, or one of the data volumes (by name and label).
+    /// Networks, the package volume, the volume of the secrets, one-shot containers and
+    /// backups do not count. Before "ready" the choice of a release is fixed once something
+    /// is created; the proxy (`release.fixed`) and the controller (the list stage and its
+    /// messages) ask this one function.
+    pub fn created(&self, instance: &InstanceName) -> bool {
+        let base = self.containers.iter().any(|c| {
+            c.labels.get(LABEL_INSTANCE).map(String::as_str) == Some(instance.as_str())
+                && c.labels.get(LABEL_DEPLOYMENT).map(String::as_str) == Some(crate::names::BASIS)
+                && matches!(
+                    c.labels.get(LABEL_ROLE).map(String::as_str),
+                    Some("db" | "kernel" | "ui")
+                )
+        });
+        base || !self.data_volumes(instance).is_empty()
+    }
+
     /// A container by exact full id or exact name.
     pub fn container(&self, id_or_name: &str) -> Option<&ContainerInfo> {
         self.containers

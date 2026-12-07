@@ -199,6 +199,13 @@ pub struct Times {
     pub healthy: Duration,
     /// Deadline for a one-shot container to end.
     pub one_shot: Duration,
+    /// After the process began: how long the proxy may stay without an answer with `ready`
+    /// before `waiting proxy.unavailable` is shown (the children start together).
+    pub proxy_quiet: Duration,
+    /// First wait before asking the proxy again; it doubles up to [`Times::proxy_retry_max`].
+    pub proxy_retry: Duration,
+    /// Longest wait between two questions to the proxy.
+    pub proxy_retry_max: Duration,
 }
 
 impl Default for Times {
@@ -209,6 +216,9 @@ impl Default for Times {
             poll: Duration::from_secs(1),
             healthy: Duration::from_secs(120),
             one_shot: Duration::from_secs(600),
+            proxy_quiet: Duration::from_secs(10),
+            proxy_retry: Duration::from_secs(1),
+            proxy_retry_max: Duration::from_secs(30),
         }
     }
 }

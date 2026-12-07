@@ -203,6 +203,11 @@ pub struct Latch {
     /// allowed until it is dropped or the next choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_release: Option<ReleaseDoc>,
+    /// The lower bound of the serial, set only when `reset-state` empties the choice (R2);
+    /// the bound in effect is the larger of this and the serial of the choice. Never lowered;
+    /// written only when above 0, so the checksum of a file of an earlier build stays valid.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub serial_floor: u64,
     /// Releases of the verified list of i3cm-org (a derived table like `images`).
     // ASSUMPTION: the proxy keeps the releases it verified in `latch.json`, so that
     // `POST /i3cm/release` can answer from its own verification after a restart.
@@ -228,6 +233,18 @@ pub struct Latch {
     /// SHA-256 over all fields before.
     #[serde(default)]
     pub sha256: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Latch {
+    /// The lower bound of the serial in effect: the larger of `serialFloor` and the serial
+    /// of the choice.
+    pub fn effective_floor(&self) -> u64 {
+        self.serial_floor.max(self.release.serial)
+    }
 }
 
 /// `reset` of `latch.json`: a begun `reset-state` and what the proxy held before it.

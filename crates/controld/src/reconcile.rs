@@ -133,7 +133,7 @@ impl Ctl {
         self.skip_reported = None;
         let prefix = self.prefix();
         let volumes = self.proxy.volumes()?;
-        crate::run::data_volumes_case(
+        self.data_case(
             DATA_VOLUMES
                 .iter()
                 .filter(|s| !volumes.iter().any(|v| v.name == format!("{prefix}{s}")))
