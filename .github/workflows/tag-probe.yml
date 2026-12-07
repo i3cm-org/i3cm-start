@@ -1,16 +1,21 @@
-# The probe at a tag: the version the proxy names in GET /i3cm/self (one version for the
-# whole workspace, so for proxy and controller alike) equals the tag, and the start range of
-# the release published for the tag admits it. A range nobody can compare, or a version
-# outside it, would otherwise show only as start.no_release on the hosts.
+# The probe at a tag (also by hand, before the tag is set): tag = version of the workspace =
+# `version` from GET /i3cm/self of the proxy built here, with a stand-in for the runtime.
+# `version` is the constant built in and does not depend on the digest of an image.
 #
-# The range comes from the repository variables RELEASE_START_MIN and RELEASE_START_MAX,
-# set to the start range of the release that is published for the tag; without them the
-# probe fails.
+# What the probe proves: that the tag fits the source and that the proxy names this version.
+# What it does not prove: that the file in the published image is built from this source
+# (the release job reads the version back from the image it built), and anything about the
+# release in the signed list (its start range is checked where the list is published).
 name: tag-probe
 
 on:
-  push:
-    tags: ["v[0-9]*"]
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to probe, v<major>.<minor>.<patch>[-<pre>]"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,22 +23,33 @@ permissions:
 jobs:
   tag-probe:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: stable
+      - name: The tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then tag=$INPUT_TAG; else tag=$GITHUB_REF_NAME; fi
+          printf '%s' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' \
+            || { echo "::error::'$tag' is not v<major>.<minor>.<patch>[-<pre>]"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Version of the workspace and the tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -eu
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          echo "workspace version $version, tag $GITHUB_REF_NAME"
-          [ "v$version" = "$GITHUB_REF_NAME" ]
-      - name: GET /i3cm/self against the tag and the release range
+          echo "workspace version $version, tag $TAG"
+          [ "v$version" = "$TAG" ]
+      - name: GET /i3cm/self against the tag
         env:
-          I3CM_PROBE_TAG: ${{ github.ref_name }}
-          I3CM_PROBE_START_MIN: ${{ vars.RELEASE_START_MIN }}
-          I3CM_PROBE_START_MAX: ${{ vars.RELEASE_START_MAX }}
-        run: |
-          set -eu
-          [ -n "$I3CM_PROBE_START_MIN" ] && [ -n "$I3CM_PROBE_START_MAX" ]
-          cargo test --locked -p proxyd --test tag_probe
+          I3CM_PROBE_TAG: ${{ steps.tag.outputs.tag }}
+        run: cargo test --locked -p proxyd --test tag_probe

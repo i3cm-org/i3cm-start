@@ -1,8 +1,9 @@
-//! The probe at a tag: the version the built proxy names in `GET /i3cm/self` equals the tag,
-//! and the `start` range of the release published for the tag admits it. Without the
-//! variables of the tag job it checks only that the proxy names the workspace version.
-//!
-//! `I3CM_PROBE_TAG` (`v<version>`), `I3CM_PROBE_START_MIN` and `I3CM_PROBE_START_MAX`.
+//! The probe at a tag: the version the built proxy names in `GET /i3cm/self` (a constant built
+//! in, one version for the whole workspace) equals the tag given in `I3CM_PROBE_TAG`
+//! (`v<version>`). Without that variable it checks only that the proxy names the workspace
+//! version. It proves that the tag fits the source and that the proxy names this version; not
+//! that the file in a published image was built from this source, and nothing about the
+//! release in the signed list (its start range is checked where the list is published).
 
 mod common;
 use common::*;
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 #[test]
-fn the_own_version_matches_the_tag_and_the_release_range() {
+fn the_own_version_matches_the_tag() {
     let image = format!("sha256:{}", "1".repeat(64));
     let digest = format!("sha256:{}", "2".repeat(64));
     let handler: Handler = Arc::new(move |r: &Recorded| {
@@ -43,11 +44,5 @@ fn the_own_version_matches_the_tag_and_the_release_range() {
         tag.strip_prefix('v'),
         Some(version),
         "the tag {tag} and the version {version} differ"
-    );
-    let min = std::env::var("I3CM_PROBE_START_MIN").expect("I3CM_PROBE_START_MIN at a tag");
-    let max = std::env::var("I3CM_PROBE_START_MAX").expect("I3CM_PROBE_START_MAX at a tag");
-    assert!(
-        policy::release::admits(&min, &max, version),
-        "the release range {min} to {max} does not admit {version}"
     );
 }

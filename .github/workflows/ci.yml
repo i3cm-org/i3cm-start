@@ -1,5 +1,17 @@
-# Checks every push and pull request with the shared workflows of i3cm-org.
-# The release job (signing and publishing the image) is added together with the image.
+# Checks every push and pull request with the shared workflows of i3cm-org. On a tag v<x.y.z>
+# it also builds the image, and the release job pushes it to ghcr.io by digest and signs it
+# with cosign, but only after these checks passed:
+#
+#   anchors        the trust anchors in trust/ against a second source: root.json against
+#                  metadata/1.root.json of the signed list, wasm-keys against its keys/wasm-<n>.pub,
+#                  registries against the prefixes written below. Their SHA-256 become the build
+#                  arguments of the image (never trust/SHA256SUMS of the same checkout).
+#   trust-vectors  the client against repositories it did not make itself (securesystemslib,
+#                  python-tuf, and X8: a list made by the signing tool of the list); x8.json must
+#                  pin exactly the workflows on main of the list.
+#   tag-probe      tag = version of the workspace = version named by the proxy.
+#
+# On branches a list that cannot be read is a warning; at a tag it stops the release.
 name: ci
 
 on:
@@ -7,13 +19,132 @@ on:
     branches: ["**"]
     tags: ["v[0-9]*"]
   pull_request:
+  # By hand: also builds the image (multi-platform, not published) without a tag.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  LIST: https://github.com/i3cm-org/i3cm-registry
+  # The registry prefixes of the list of i3cm-org; trust/registries must say exactly this.
+  REGISTRIES: |
+    ghcr.io/i3cm-org/
+    docker.io/library/
+
 jobs:
+  anchors:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      root: ${{ steps.anchors.outputs.root }}
+      registries: ${{ steps.anchors.outputs.registries }}
+      wasm-keys: ${{ steps.anchors.outputs.wasm-keys }}
+      epoch: ${{ steps.anchors.outputs.epoch }}
+      created: ${{ steps.anchors.outputs.created }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Anchors against the list
+        id: anchors
+        run: |
+          set -eu
+          if [ "$GITHUB_REF_TYPE" = tag ]; then bad() { echo "::error::$*"; exit 1; }
+          else bad() { echo "::warning::$*"; }; fi
+          s() { sha256sum < "$1" | cut -c1-64; }
+          epoch=$(git log -1 --format=%ct)
+          echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          list="$RUNNER_TEMP/list"
+          if ! git clone -q --depth 1 --no-single-branch "$LIST" "$list" 2> "$RUNNER_TEMP/clone.err"; then
+            bad "the list $LIST cannot be read without signing in: $(tail -1 "$RUNNER_TEMP/clone.err")"
+            exit 0
+          fi
+          git -C "$list" show origin/tuf:metadata/1.root.json > "$RUNNER_TEMP/root.json" \
+            || { bad "the list has no metadata/1.root.json on branch tuf"; exit 0; }
+          : > "$RUNNER_TEMP/wasm-keys"
+          for n in $(ls "$list/entries/keys" | sed -n 's/^wasm-\([1-9][0-9]*\)\.pub$/\1/p' | sort -n); do
+            cat "$list/entries/keys/wasm-$n.pub" >> "$RUNNER_TEMP/wasm-keys"
+          done
+          printf '%s' "$REGISTRIES" > "$RUNNER_TEMP/registries"
+          ok=true
+          for f in root.json wasm-keys registries; do
+            if [ "$(s "$RUNNER_TEMP/$f")" = "$(s "trust/$f")" ]; then
+              echo "trust/$f matches the second source"
+            else
+              ok=false; bad "trust/$f differs from the second source"
+            fi
+          done
+          [ "$ok" = true ] || exit 0
+          {
+            echo "root=$(s "$RUNNER_TEMP/root.json")"
+            echo "registries=$(s "$RUNNER_TEMP/registries")"
+            echo "wasm-keys=$(s "$RUNNER_TEMP/wasm-keys")"
+          } >> "$GITHUB_OUTPUT"
+
+  trust-vectors:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: stable
+      - name: Vectors (securesystemslib, python-tuf, X8); none may be skipped
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vectors.txt"
+          cargo test --locked --all-features -p trustcheck --test canonical_vectors -p tuf --test trust_vectors \
+            -- --include-ignored 2>&1 | tee "$out"
+          for t in securesystemslib_canonical_vectors python_tuf_repository_is_accepted \
+                   python_tuf_older_state_after_newer_is_a_rollback python_tuf_variants_are_refused \
+                   x8_list_made_by_the_signing_tool_of_the_workflows \
+                   built_in_root_is_version_1_of_the_list_and_signs_itself; do
+            grep -q "^test $t \.\.\. ok$" "$out" || { echo "::error::vector test $t did not pass"; exit 1; }
+          done
+          if grep -E 'test result: .*([1-9][0-9]* ignored|[1-9][0-9]* filtered out)' "$out"; then
+            echo "::error::a vector test was skipped"; exit 1
+          fi
+      - name: X8 pins the workflows of the list
+        run: |
+          set -eu
+          if [ "$GITHUB_REF_TYPE" = tag ]; then bad() { echo "::error::$*"; exit 1; }
+          else bad() { echo "::warning::$*"; exit 0; }; fi
+          [ -f trust-vectors/x8.json ] || { echo "::error::trust-vectors/x8.json is missing"; exit 1; }
+          list="$RUNNER_TEMP/list"
+          git clone -q --depth 1 "$LIST" "$list" 2> "$RUNNER_TEMP/clone.err" \
+            || bad "the list $LIST cannot be read without signing in: $(tail -1 "$RUNNER_TEMP/clone.err")"
+          python3 - "$list" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          list_dir = Path(sys.argv[1])
+          x8 = json.loads(Path("trust-vectors/x8.json").read_text())
+          bad = []
+          for f, want in x8["files"].items():
+              p = list_dir / f
+              got = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "missing"
+              print(f"{f}: {got}")
+              if got != want:
+                  bad.append(f)
+          for wf in (list_dir / ".github/workflows").glob("tuf-*.yml"):
+              if f".github/workflows/{wf.name}" not in x8["files"]:
+                  bad.append(f".github/workflows/{wf.name} (not pinned)")
+          if bad:
+              sys.exit(f"X8 was made for other files of the list ({', '.join(bad)}): a changed workflow needs a new X8")
+          print(f"X8 of {x8['date']} pins the workflows of the list at {x8['commit']}")
+          PY
+
+  tag-probe:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/tag-probe.yml
+
   ci:
-    uses: i3cm-org/.github/.github/workflows/push.yml@main
+    needs: anchors
+    uses: i3cm-org/.github/.github/workflows/push.yml@7ee6a0e125026bf11575319a9e8f7c3679a4a0d6 # main 2026-12-07
     with:
       kind: rust-workspace
       public: true
@@ -22,4 +153,40 @@ jobs:
       clippy-args: "--workspace --all-targets --all-features -- -D warnings"
       build-command: "cargo build --locked --workspace --all-features"
       test-command: "cargo test --locked --workspace --all-features"
+      version-package: i3cm-start
+      rust-targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      image-name: ghcr.io/i3cm-org/i3cm-start
+      dockerfile: Containerfile
+      image-platforms: linux/amd64,linux/arm64
+      image-on-push: ${{ github.event_name == 'workflow_dispatch' }}
+      timeout-minutes: 120
+      image-build-args: |
+        SOURCE_DATE_EPOCH=${{ needs.anchors.outputs.epoch }}
+        CREATED=${{ needs.anchors.outputs.created }}
+        REVISION=${{ github.sha }}
+        VERSION=${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
+        TRUST_ROOT_SHA256=${{ needs.anchors.outputs.root }}
+        TRUST_REGISTRIES_SHA256=${{ needs.anchors.outputs.registries }}
+        TRUST_WASM_KEYS_SHA256=${{ needs.anchors.outputs.wasm-keys }}
 
+  release:
+    needs: [anchors, trust-vectors, tag-probe, ci]
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    uses: i3cm-org/.github/.github/workflows/release.yml@7ee6a0e125026bf11575319a9e8f7c3679a4a0d6 # main 2026-12-07
+    permissions:
+      contents: write
+      packages: write
+    with:
+      kind: rust-workspace
+      image-name: ghcr.io/i3cm-org/i3cm-start
+      image-sha256: ${{ needs.ci.outputs.image-sha256 }}
+      image-digest: ${{ needs.ci.outputs.image-digest }}
+      image-artifact: ${{ needs.ci.outputs.image-artifact }}
+      cosign-public-key: cosign.pub
+      image-roles: '["start"]'
+      # The entry images/ghcr.io/i3cm-org/i3cm-start/<version>.json goes to the list by pull
+      # request; the release token for doing it from here is not provisioned.
+      tuf-entry: false
+    secrets:
+      I3CM_COSIGN_KEY: ${{ secrets.I3CM_COSIGN_KEY }}
+      I3CM_COSIGN_PASSWORD: ${{ secrets.I3CM_COSIGN_PASSWORD }}

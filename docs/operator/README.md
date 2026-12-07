@@ -11,6 +11,7 @@ start, and how to check the image before you do, is in the [README](../../README
 | [configuration.md](configuration.md) | the start switches, `start.yaml`, files in the state volume, time limits |
 | [backup-and-reset.md](backup-and-reset.md) | `backup`, `reset-state`, `trust-reset` |
 | [lists-and-packages.md](lists-and-packages.md) | lists of your own, `dev-install`, the catalog |
+| [releases.md](releases.md) | how a release is made, checking an image by digest with `cosign`, the trust anchors |
 
 ## What this build does
 

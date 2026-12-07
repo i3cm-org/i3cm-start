@@ -316,16 +316,21 @@ signatures made with a fixed key. The HTTPS transports of the last two sit behin
 `https`. With Rust 1.99 or newer: `cargo build`, `cargo test --all-features`, `cargo
 clippy --all-features -- -D warnings` and `cargo fmt --check`. Besides their own signing
 helpers, the tests check against independent vectors: RFC 8032 and Wycheproof (ed25519, ECDSA
-P-256), an OpenSSL signature and a signature object written by the real `cosign` tool.
+P-256), an OpenSSL signature, a signature object written by the real `cosign` tool, canonical JSON
+from securesystemslib, a repository made with python-tuf, and a list made by the signing tool of
+the list of i3cm-org (`trust-vectors/`, see
+[docs/developer/signed-list.md](docs/developer/signed-list.md#test-vectors)).
 
 The image is built from `Containerfile` (`FROM scratch`, one static musl binary for
 `linux/amd64` and `linux/arm64`; the build command is at its top). The trust anchors
 `root.json`, `registries` and `wasm-keys` live in `trust/` and are pinned in
-`trust/SHA256SUMS`; until a real root is pinned there, the image build stops on purpose.
+`trust/SHA256SUMS`; `root.json` is the first root of the signed list of i3cm-org. Without pinned
+anchors the image build stops on purpose.
 `tools/check-anchors.sh` checks each anchor against its line and against a build argument
 that a release takes from a second source, and `tools/test-check-anchors.sh` holds its cases.
 The workflow `image-test` builds the image twice with throwaway test anchors in a copy of the
-context and never publishes it. A local `cargo build` needs no musl target.
+context and never publishes it. A local `cargo build` needs no musl target. How a release is
+built, signed and checked is in [docs/operator/releases.md](docs/operator/releases.md).
 
 ## License
 
