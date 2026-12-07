@@ -41,7 +41,7 @@ One key per line, each value in JSON notation (valid YAML). It holds no secrets.
 | Key | Meaning |
 |---|---|
 | `format` | always 1 |
-| `instance`, `mode`, `development` | name, profile (`solo` or `backend`; the command and the messages call the single-seat profile `single`; *open question:* the final name is not settled), development instance |
+| `instance`, `mode`, `development` | name, profile (`solo` or `backend`; the command and the messages call the single-seat profile `single`; *planned:* `single` here as well, without an alias), development instance |
 | `listen`, `tls` | `loopback` or `public`; `none`, `acme`, `cert` or `external` |
 | `port`, `publicName`, `behindProxy`, `httpPort`, `httpsPort`, `tlsCert` | how the instance is reached |
 | `tenant`, `login`, `operator`, `operatorTenant` | the working tenant and the first person (no operator tenant in this build: `null`) |

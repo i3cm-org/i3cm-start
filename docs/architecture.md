@@ -132,7 +132,7 @@ refused.
 
 | Group | Roles | State in this build |
 |---|---|---|
-| base set | `db`, `kernel`, `ui`, `proxy` (entrance) | `db`, `kernel` and `ui` are started; the entrance `proxy` is *planned* (today `ui` publishes the port; *open question:* whether the entrance runs in every instance or only where TLS ends) |
+| base set | `db`, `kernel`, `ui`, `proxy` (entrance) | `db`, `kernel` and `ui` are started; the entrance `proxy` runs in every instance, on a single seat without TLS; that is *planned* (today it exists only in a backend, and on a single seat `ui` publishes the port) |
 | helpers and one-shots | `kernel-cli`, `db-cli`, `pkg`, `secret`, `runner`, `assets` | `kernel-cli`, `db-cli`, `pkg` and `secret` are used; `runner` and `assets` have templates, but what they are for (*open question:* tool models as a volume or an image) is not settled |
 | deployments | `drone`, `tool`, `egress`, `relay` | templates and checks exist; starting deployments is *planned* |
 
@@ -196,11 +196,9 @@ back (`GET /i3cm/trust`); it never trusts its own memory of what was chosen.
   data volume), the start only asks for the existing choice again.
 - **After ready**, the proxy takes no other choice, not even a higher serial of the same set,
   without an approval from the person at the machine. That approval belongs to `upgrade`, which
-  is *planned*; until then a newer release only shows as `notice release.newer`.
-  *Open question:* this rule applies to every role. Whether images of the entrance, the UI or
-  drones may follow a corrected release of the same set without the person's approval, or
-  whether a set should be unchangeable once published, is not settled; until `upgrade` exists,
-  no correction reaches a ready instance.
+  is *planned*; until then a newer release only shows as `notice release.newer`. The rule
+  applies to every role and to every other serial: nothing in an instance is updated on its
+  own. Until `upgrade` exists, no correction reaches a ready instance.
 - **Images of the choice and of the previous choice stay valid on their own**, even when the
   list withdraws them or expires. A running instance is never left without images it may use.
 

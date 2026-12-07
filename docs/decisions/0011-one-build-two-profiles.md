@@ -2,6 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-06
+- Updated: 2026-12-07 (open questions partly settled)
 
 ## Context
 
@@ -16,6 +17,11 @@ double what must be built, reviewed and kept secure.
 3. `--development` exists for `single` only: sign-in without TLS, unsigned packages; such an
    instance never becomes a backend ([0020](0020-development-instance.md)).
 4. A single seat is bound by the port binding; other programs on the same machine can reach it.
+5. The web entrance (reverse proxy) runs in every instance. The profiles differ only in its
+   configuration: on a single seat without TLS and bound to `127.0.0.1`, in a backend reachable
+   from the network with TLS.
+6. The single-seat profile is called `single`, everywhere, also in the stored state, without an
+   alias.
 
 ## Alternatives considered
 
@@ -24,14 +30,17 @@ double what must be built, reviewed and kept secure.
 
 ## Consequences
 
-- What runs is the same in both profiles, except where an open question below is decided
-  otherwise.
+- What runs is the same in both profiles.
 - Built today: `single` with `--development`. `backend` is planned.
+- Planned, not built: the entrance on a single seat. Today the entrance exists only in a
+  backend, and on a single seat the UI container publishes the port itself.
+- Planned, not built: one name. Today the stored state writes `solo`, and the command accepts
+  `solo` as well as `single`.
 
 ## Open questions
 
-- Whether the web entrance runs in every instance, or only where TLS ends in the instance.
-- Whether a backend may require more of the host than a single seat (for example only Podman
-  rootless, or rootless Docker with a notice).
-- The final name of the single-seat profile: `single` (as the command says) or `solo` (as the
-  stored state says), and whether one is an alias of the other.
+- Working assumption, open: the host has to meet one floor in both profiles, not a stricter one
+  for a backend. The runtime is rootless Podman or rootless Docker; Docker with a root daemon is
+  refused in both profiles, with a pointer to rootless Docker. A user of its own and a start
+  through systemd are recommended, with a warning when they are missing, but not required. See
+  [0010](0010-podman-rootless-recommended-docker-with-drawbacks.md).

@@ -10,6 +10,7 @@ New records start from [the template](0000-template.md).
 Records 0001 to 0022 were written down on 2026-12-06 for decisions taken while building; their
 date is the day of the record, not of the decision. A record whose content is partly open has the
 status `proposed` and a section "Open questions"; it becomes `accepted` when they are settled.
+A record that settles its open questions later keeps its date and adds a line "Updated".
 
 | Record | Decision | Status |
 |---|---|---|
@@ -32,6 +33,6 @@ status `proposed` and a section "Open questions"; it becomes `accepted` when the
 | [0017](0017-start-prompts-in-this-repository.md) | Start prompts live in this repository, addressed by release tag | accepted |
 | [0018](0018-modules-and-drones-ordered-as-objects.md) | Modules and drones are ordered as objects in the kernel (planned) | accepted |
 | [0019](0019-own-checks-of-list-and-signatures.md) | The checks of the list and of image signatures are our own code | proposed |
-| [0020](0020-development-instance.md) | A development instance accepts unsigned packages, never becomes a backend | proposed |
+| [0020](0020-development-instance.md) | A development instance accepts unsigned packages, never becomes a backend | accepted |
 | [0021](0021-drone-relay-and-shared-network.md) | Drone to kernel through a relay over plain HTTP; one shared internal network | proposed |
-| [0022](0022-one-line-command-is-a-starter.md) | The one-line command is a starter that hands over (planned) | proposed |
+| [0022](0022-one-line-command-is-a-starter.md) | The one-line command is a starter that hands over (planned) | accepted |

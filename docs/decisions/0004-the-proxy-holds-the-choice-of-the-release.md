@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-06
+- Updated: 2026-12-07 (open question settled)
 
 ## Context
 
@@ -21,15 +22,9 @@ could choose images the proxy never agreed to.
    withdraws them or expires.
 4. Before ready, the start asks for the release that matches the version of `i3cm-start`. Once
    something exists, it asks only for the existing choice. After ready, any other choice needs an
-   approval from the person at the machine (part of `upgrade`, planned).
+   approval from the person at the machine (part of `upgrade`, planned). This holds for every
+   role and for every other `serial`, also a higher serial of the same set.
 5. A newer release is reported (`notice release.newer`), never applied on its own.
-
-## Open questions
-
-- Point 4 applies to every role, also to a higher serial of the same set. Whether images of the
-  entrance, the UI or drones may follow a corrected release of the same set without the person's
-  approval (only kernel and database needing it), or whether a set should be unchangeable once
-  published, is not settled. Until `upgrade` exists, no correction reaches a ready instance.
 
 ## Alternatives considered
 
@@ -37,9 +32,14 @@ could choose images the proxy never agreed to.
   restart.
 - **The choice in the controller's state:** the controller is the part the proxy protects
   against.
+- **Corrections of the same set without approval** (for the entrance, the UI or drones, with
+  only kernel and database needing it): nothing in an instance is updated on its own, and one
+  rule for every role is easier to check.
+- **Sets that cannot change once published:** no need for it has come up.
 
 ## Consequences
 
 - A restart never changes what runs.
 - A release that disappears from the list does not take running instances down with it.
 - Moving to a new release is a deliberate act by a person, with a backup before it.
+- Until `upgrade` exists, no correction reaches a ready instance.

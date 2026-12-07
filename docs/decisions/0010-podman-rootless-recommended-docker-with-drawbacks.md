@@ -2,6 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-06
+- Updated: 2026-12-07 (open questions restated)
 
 ## Context
 
@@ -19,8 +20,9 @@ rootless, and Docker cannot enforce image signatures in the runtime, so the chec
    (unless rootless) and no signature enforcement by the runtime.
 3. Minimum versions: Podman 5.0, Docker 25.0 (API 1.44). The proxy speaks the fixed API prefix
    `/v1.44/`; below the minimum the start waits with `runtime.too_old`.
-4. macOS and Windows work through Podman machine or Docker Desktop (not tested yet). Tools
-   without a Docker-compatible socket are not supported.
+4. macOS and Windows work through Podman machine or Docker Desktop. They, and hosts with
+   SELinux, stay in the documentation marked "not tested yet" until they are tested on real
+   hardware. Tools without a Docker-compatible socket are not supported.
 
 ## Alternatives considered
 
@@ -35,5 +37,9 @@ rootless, and Docker cannot enforce image signatures in the runtime, so the chec
 
 ## Open questions
 
-- Whether a backend may run on Docker at all. Planned for a backend: Podman rootless only.
+- Working assumption, open: one floor for both profiles. Rootless Podman or rootless Docker;
+  Docker with a root daemon is refused in both profiles, with a pointer to rootless Docker. A
+  user of its own and a start through systemd are recommended, with a warning, not required.
+  This would replace point 2: today this build accepts Docker with a root daemon on a single
+  seat and does not check whether a runtime is rootless.
 - Whether Podman 5.0 stays the minimum; it is checked at start today.

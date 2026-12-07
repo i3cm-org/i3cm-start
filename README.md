@@ -91,17 +91,21 @@ it expires. Treat a link like a password.
 
 **`--development` is for trying, not for real data.** It lets you sign in without TLS on
 `localhost`, and the instance also accepts module packages without a trusted signature. It
-cannot become a backend later. `up single` without `--development` is not yet available: it
+cannot become a backend later. Switching a running instance to development mode later, with no
+way back, is planned; today the mode is fixed at the first start. `up single` without `--development` is not yet available: it
 needs a kernel that offers a single seat without TLS.
 
 **Podman is recommended**, rootless, version 5.0 or newer (checked at start). If its socket is off:
 `systemctl --user enable --now podman.socket`.
 
-**Docker works as well on a single seat.** The same commands with `docker`, without `--network podman` and
+**Docker works as well on a single seat** in this build. The same commands with `docker`, without `--network podman` and
 without `--security-opt label=disable`, and with the socket of your Docker:
 `/var/run/docker.sock` (Docker Desktop: always this path), or with rootless Docker
 `$XDG_RUNTIME_DIR/docker.sock`. Two drawbacks: the Docker socket is usually equal to root on
 the machine (unless Docker runs rootless), and Docker cannot enforce image signatures.
+*Working assumption, open:* one floor for the host in both profiles: rootless Podman or rootless
+Docker. Docker with a root daemon would then be refused everywhere, with a pointer to rootless
+Docker; a user of its own and a start through systemd would be recommended, with a warning.
 
 **macOS and Windows (not tested yet):** Podman Desktop (`podman machine`) or Docker Desktop.
 The socket path is the one inside the machine:
@@ -130,16 +134,17 @@ With a later release one line will do the same:
 `podman run --rm -it -v $XDG_RUNTIME_DIR/podman/podman.sock:/run/podman.sock ghcr.io/i3cm-org/i3cm-start:<version> up single`
 (Docker: `/var/run/docker.sock:/run/docker.sock`). That run will be a starter: it creates
 the state volume and the lasting container shown above, hardened and with
-`--restart always`, hands over to it, reads its output until the line `ready` and ends. A
-newer `i3cm-start` will then replace an older one with the same line and `--replace`, run by
-you at the machine; without `--replace` an existing container is never replaced. Because
-that line names a version tag, compare the image it pulled with the digest you verified
-before you rely on it.
+`--restart always`, hands over to it, reads its output until the line `ready` and ends. The lasting container
+stays, with autostart; the first line the starter prints says what stays behind and how to
+remove it. Until the hand-over the starter passes only a fixed list of calls to your socket,
+and it asks no question. Because that line names a version tag, compare the image it pulled
+with the digest you verified before you rely on it.
 
-> *Open questions:* whether the short command should leave a lasting container behind (as
-> described here) or stay in the foreground and be the container itself, and whether
-> `--replace` names the new image by tag or by digest, are not settled yet. Until they are, use
-> the long form above.
+A newer `i3cm-start` will replace an older one with the same line, naming the new image by its
+digest instead of the tag (`ghcr.io/i3cm-org/i3cm-start@sha256:<digest> up single --replace`),
+run by you at the machine; without `--replace` an existing container is never replaced.
+
+Until the short command is available, use the long form above.
 
 ## Check before you run
 
@@ -173,10 +178,12 @@ Prompt 2 below does the check for you and compares the key with a second source.
 
 A single seat and a backend are one build with two profiles; they differ in configuration:
 how the instance is reached and whether TLS is on. In both, the person who starts the instance
-is its operator. *Open questions:* whether the web entrance runs in every instance or only
-where TLS ends, whether a backend may require more of the host than a single seat (for example
-which runtimes it admits; planned: Podman rootless only), and the final name of the
-single-seat profile (`single`, or `solo` as the stored state calls it) are not settled yet.
+is its operator. The web entrance (reverse proxy) runs in every instance; on a single seat
+without TLS and bound to `127.0.0.1`. That is *planned*: today the entrance exists only in a
+backend, and on a single seat the UI container publishes the port. The single-seat profile is
+called `single`; this build still stores it as `solo` and also accepts `up solo`, which will go
+away. *Working assumption, open:* both profiles require the same of the host (see the runtime
+notes above).
 
 | Profile and switch | Meaning | Default |
 |---|---|---|
@@ -189,7 +196,7 @@ single-seat profile (`single`, or `solo` as the stored state calls it) are not s
 | `--name <public name>` (`backend` only) | DNS name of the instance | — |
 | `--behind-proxy [--port <n>]` (`backend` only) | TLS ends at a web server you already run on the host; the instance listens only at `127.0.0.1:<n>` | port 8090 |
 | `--http-port <n> --https-port <m>` (`backend` only) | publish these ports instead of 80 and 443 | 80, 443 |
-| `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches (*open question:* the new image named by tag or by digest) | off |
+| `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches; the command names the new image by digest | off |
 | `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
 | `--avoid-subnet <CIDR>` (up to eight times) | networks of the host that no network of the instance may overlap (LAN, VPN); IPv4 only | none |
 | `--restore <volume>` (not yet available) | start from a backup. This build accepts the switch but ignores it: the start creates an empty instance, without a warning. Do not use it yet | — |

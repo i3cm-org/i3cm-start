@@ -91,6 +91,11 @@ podman exec -i i3cm-start i3cm-start dev-install mymod-0.1.0.tar.gz < target/mym
 
 A development instance accepts unsigned packages. That is why it can never become a backend.
 
+*Planned:* switching a running instance to development mode later, by the person at the machine
+or by the operator's administrator through the API. There is no way back. Today the mode is
+fixed at the first start
+([decisions/0020](../decisions/0020-development-instance.md)).
+
 ## What can be had (`catalog`)
 
 ```sh
