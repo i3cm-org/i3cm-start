@@ -34,6 +34,59 @@ Every target file is read strictly. It is JSON with `format` and `kind`, unknown
 duplicate keys are errors, and name and version inside the file must match its path
 (`trust.target_invalid`).
 
+## The list of i3cm-org
+
+The list of i3cm-org lives in the repository
+[`i3cm-org/i3cm-registry`](https://github.com/i3cm-org/i3cm-registry):
+
+- **`main`** holds the entries, one file per target under `entries/` (`images/`, `modules/`,
+  `workers/`, `releases/`, `keys/`, `reserved.json`), the public keys and expiry periods of the
+  four roles (`tuf-config.json`), and the signing tool. Entries come by pull request; the
+  workflow `entries-check` checks each pull request without any key.
+- **`tuf`** holds the signed state: `metadata/` and `targets/` as above. Only the workflows
+  write it, one commit per state.
+- The signing tool is [python-tuf](https://github.com/theupdateframework/python-tuf) with
+  securesystemslib, pinned by hash ([0023](../decisions/0023-the-list-is-signed-with-python-tuf.md)).
+  It checks every entry before it signs: the strict form of each kind, names and versions
+  against the path, `roles: ["start"]` alone and only for the image of `i3cm-start`, every
+  reference of a release, serials unique and rising over the published state, no valid release
+  pointing to a withdrawn target, `start.min` ≤ `start.max`; at publication also the cosign
+  signature of own images and the SHA-256, length and signature of packages.
+
+| Workflow | When | Signs |
+|---|---|---|
+| `tuf-publish` | after a merge into `main` that changes `entries/` | `targets`, `snapshot`, `timestamp` |
+| `tuf-timestamp` | daily | `timestamp`; `snapshot` when less than 10 days are left, `targets` when less than 60 are left; opens an issue when the root expires within 90 days or the workflow fails twice in a row |
+| `tuf-root` | by hand | the next root, signed by the old and the new root key, then `targets`, `snapshot`, `timestamp` again |
+
+| Role | Expires after | Key |
+|---|---|---|
+| `root` | 365 days | one ed25519 key, threshold 1 |
+| `targets` | 180 days | one ed25519 key, threshold 1 |
+| `snapshot` | 30 days | one ed25519 key, threshold 1 |
+| `timestamp` | 7 days | one ed25519 key, threshold 1 |
+
+The four keys are secrets of the list's repository, apart from the key that signs images. A new
+key for `targets`, `snapshot` or `timestamp` needs a new root, not a new image of `i3cm-start`.
+`targets` signs every path itself; the client also follows delegated roles, so `images/` and
+`modules/` can be delegated later.
+
+## Test vectors
+
+The client is tested against repositories it did not make itself. The files are in
+[`trust-vectors/`](../../trust-vectors/), with the scripts that made them and the pinned Python
+libraries (`trust-vectors/gen/`); the tests need no Python.
+
+| Vectors | Made by | Test |
+|---|---|---|
+| `canonical.json`: canonical JSON of NUL and control characters, characters outside the BMP, key order, integers at the 64-bit limits, refused floats | securesystemslib `encode_canonical` | `trustcheck`, `canonical_vectors` |
+| `python-tuf/`: root chain over two versions, a delegated role, consistent snapshots; variants with one changed byte in metadata and in a target, an expired timestamp, a missing signature for the threshold, an older state after a newer one | python-tuf | `tuf`, `trust_vectors` |
+| `x8/` and `x8.json` (X8): a list made by the signing tool of the list of i3cm-org, called as its workflows call it, in six stages with a change of the root key and the timestamp key, and the renewal of expiring roles | the signing tool, with throwaway keys | `tuf`, `trust_vectors` |
+
+`x8.json` names the commit of the list's repository and the SHA-256 of its three signing
+workflows and of the tool. The release check `trust-vectors` compares them with `main` of the
+list: a changed workflow needs a new X8 before the next release.
+
 ## Image targets
 
 `images/<registry>/<path>/<version>.json`:

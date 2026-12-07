@@ -2,6 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-06
+- Updated: 2026-12-07
 
 ## Context
 
@@ -15,7 +16,8 @@ and sigstore's keyless parts are not used ([0012](0012-images-signed-with-a-fixe
    primitives (`ed25519-dalek`, `p256`, SHA-256), in the crates `trustcheck`, `tuf` and `cosign`.
 2. The proxy uses the offline part only.
 3. Tests use known-answer vectors from independent tools (RFC 8032, Wycheproof, OpenSSL, the real
-   cosign tool).
+   cosign tool, securesystemslib, python-tuf, and the signing tool of the list:
+   [0023](0023-the-list-is-signed-with-python-tuf.md)).
 
 ## Alternatives considered
 

@@ -1,0 +1,22 @@
+{
+ "signatures": [
+  {
+   "keyid": "e9e43b418c85a50e07c5cf67e8dd1c8363670201173d056d23eb4fd2025a93be",
+   "sig": "35f8588e24b568d0a28bc23e6332e1d1183dea8b8518ee21ddcefd3ca7993dbe71b6048e370e1663b1b39dac5943a9279ea46f89cbbdaeefaa0fe6848bfb9f0d"
+  }
+ ],
+ "signed": {
+  "_type": "targets",
+  "expires": "2036-01-01T00:00:00Z",
+  "spec_version": "1.0.31",
+  "targets": {
+   "images/ghcr.io/i3cm-org/i3cm-drone/0.2.0.json": {
+    "hashes": {
+     "sha256": "31ba3ef54ff3dc19720bc72e21cad7cbc982a4a6d9442705a92fe2c39401bb92"
+    },
+    "length": 273
+   }
+  },
+  "version": 2
+ }
+}

@@ -1,0 +1,47 @@
+{
+ "registry": "i3cm-org/i3cm-registry",
+ "commit": "d68bf8504f934440102a6150570292a6f95918d4",
+ "files": {
+  ".github/workflows/tuf-root.yml": "9e1a711fe56d97e73c2f810312dedb4ee390698b4b9ddc58e08969642ca55d26",
+  ".github/workflows/tuf-publish.yml": "e5accb99dc209b8ae593a5be3535e47a05d6c17bf0466d208fc560eaf9e8023b",
+  ".github/workflows/tuf-timestamp.yml": "cbeb85953b1ea242e6198f8266c8f2cd4b49601f996e826a300db40cd884482f",
+  "tools/tufrepo.py": "1bb3bc034b18477dd65bbc648d4d5a3b31d3e581cb7b197bc677d7ff85d96140",
+  "tools/requirements.txt": "7b3b08023a18a6a4178dd39c89404f6eb2b452101015155c20fb7f7977e093d8"
+ },
+ "date": "2026-12-07",
+ "stages": [
+  {
+   "name": "1-root",
+   "time": "2026-12-07T12:00:00Z"
+  },
+  {
+   "name": "2-publish",
+   "time": "2026-12-07T14:00:00Z"
+  },
+  {
+   "name": "3-timestamp",
+   "time": "2026-12-08T14:00:00Z"
+  },
+  {
+   "name": "4-root",
+   "time": "2026-12-08T16:00:00Z"
+  },
+  {
+   "name": "5-publish",
+   "time": "2026-12-08T18:00:00Z"
+  },
+  {
+   "name": "6-renew",
+   "time": "2027-04-17T18:00:00Z"
+  }
+ ],
+ "tree": "8a046e29022533f27a2f7b5c40f751aa10264cddfb0666c081f187edb4ec1ef2",
+ "cases": {
+  "chain": "passed",
+  "fresh-client": "passed",
+  "proxy-update": "passed",
+  "rollback": "passed",
+  "root-needs-old-signature": "passed",
+  "renewal": "passed"
+ }
+}

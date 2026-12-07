@@ -1,0 +1,58 @@
+{
+ "signatures": [
+  {
+   "keyid": "d79724672f02642c71c2e1f227caf7d9fcea4c05a0408ba33e50e856f9fd0346",
+   "sig": "4db8eec62d058520e03ed3d68487a2f1c113d844507bbe5627e2559e9cbf52a854f14e8329fcb6d5d05552db0dcf67762cfa3f61f568ad32778da7f84af32202"
+  }
+ ],
+ "signed": {
+  "_type": "targets",
+  "delegations": {
+   "keys": {
+    "e9e43b418c85a50e07c5cf67e8dd1c8363670201173d056d23eb4fd2025a93be": {
+     "keytype": "ed25519",
+     "keyval": {
+      "public": "8320a51977d8c38ca8a4927c670df5821e449761945e15e9efb26a1509d230ea"
+     },
+     "scheme": "ed25519"
+    }
+   },
+   "roles": [
+    {
+     "keyids": [
+      "e9e43b418c85a50e07c5cf67e8dd1c8363670201173d056d23eb4fd2025a93be"
+     ],
+     "name": "drones",
+     "paths": [
+      "images/ghcr.io/i3cm-org/*/*.json"
+     ],
+     "terminating": true,
+     "threshold": 1
+    }
+   ]
+  },
+  "expires": "2036-01-01T00:00:00Z",
+  "spec_version": "1.0.31",
+  "targets": {
+   "images/ghcr.io/i3cm-org/i3cm-start/0.1.0.json": {
+    "hashes": {
+     "sha256": "6481960884dfd9245b44176e01652bdadeaa90f8366684214287af97287fc301"
+    },
+    "length": 273
+   },
+   "keys/wasm-1.pub": {
+    "hashes": {
+     "sha256": "da1be6f38a667d45b3096240f14e835aa4264cb6728641b92362b7d0a0fb292f"
+    },
+    "length": 65
+   },
+   "reserved.json": {
+    "hashes": {
+     "sha256": "ba045c439854236b66d6c19b671c7e49f3b8e05234898116fab8325e7f1ceb89"
+    },
+    "length": 102
+   }
+  },
+  "version": 2
+ }
+}

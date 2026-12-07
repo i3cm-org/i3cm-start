@@ -36,3 +36,4 @@ A record that settles its open questions later keeps its date and adds a line "U
 | [0020](0020-development-instance.md) | A development instance accepts unsigned packages, never becomes a backend | accepted |
 | [0021](0021-drone-relay-and-shared-network.md) | Drone to kernel through a relay over plain HTTP; one shared internal network | proposed |
 | [0022](0022-one-line-command-is-a-starter.md) | The one-line command is a starter that hands over (planned) | accepted |
+| [0023](0023-the-list-is-signed-with-python-tuf.md) | The list of i3cm-org is signed with python-tuf, in the workflows of the list | proposed |

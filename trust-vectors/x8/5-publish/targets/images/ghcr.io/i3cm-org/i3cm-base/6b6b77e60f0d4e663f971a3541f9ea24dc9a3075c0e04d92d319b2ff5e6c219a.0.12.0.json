@@ -1,0 +1,16 @@
+{
+ "format": 1,
+ "kind": "image",
+ "name": "ghcr.io/i3cm-org/i3cm-base",
+ "version": "0.12.0",
+ "digest": "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+ "roles": [
+  "kernel",
+  "kernel-cli",
+  "pkg",
+  "proxy"
+ ],
+ "source": "own",
+ "cosignKey": "cosign-1",
+ "withdrawn": false
+}

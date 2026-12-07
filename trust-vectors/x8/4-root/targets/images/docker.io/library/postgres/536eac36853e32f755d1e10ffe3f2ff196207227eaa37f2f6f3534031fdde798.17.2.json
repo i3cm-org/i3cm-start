@@ -1,0 +1,14 @@
+{
+ "format": 1,
+ "kind": "image",
+ "name": "docker.io/library/postgres",
+ "version": "17.2",
+ "digest": "sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+ "roles": [
+  "db",
+  "db-cli"
+ ],
+ "source": "foreign",
+ "cosignKey": null,
+ "withdrawn": false
+}

@@ -1,0 +1,17 @@
+{
+ "format": 1,
+ "kind": "image",
+ "name": "ghcr.io/i3cm-org/i3cm-drone",
+ "version": "0.2.0",
+ "digest": "sha256:d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+ "roles": [
+  "drone",
+  "runner",
+  "secret",
+  "relay",
+  "egress"
+ ],
+ "source": "own",
+ "cosignKey": "cosign-1",
+ "withdrawn": false
+}

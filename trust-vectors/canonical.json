@@ -1,0 +1,175 @@
+{
+ "source": "securesystemslib 1.6.0 formats.encode_canonical",
+ "cases": [
+  {
+   "name": "empty object",
+   "input": "{}",
+   "canonical": "7b7d",
+   "refuse": false
+  },
+  {
+   "name": "empty array",
+   "input": "[]",
+   "canonical": "5b5d",
+   "refuse": false
+  },
+  {
+   "name": "literals",
+   "input": "[true, false, null]",
+   "canonical": "5b747275652c66616c73652c6e756c6c5d",
+   "refuse": false
+  },
+  {
+   "name": "nested",
+   "input": "{\"b\": [1, {\"d\": [], \"c\": {}}], \"a\": \"x\"}",
+   "canonical": "7b2261223a2278222c2262223a5b312c7b2263223a7b7d2c2264223a5b5d7d5d7d",
+   "refuse": false
+  },
+  {
+   "name": "nul",
+   "input": "\"\\u0000\"",
+   "canonical": "220022",
+   "refuse": false
+  },
+  {
+   "name": "nul in key",
+   "input": "{\"\\u0000\": 1, \"\": 2, \"a\\u0000b\": 3}",
+   "canonical": "7b22223a322c2200223a312c22610062223a337d",
+   "refuse": false
+  },
+  {
+   "name": "all control characters",
+   "input": "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\"",
+   "canonical": "22000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f22",
+   "refuse": false
+  },
+  {
+   "name": "quote and backslash",
+   "input": "\"\\\"\\\\\\\"\\\\\\\\\"",
+   "canonical": "225c225c5c5c225c5c5c5c22",
+   "refuse": false
+  },
+  {
+   "name": "slash and del",
+   "input": "\"/\\u007f\"",
+   "canonical": "222f7f22",
+   "refuse": false
+  },
+  {
+   "name": "latin-1",
+   "input": "\"\\u00e4\\u00f6\\u00fc\\u00df \\u00e9\"",
+   "canonical": "22c3a4c3b6c3bcc39f20c3a922",
+   "refuse": false
+  },
+  {
+   "name": "bmp edges",
+   "input": "\"\\u07ff\\u0800\\ud7ff\\ue000\\ufeff\\ufffd\\uffff\"",
+   "canonical": "22dfbfe0a080ed9fbfee8080efbbbfefbfbdefbfbf22",
+   "refuse": false
+  },
+  {
+   "name": "line separators",
+   "input": "\"\\u2028\\u2029\"",
+   "canonical": "22e280a8e280a922",
+   "refuse": false
+  },
+  {
+   "name": "astral",
+   "input": "\"\\ud83d\\ude00\\ud800\\udc00\\udbff\\udfff\"",
+   "canonical": "22f09f9880f0908080f48fbfbf22",
+   "refuse": false
+  },
+  {
+   "name": "astral raw input",
+   "input": "\"\ud83d\ude00 \udbff\udfff\"",
+   "canonical": "22f09f988020f48fbfbf22",
+   "refuse": false
+  },
+  {
+   "name": "key order by code point (bytes in UTF-8)",
+   "input": "{\"b\": 1, \"B\": 2, \"a\": 3, \"\\u00e9\": 4, \"\\uffff\": 5, \"\\ud83d\\ude00\": 6, \"\\ud800\\udc00\": 7, \"~\": 8, \"\": 9, \"aa\": 10}",
+   "canonical": "7b22223a392c2242223a322c2261223a332c226161223a31302c2262223a312c227e223a382c22c3a9223a342c22efbfbf223a352c22f0908080223a372c22f09f9880223a367d",
+   "refuse": false
+  },
+  {
+   "name": "key order raw input",
+   "input": "{\"z\": 0, \"\u00e4\": 1, \"\ud83d\ude00\": 2, \"A\": 3}",
+   "canonical": "7b2241223a332c227a223a302c22c3a4223a312c22f09f9880223a327d",
+   "refuse": false
+  },
+  {
+   "name": "zero",
+   "input": "0",
+   "canonical": "30",
+   "refuse": false
+  },
+  {
+   "name": "small integers",
+   "input": "[1, -1, 10, -10, 255, -256]",
+   "canonical": "5b312c2d312c31302c2d31302c3235352c2d3235365d",
+   "refuse": false
+  },
+  {
+   "name": "2^31 edges",
+   "input": "[2147483647, 2147483648, -2147483648, -2147483649]",
+   "canonical": "5b323134373438333634372c323134373438333634382c2d323134373438333634382c2d323134373438333634395d",
+   "refuse": false
+  },
+  {
+   "name": "2^53 edges",
+   "input": "[9007199254740991, 9007199254740992, 9007199254740993, -9007199254740993]",
+   "canonical": "5b393030373139393235343734303939312c393030373139393235343734303939322c393030373139393235343734303939332c2d393030373139393235343734303939335d",
+   "refuse": false
+  },
+  {
+   "name": "i64 edges",
+   "input": "[9223372036854775807, -9223372036854775808]",
+   "canonical": "5b393232333337323033363835343737353830372c2d393232333337323033363835343737353830385d",
+   "refuse": false
+  },
+  {
+   "name": "u64 edges",
+   "input": "[9223372036854775808, 18446744073709551615]",
+   "canonical": "5b393232333337323033363835343737353830382c31383434363734343037333730393535313631355d",
+   "refuse": false
+  },
+  {
+   "name": "above u64",
+   "input": "18446744073709551616",
+   "canonical": "3138343436373434303733373039353531363136",
+   "refuse": true
+  },
+  {
+   "name": "below i64",
+   "input": "-9223372036854775809",
+   "canonical": "2d39323233333732303336383534373735383039",
+   "refuse": true
+  },
+  {
+   "name": "float",
+   "input": "1.5",
+   "refuse": true
+  },
+  {
+   "name": "float zero",
+   "input": "0.0",
+   "refuse": true
+  },
+  {
+   "name": "exponent",
+   "input": "1000.0",
+   "refuse": true
+  },
+  {
+   "name": "float in object",
+   "input": "{\"a\": [1, 2.5]}",
+   "refuse": true
+  },
+  {
+   "name": "deep",
+   "input": "{\"a\": {\"b\": {\"c\": {\"d\": {\"e\": [[[[[\"x\"]]]]]}}}}}",
+   "canonical": "7b2261223a7b2262223a7b2263223a7b2264223a7b2265223a5b5b5b5b5b2278225d5d5d5d5d7d7d7d7d7d",
+   "refuse": false
+  }
+ ]
+}

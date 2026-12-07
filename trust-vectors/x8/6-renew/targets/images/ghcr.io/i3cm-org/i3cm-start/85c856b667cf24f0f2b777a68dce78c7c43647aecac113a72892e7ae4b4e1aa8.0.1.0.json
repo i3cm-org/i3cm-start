@@ -1,0 +1,13 @@
+{
+ "format": 1,
+ "kind": "image",
+ "name": "ghcr.io/i3cm-org/i3cm-start",
+ "version": "0.1.0",
+ "digest": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+ "roles": [
+  "start"
+ ],
+ "source": "own",
+ "cosignKey": "cosign-1",
+ "withdrawn": false
+}

@@ -1,0 +1,22 @@
+{
+ "signatures": [
+  {
+   "keyid": "183a72f488145c934ceee6c5fcef7b27fa1950760b022a344e87275b6ba01976",
+   "sig": "b2068fb4b847e35f85a90c39fa250cb88b8195af84d19bfa40fd0def414b1176d3834b4b2bf054e85e56ee33af64b48d17cec6767434e01e3a3a500b1d9a3d09"
+  }
+ ],
+ "signed": {
+  "_type": "snapshot",
+  "expires": "2036-01-01T00:00:00Z",
+  "meta": {
+   "drones.json": {
+    "version": 2
+   },
+   "targets.json": {
+    "version": 2
+   }
+  },
+  "spec_version": "1.0.31",
+  "version": 2
+ }
+}

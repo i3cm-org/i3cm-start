@@ -1,0 +1,38 @@
+{
+ "format": 2,
+ "kind": "release",
+ "set": "base",
+ "serial": 2,
+ "start": {
+  "min": "0.1.0",
+  "max": "0.1.99"
+ },
+ "images": {
+  "db": {
+   "name": "docker.io/library/postgres",
+   "version": "17.2"
+  },
+  "kernel": {
+   "name": "ghcr.io/i3cm-org/i3cm-base",
+   "version": "0.12.0"
+  },
+  "proxy": {
+   "name": "ghcr.io/i3cm-org/i3cm-base",
+   "version": "0.12.0"
+  },
+  "drone": {
+   "name": "ghcr.io/i3cm-org/i3cm-drone",
+   "version": "0.2.0"
+  },
+  "runner": {
+   "name": "ghcr.io/i3cm-org/i3cm-drone",
+   "version": "0.2.0"
+  }
+ },
+ "kernel": {
+  "features": [
+   "ui-in-kernel"
+  ]
+ },
+ "withdrawn": false
+}

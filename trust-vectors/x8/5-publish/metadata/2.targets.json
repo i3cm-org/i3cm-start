@@ -1,0 +1,64 @@
+{
+ "signatures": [
+  {
+   "keyid": "bfacde4bfc31f9fe76781d3288006d26174280c37cfdd1d073d8cec6d3e34610",
+   "sig": "4e61fe53a8d3cc26735b092be371afd48ea42564bf38e5842aa134c092d1e8116b58c828995fdcf11d68477589724316392f7bd532ef23de2ddf8a9ca7acbb08"
+  }
+ ],
+ "signed": {
+  "_type": "targets",
+  "expires": "2027-06-05T14:00:00Z",
+  "spec_version": "1.0.31",
+  "targets": {
+   "images/docker.io/library/postgres/17.2.json": {
+    "hashes": {
+     "sha256": "536eac36853e32f755d1e10ffe3f2ff196207227eaa37f2f6f3534031fdde798"
+    },
+    "length": 278
+   },
+   "images/ghcr.io/i3cm-org/i3cm-base/0.12.0.json": {
+    "hashes": {
+     "sha256": "6b6b77e60f0d4e663f971a3541f9ea24dc9a3075c0e04d92d319b2ff5e6c219a"
+    },
+    "length": 310
+   },
+   "images/ghcr.io/i3cm-org/i3cm-drone/0.2.0.json": {
+    "hashes": {
+     "sha256": "885d66ab8d4c75ed0090f326aafd55a780fd6bae7158d28b398288ff49fd17fd"
+    },
+    "length": 320
+   },
+   "images/ghcr.io/i3cm-org/i3cm-start/0.1.0.json": {
+    "hashes": {
+     "sha256": "85c856b667cf24f0f2b777a68dce78c7c43647aecac113a72892e7ae4b4e1aa8"
+    },
+    "length": 273
+   },
+   "keys/cosign-1.pub": {
+    "hashes": {
+     "sha256": "8838b4e2f29b68a294bb1a9dd23726758dac33780a323ddd84c1cdd96cf757ef"
+    },
+    "length": 178
+   },
+   "keys/wasm-1.pub": {
+    "hashes": {
+     "sha256": "d51d501dc8706ece0321443a41fee83982ed38a451cd6284a4f4a48e263f4d88"
+    },
+    "length": 65
+   },
+   "releases/base.json": {
+    "hashes": {
+     "sha256": "cef57800872419768b4f141144c981ca4240fb189a768c5c20eda7ad0bd92aed"
+    },
+    "length": 618
+   },
+   "reserved.json": {
+    "hashes": {
+     "sha256": "f683b1e023a597d9e86433a81bd7c8a3298f5a32afeb05e1e773cdd754b21b4b"
+    },
+    "length": 277
+   }
+  },
+  "version": 2
+ }
+}

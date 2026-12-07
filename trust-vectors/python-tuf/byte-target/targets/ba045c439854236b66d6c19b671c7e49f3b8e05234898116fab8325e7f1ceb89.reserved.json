@@ -1,0 +1,10 @@
+{
+ "format": 1,
+ "kind": "reserved",
+ "shortNames": [
+  "j3cm"
+ ],
+ "modulePrefixes": [
+  "base"
+ ]
+}
