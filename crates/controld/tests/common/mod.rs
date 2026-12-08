@@ -326,6 +326,8 @@ pub struct World {
     pub reset: Option<String>,
     /// The answer of `/version`.
     pub version: Value,
+    /// The answer of `/info`.
+    pub info: Value,
     /// The kernel answers `/health` only while its container runs.
     pub kernel_up: bool,
     /// `GET /v1/me` says `syncing` this many more times; `GET /v1/tokens` answers 503
@@ -580,7 +582,7 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
         ("GET", ["version"]) => ok(w.version.clone()),
-        ("GET", ["info"]) => ok(json!({})),
+        ("GET", ["info"]) => ok(w.info.clone()),
         ("GET", ["containers", "json"]) => {
             let v: Vec<Value> = w
                 .view
@@ -993,7 +995,7 @@ fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, 
     let path = target.split('?').next().unwrap_or("");
     let p = path.trim_start_matches("/v1.44");
     match (method, p) {
-        ("GET", "/info") => return ok(json!({"SecurityOptions": ["name=rootless"]})),
+        ("GET", "/info") => return ok(w.info.clone()),
         ("GET", "/images/json") => return ok(json!([])),
         ("GET", "/containers/json") => {
             let v: Vec<Value> = w
@@ -1263,7 +1265,7 @@ impl Fakes {
         .unwrap();
         // The proxy's state as it would be after the trust update and the release.
         let args: controld::state::StartArgs =
-            serde_json::from_value(start_args(Some("solo"))).unwrap();
+            serde_json::from_value(start_args(Some("single"))).unwrap();
         let yaml = controld::state::StartYaml::from_args(&args).unwrap();
         let inputs = controld::basis::Inputs::new(&yaml, policy::state::RuntimeKind::Podman, &[]);
         let mut state = inputs.mirror();
@@ -1317,6 +1319,7 @@ impl Fakes {
             reset: None,
             version: json!({"Version": "5.4.2", "ApiVersion": "1.41",
                 "Components": [{"Name": "Podman Engine", "Version": "5.4.2"}]}),
+            info: json!({"SecurityOptions": ["name=seccomp,profile=default", "name=rootless"]}),
             kernel_up: false,
             exit_by_cmd: BTreeMap::new(),
             foreign_names: BTreeSet::new(),
@@ -1355,7 +1358,7 @@ impl Fakes {
                 builtin_module_keys: vec!["5a".repeat(32)],
                 first_start: proxyd::FirstStart {
                     instance: "i3cm".into(),
-                    mode: vec!["solo".into()],
+                    mode: vec!["single".into()],
                     development: true,
                     port: 8090,
                     http_port: 80,
@@ -1374,6 +1377,7 @@ impl Fakes {
                 boot_clock: std::sync::Arc::new(proxyd::boot_seconds),
                 gate_wait: proxyd::GATE_WAIT,
                 gate_runtime_deadline: proxyd::GATE_RUNTIME_DEADLINE,
+                gate_refuse_max: proxyd::GATE_REFUSE_MAX,
                 answer_timeout: proxyd::ANSWER_TIMEOUT,
                 highest_time_interval: Duration::from_secs(3600),
                 request_deadline: Duration::from_secs(10),
@@ -1416,7 +1420,7 @@ impl Fakes {
             out: Out::memory(),
             proxyd,
         };
-        f.write_args(start_args(Some("solo")));
+        f.write_args(start_args(Some("single")));
         f
     }
 

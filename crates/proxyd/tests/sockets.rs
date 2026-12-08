@@ -522,6 +522,16 @@ fn confirmed_list_survives_a_lost_trust_file() {
     let p = proxyd::Proxy::open(e.config(true)).unwrap();
     assert_eq!(p.trust().lists["acme"].targets_version, 4);
     assert_eq!(p.latch().images.len(), 1);
+    drop(p);
+    // A state that names the profile `solo` (an older build) is read strictly: no migration.
+    let mut latch: proxyd::store::Latch = proxyd::store::read(&e.state, "latch.json", uid())
+        .unwrap()
+        .unwrap();
+    latch.mode = vec!["solo".into()];
+    proxyd::store::write(&e.state, "latch.json", &latch).unwrap();
+    let err = proxyd::Proxy::open(e.config(true)).err().unwrap();
+    assert_eq!(err.code, "state.invalid", "{}", err.detail);
+    assert!(err.detail.contains("solo"), "{}", err.detail);
 }
 
 #[test]
@@ -531,7 +541,7 @@ fn settings_file_is_read_strictly() {
     let dir = temp_dir("settings");
     let path = dir.join("proxyd.json");
     let doc = json!({
-        "format": 1, "instance": "i3cm", "mode": ["solo"], "development": true,
+        "format": 1, "instance": "i3cm", "mode": ["single"], "development": true,
         "port": 8090, "httpPort": 80, "httpsPort": 443, "publicName": null,
         "behindProxy": false, "avoidSubnets": ["192.168.178.0/24"], "controllerGid": 10001,
         "stateDir": "/var/lib/i3cm-start/proxy", "runDir": "/run/i3cm",
@@ -562,6 +572,13 @@ fn settings_file_is_read_strictly() {
     let mut extra = doc.clone();
     extra["token"] = json!("x");
     write(&extra, 0o600);
+    assert_eq!(
+        Settings::read(&path, uid()).err().unwrap().code,
+        "settings.invalid"
+    );
+    let mut solo = doc.clone();
+    solo["mode"] = json!(["solo"]);
+    write(&solo, 0o600);
     assert_eq!(
         Settings::read(&path, uid()).err().unwrap().code,
         "settings.invalid"
@@ -1042,6 +1059,8 @@ fn the_wait_for_the_gate_ends_in_reset_busy_for_each_writer() {
     let e = env_with("gate-expiry", Some(handler));
     let mut cfg = e.config(true);
     cfg.gate_wait = Duration::from_millis(300);
+    let refuse_max = Duration::from_millis(600);
+    cfg.gate_refuse_max = refuse_max;
     let r = proxyd::start(cfg).unwrap();
     let (sock, admin) = (r.controller_socket.clone(), r.admin_socket.clone());
     let id = br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#;
@@ -1075,10 +1094,18 @@ fn the_wait_for_the_gate_ends_in_reset_busy_for_each_writer() {
     for path in ["/admin/reset-abort", "/admin/reset-done"] {
         let s2 = sock.clone();
         let holder = hold.hold(move || send(&s2, "POST", "/v1.44/containers/abc/stop", b""));
+        let gave_up = Instant::now();
         busy(path);
         assert!(r.proxy.latch().reset.is_some(), "{path}");
         hold.let_go();
         holder.join().unwrap();
+        // The last holder is done, and the refusal holds on: it ends only when a reset-*
+        // gets the gate or after gate_refuse_max, not when the holders reach 0.
+        let (s, v) = send(&sock, "POST", "/v1.44/containers/abc/stop", b"");
+        assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
+        let left = (gave_up + refuse_max + Duration::from_millis(300))
+            .saturating_duration_since(Instant::now());
+        std::thread::sleep(left);
     }
     assert_eq!(send(&admin, "POST", "/admin/reset-abort", id).0, 200);
     assert!(r.proxy.latch().reset.is_none());

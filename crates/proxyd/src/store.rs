@@ -159,7 +159,7 @@ pub struct Latch {
     pub format: u32,
     /// Instance name.
     pub instance: String,
-    /// Modes (`solo`, `backend`); both during a switch.
+    /// Modes (`single`, `backend`); both during a switch.
     pub mode: Vec<String>,
     /// Development instance; immutable.
     pub development: bool,

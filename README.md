@@ -98,17 +98,21 @@ needs a kernel that offers a single seat without TLS.
 **Podman is recommended**, rootless, version 5.0 or newer (checked at start). If its socket is off:
 `systemctl --user enable --now podman.socket`.
 
-**Docker works as well on a single seat** in this build. The same commands with `docker`, without `--network podman` and
-without `--security-opt label=disable`, and with the socket of your Docker:
-`/var/run/docker.sock` (Docker Desktop: always this path), or with rootless Docker
-`$XDG_RUNTIME_DIR/docker.sock`. Two drawbacks: the Docker socket is usually equal to root on
-the machine (unless Docker runs rootless), and Docker cannot enforce image signatures.
-*Working assumption, open:* one floor for the host in both profiles: rootless Podman or rootless
-Docker. Docker with a root daemon would then be refused everywhere, with a pointer to rootless
-Docker; a user of its own and a start through systemd would be recommended, with a warning.
+**Containers without root, in every profile.** The runtime has to run rootless: `i3cm-start`
+asks the runtime (`/info`) and starts only if it reports itself as rootless. Docker with a root
+daemon and Podman in rootful mode wait with `runtime.root_socket`, and nothing is created.
+**Docker rootless works**, with a drawback: Docker cannot enforce image signatures, so the start
+says `notice runtime.no_signature_check`. Use the same commands with `docker`, without
+`--network podman` and without `--security-opt label=disable`, and with the socket
+`$XDG_RUNTIME_DIR/docker.sock`. Docker rootless runs on Linux only.
 
-**macOS and Windows (not tested yet):** Podman Desktop (`podman machine`) or Docker Desktop.
-The socket path is the one inside the machine:
+**Docker Desktop is refused as well** (*working assumption, open*): its daemon runs as root inside
+its VM, and that VM holds the volumes of the instance and all your other containers. The price:
+whoever has only Docker Desktop on macOS or Windows needs Podman beside it.
+
+**macOS and Windows (not tested yet):** `podman machine` (on Windows also through Podman
+Desktop), rootless, which is its default; a machine created with `--rootful` is switched with
+`podman machine set --rootful=false`. The socket path is the one inside the machine:
 `podman info --format '{{.Host.RemoteSocket.Path}}'`, not the forwarded socket on your
 computer. Apple's `container` tool and the container tool built into WSL are not supported.
 
@@ -181,9 +185,9 @@ how the instance is reached and whether TLS is on. In both, the person who start
 is its operator. The web entrance (reverse proxy) runs in every instance; on a single seat
 without TLS and bound to `127.0.0.1`. That is *planned*: today the entrance exists only in a
 backend, and on a single seat the UI container publishes the port. The single-seat profile is
-called `single`; this build still stores it as `solo` and also accepts `up solo`, which will go
-away. *Working assumption, open:* both profiles require the same of the host (see the runtime
-notes above).
+called `single` everywhere: in the command, the messages and the stored state. There is no
+alias; `up solo` and the forms without `up` are wrong calls (`call.invalid`). *Working
+assumption, open:* both profiles require the same of the host (see the runtime notes above).
 
 | Profile and switch | Meaning | Default |
 |---|---|---|
@@ -199,7 +203,7 @@ notes above).
 | `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches; the command names the new image by digest | off |
 | `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
 | `--avoid-subnet <CIDR>` (up to eight times) | networks of the host that no network of the instance may overlap (LAN, VPN); IPv4 only | none |
-| `--restore <volume>` (not yet available) | start from a backup. This build accepts the switch but ignores it: the start creates an empty instance, without a warning. Do not use it yet | — |
+| `--restore <volume>` (not yet available) | start from a backup. This build halts with `start.restore_unavailable` and creates nothing; start without it for an empty instance | — |
 | `up` without a profile | continue an instance that already has a state, in its stored profile | — |
 
 The command asks no question and takes no secret as an argument. At the first run the
@@ -218,8 +222,7 @@ together with the profile `backend`.
 |---|---|
 | Podman rootless, Linux | `systemctl --user enable podman-restart.service`; to start without your login as well: `loginctl enable-linger <user>` (as root) |
 | Docker rootless | `systemctl --user enable docker`, and linger as above |
-| Docker with a root daemon | nothing |
-| macOS, Windows (not tested yet) | start the machine: `podman machine start`, or Docker Desktop |
+| macOS, Windows (not tested yet) | start the machine: `podman machine start` |
 
 `podman exec i3cm-start i3cm-start check` tells you what is missing on the host. Its point
 `host.autostart` is listed as open in this release ("not checked by this build"); that

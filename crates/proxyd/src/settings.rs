@@ -76,6 +76,9 @@ impl Settings {
             });
         }
         s.subnets()?;
+        if let Some(m) = s.mode.iter().find(|m| crate::parse_mode(m).is_none()) {
+            return Err(bad(format!("unknown mode {m:?}")));
+        }
         Ok(s)
     }
 

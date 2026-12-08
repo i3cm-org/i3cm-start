@@ -79,7 +79,7 @@ fn first_start_reaches_ready_and_a_rerun_changes_nothing() {
     assert!(link.contains("#invite="));
     let yaml = std::fs::read_to_string(f.ctl("start.yaml")).unwrap();
     assert!(
-        yaml.contains("mode: \"solo\"") && yaml.contains("release: \"2026.12\""),
+        yaml.contains("mode: \"single\"") && yaml.contains("release: \"2026.12\""),
         "{yaml}"
     );
 

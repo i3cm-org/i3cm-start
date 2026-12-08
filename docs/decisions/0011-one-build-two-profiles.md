@@ -34,13 +34,15 @@ double what must be built, reviewed and kept secure.
 - Built today: `single` with `--development`. `backend` is planned.
 - Planned, not built: the entrance on a single seat. Today the entrance exists only in a
   backend, and on a single seat the UI container publishes the port itself.
-- Planned, not built: one name. Today the stored state writes `solo`, and the command accepts
-  `solo` as well as `single`.
+- One name: `single` in the command, the messages and the stored state, without an alias. A
+  state written by an earlier build with `solo` is read strictly and halts (`state.invalid`);
+  there is no migration, since no instance of the first build stage is carried over.
 
 ## Open questions
 
 - Working assumption, open: the host has to meet one floor in both profiles, not a stricter one
-  for a backend. The runtime is rootless Podman or rootless Docker; Docker with a root daemon is
-  refused in both profiles, with a pointer to rootless Docker. A user of its own and a start
-  through systemd are recommended, with a warning when they are missing, but not required. See
+  for a backend. Decided and built in that floor: containers without root, in both profiles
+  (rootless Podman or rootless Docker; a runtime with root waits with `runtime.root_socket`).
+  Open: Docker Desktop, refused as a working assumption. A user of its own and a start through
+  systemd are recommended, not required. See
   [0010](0010-podman-rootless-recommended-docker-with-drawbacks.md).

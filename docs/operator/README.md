@@ -21,11 +21,11 @@ start, and how to check the image before you do, is in the [README](../../README
 | profile `single` without `--development` | *planned*: needs a kernel that serves a single seat without TLS (`start.no_solo_http`) |
 | profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable`. *Working assumption, open:* the host has to meet the same floor as a single seat |
 | the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself. The one line will leave the lasting container behind, with autostart, and `--replace` will name the new image by digest |
-| `--restore <volume>`, `restore` | *planned*. `--restore` is accepted but ignored by this build: the start runs as without it and creates an empty instance, without a warning. Do not use it |
+| `--restore <volume>`, `restore` | *planned*. A start with `--restore` halts with `start.restore_unavailable` and creates nothing; start without it for an empty instance |
 | commands `status`, `check`, `catalog`, `invite`, `stop-all`, `start-all`, `repair`, `backup`, `reset-state`, `trust-reset`, `add-cert`, `confirm-cert`, `list-certs`, `remove-cert`, `dev-install` | built |
 | commands `upgrade`, `mode`, `adopt`, `rejoin`, `secret` | *planned*; they answer `command.not_implemented` |
 | ordering modules and drones as objects in the kernel, deployments, the entrance (in every instance, on a single seat without TLS) | *planned*; today `ui` publishes the port of a single seat |
-| one profile name `single` | *planned*; today the stored state says `solo`, and `up solo` is accepted as well |
+| one profile name `single` | built: command, messages and stored state say `single`; there is no alias. A state an earlier build stored as `solo` is not taken over (`state.invalid`): set that test instance up anew |
 | switching a running instance to development mode later (no way back) | *planned* |
 
 ## Reading what the instance does
@@ -56,21 +56,30 @@ The line formats and the JSON form of answers are in
 | Runtime | Use |
 |---|---|
 | Podman, rootless | recommended. The socket belongs to your user; the instance can do what your user can do. Minimum version 5.0 (checked at start) |
-| Docker, rootless | works on a single seat. Docker cannot enforce image signatures in the runtime |
-| Docker with a root daemon | works on a single seat in this build. The socket is equal to root on the machine. *Working assumption, open:* refused in both profiles |
+| Docker, rootless | works, in both profiles, Linux only. Docker cannot enforce image signatures in the runtime: the start says `notice runtime.no_signature_check`, and `check` lists it |
+| Docker with a root daemon | refused: `waiting runtime.root_socket`, nothing is created. The socket would be equal to root on the machine |
+| Podman in rootful mode (on the machine, or `podman machine --rootful`) | refused, the same way |
+| Docker Desktop | refused, the same way (*working assumption, open*): its daemon runs as root inside its VM, and the VM holds the volumes of the instance and all other containers. The price: on macOS and Windows Docker Desktop alone is not enough; use `podman machine` (on Windows also through Podman Desktop), not tested yet |
 
 The proxy needs Docker API version 1.44 or newer (it creates the kernel with four networks at
 once). Below the minimum, the start waits with `runtime.too_old`. If the socket is not mounted,
 PID 1 waits with `runtime.socket_missing`. It looks for the socket at `/run/i3cm/runtime.sock`,
 `/run/podman.sock` and `/run/docker.sock`.
 
-*Working assumption, open:* one floor for the host in both profiles: rootless Podman or rootless
-Docker, Docker with a root daemon refused with a pointer to rootless Docker; a user of its own
-and a start through systemd recommended, with a warning when they are missing. This build does
-not check whether the runtime is rootless.
+**How "without root" is recognised:** the compatible `GET /info` of the runtime lists
+`name=rootless` in `SecurityOptions`; rootless Podman (5.4) and rootless Docker both do. An
+answer without that entry counts as a runtime with root. There is no exception for a runtime
+inside a VM, and the check does not ask whether there is one. The controller checks this at the
+begin of every start (stage 0) and in `check`; the starter of the one-line command will check
+it too (*planned*, with the starter). The line names the next step for every platform, since
+`i3cm-start` sees only the runtime, not your operating system: on Linux Podman rootless or
+Docker rootless; on macOS `podman machine` without `--rootful`; on Windows Podman Desktop or
+`podman machine` without `--rootful`. The last two are not tested yet.
 
-macOS and Windows (Podman machine, Docker Desktop) and SELinux hosts are not tested yet; the
-README has the notes for them.
+A user of its own and a start through systemd are recommended, not required.
+
+macOS and Windows (`podman machine`) and SELinux hosts are not tested yet; the README has the
+notes for them.
 
 ## Restarts
 
@@ -80,7 +89,9 @@ README has the notes for them.
   open operation (a kernel restart, a repair, a backup) first.
 - **Of the processes inside:** PID 1 restarts the proxy and the controller after a crash, with a
   pause of 1 s that doubles up to 60 s. Three crashes within the first second, or a pause of 60 s,
-  give `halted child.crash_loop`; the child is then tried every 60 s. A child that stops on a
+  give `halted child.crash_loop`; the child is then tried every 60 s. The controller may end
+  with exit 0 on purpose (after a `reset-state`); that starts it again at once, keeps the pause,
+  and more than twelve such ends within 60 s are `child.crash_loop` too. A child that stops on a
   named case (exit 4) stays stopped until the container restarts.
 - **Of the base set:** every 5 minutes the controller compares the base set with the choice
   (reconcile). It starts what is stopped (unless `stop-all` is in force) and creates what is
@@ -88,7 +99,9 @@ README has the notes for them.
   with `repair --confirm`.
 - **Stopping:** `podman stop i3cm-start` (or `docker stop`) sends `SIGTERM`. The controller
   revokes its start tokens and ends; the containers of the instance keep running, now without
-  supervision: no proxy, no reconcile, no restarts of the base set. To stop the whole instance,
+  supervision: no proxy, no reconcile, no restarts of the base set. The last line of the
+  container says so: `notice start.unsupervised`. The next start of `i3cm-start` takes the
+  running containers up again by label and hash. To stop the whole instance,
   run `podman exec i3cm-start i3cm-start stop-all` first and stop the container afterwards. Give
   the container `--stop-timeout 30`.
 

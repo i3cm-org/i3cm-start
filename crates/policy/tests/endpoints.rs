@@ -312,15 +312,26 @@ fn start_stop_delete() {
         "POST",
         &format!("/v1.44/containers/{}/stop?t=30", ids[0]),
     ));
-    assert_deny(
-        &call(
+    // `t` is one to four decimal digits, decoded: no sign, no space, no fifth digit.
+    for t in ["99999", "%2B5", "+5", "%205", "5%20", "", "-1", "00005"] {
+        assert_deny(
+            &call(
+                &s,
+                &v,
+                "POST",
+                &format!("/v1.44/containers/{}/stop?t={t}", ids[0]),
+            ),
+            "query.invalid",
+        );
+    }
+    for t in ["%35", "0", "0600"] {
+        assert_allow(&call(
             &s,
             &v,
             "POST",
-            &format!("/v1.44/containers/{}/stop?t=99999", ids[0]),
-        ),
-        "query.invalid",
-    );
+            &format!("/v1.44/containers/{}/stop?t={t}", ids[0]),
+        ));
+    }
     assert_allow(&call(
         &s,
         &v,

@@ -342,3 +342,87 @@ fn supervisor_pauses_after_crashes_and_ends_with_zero() {
     sup.start_due(now + s(1));
     assert!(sup.pid_of("proxyd").is_some());
 }
+
+/// Ends with 0 are bounded: they do not reset the pause, and more than twelve within 60 s
+/// are `child.crash_loop`.
+#[test]
+fn ends_with_zero_keep_the_pause_and_are_bounded() {
+    let s = Duration::from_secs;
+    let ms = Duration::from_millis;
+    let controller = |log: Arc<Mutex<Vec<String>>>| {
+        Supervisor::new(
+            vec![ChildSpec {
+                name: "controld",
+                spawn: Box::new(|| Ok(900_010)),
+                intended_exit: Some(s(2)),
+            }],
+            Box::new(move |line| log.lock().unwrap().push(line)),
+        )
+    };
+    // The earliest moment the child runs again after `now`, in steps of 0.5 s.
+    let next = |sup: &mut Supervisor, now: Instant| -> Instant {
+        let mut t = now;
+        while {
+            sup.start_due(t);
+            sup.pid_of("controld").is_none()
+        } {
+            t += ms(500);
+        }
+        t
+    };
+    let pauses = |ends: &[(u64, i32)]| -> Vec<u64> {
+        let log = Arc::new(Mutex::new(vec![]));
+        let mut sup = controller(log);
+        let mut now = Instant::now();
+        sup.start_due(now);
+        let mut out = vec![];
+        for (run_ms, code) in ends {
+            now += ms(*run_ms);
+            sup.ended(900_010, Exit::Code(*code), now);
+            let t = next(&mut sup, now);
+            out.push(t.duration_since(now).as_secs());
+            now = t;
+        }
+        out
+    };
+    // Five times code 1 after 5 s, then 0 after 2 s, then code 1 again.
+    assert_eq!(
+        pauses(&[
+            (5000, 1),
+            (5000, 1),
+            (5000, 1),
+            (5000, 1),
+            (5000, 1),
+            (2000, 0),
+            (5000, 1)
+        ]),
+        [1, 2, 4, 8, 16, 0, 32]
+    );
+    // Twice code 1 after 0.5 s, then 0 after 2 s, then code 1 again.
+    assert_eq!(
+        pauses(&[(500, 1), (500, 1), (2000, 0), (500, 1)]),
+        [1, 2, 0, 4]
+    );
+    // Always 0 after 2 s: the thirteenth end within 60 s is child.crash_loop.
+    let log = Arc::new(Mutex::new(vec![]));
+    let mut sup = controller(log.clone());
+    let mut now = Instant::now();
+    sup.start_due(now);
+    let mut waits = vec![];
+    for _ in 0..13 {
+        now += s(2);
+        sup.ended(900_010, Exit::Code(0), now);
+        let t = next(&mut sup, now);
+        waits.push(t.duration_since(now).as_secs());
+        now = t;
+    }
+    assert_eq!(waits[..12], [0; 12]);
+    assert_eq!(waits[12], 60);
+    let lines = log.lock().unwrap();
+    let loops: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("notice child.crash_loop controld"))
+        .collect();
+    assert_eq!(loops.len(), 1, "{lines:#?}");
+    assert!(loops[0].contains("exit 0 13 times"), "{}", loops[0]);
+}

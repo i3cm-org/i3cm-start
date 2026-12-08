@@ -377,7 +377,7 @@ impl Env {
             builtin_module_keys: vec![test_key(9).public_hex()],
             first_start: FirstStart {
                 instance: "i3cm".into(),
-                mode: vec!["solo".into()],
+                mode: vec!["single".into()],
                 development,
                 port: 8090,
                 http_port: 80,
@@ -393,6 +393,7 @@ impl Env {
             boot_clock: Arc::new(proxyd::boot_seconds),
             gate_wait: proxyd::GATE_WAIT,
             gate_runtime_deadline: proxyd::GATE_RUNTIME_DEADLINE,
+            gate_refuse_max: proxyd::GATE_REFUSE_MAX,
             answer_timeout: proxyd::ANSWER_TIMEOUT,
             highest_time_interval: Duration::from_secs(3600),
             request_deadline: Duration::from_secs(5),

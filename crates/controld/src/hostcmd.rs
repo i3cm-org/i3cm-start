@@ -38,6 +38,56 @@ pub trait Host {
     fn pause(&self) {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    /// How long `reset-state` begins new attempts after `409 reset.busy`: as long as the
+    /// proxy's refusal of new calls can last (`gate_refuse_max`). Each attempt waits up to
+    /// 30 s at the gate, so the command takes at most this plus 30 s.
+    fn retry_window(&self) -> std::time::Duration {
+        RETRY_WINDOW
+    }
+    /// The wait between two attempts after `409 reset.busy`.
+    fn retry_pause(&self) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    /// A line for the person while the command waits (stderr).
+    fn progress(&self, line: &str) {
+        eprintln!("i3cm-start: {line}");
+    }
+}
+
+/// How long `reset-state` begins new attempts at the gate (the proxy's `gate_refuse_max`).
+pub const RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A call at the admin socket that `409 reset.busy` turns away is repeated while the window
+/// lasts, with one line per minute; `before` runs before each repetition (it renews the rest
+/// of the controller) and ends the attempts with its answer. Only the proxy's `reset.busy`
+/// is repeated, never the lock of the exec side.
+fn admin_retrying(
+    host: &dyn Host,
+    path: &str,
+    body: &[u8],
+    before: &dyn Fn() -> Option<Answer>,
+) -> Result<Result<(u16, Value), String>, Answer> {
+    let started = std::time::Instant::now();
+    let mut said: Option<std::time::Instant> = None;
+    loop {
+        let r = host.admin("POST", path, body);
+        let busy = matches!(&r, Ok((409, v)) if v["code"] == "reset.busy");
+        if !busy || started.elapsed() >= host.retry_window() {
+            return Ok(r);
+        }
+        if said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+            said = Some(std::time::Instant::now());
+            host.progress(&format!(
+                "waiting reset.busy calls of the controller are still under way; trying again \
+                 for up to {} min in all",
+                host.retry_window().as_secs().div_ceil(60)
+            ));
+        }
+        host.retry_pause();
+        if let Some(a) = before() {
+            return Err(a);
+        }
+    }
 }
 
 /// How often the `exec` side looks for the new controller after R4 (with a pause each).
@@ -134,6 +184,19 @@ pub fn run(host: &dyn Host, req: &CommandRequest) -> Answer {
 }
 
 /// `reset-state --confirm` (R1 to R6) and `--abort` (A1 to A4), under one lock.
+///
+/// - R1: the controller checks the case and rests under an id (no stage, no reconcile);
+/// - R2: the proxy checks that no data volume and no container of the instance exists,
+///   records its state, empties persons, host and the release choice (the serial stays as
+///   the lower bound) and opens the window;
+/// - R3: the state directory `ctl/` is set aside under the id (as user 0);
+/// - R4: the controller ends, and PID 1 starts a new one;
+/// - R5: the new controller finds no state and waits for the end of the window;
+/// - R6: the proxy checks data volumes and containers again and closes the window.
+/// - A1: without a reset at the proxy, only the controller's halt is lifted;
+/// - A2: the directory set aside under the id becomes `ctl/` again;
+/// - A3: the proxy restores what it recorded in R2 and closes the window;
+/// - A4: the controller ends and begins again on the `ctl/` that is there.
 fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     let _lock = match host.lock_reset() {
         Ok(Some(l)) => l,
@@ -188,15 +251,28 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
             let _ = host.controller(&req.at_step("rollback", &[("id", &id)]));
         }
     };
-    // R2.
+    // R2: the proxy checks data volumes and containers itself, records its state and opens
+    // the window. Turned away at the gate, the call is repeated; before each repetition R1
+    // is renewed, so the rest of the controller does not run out meanwhile.
     let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
-    match host.admin("POST", "/admin/reset-state", &body) {
+    let renew = || {
+        let a = host.controller(&req.at_step("prepare", &[("id", &id), ("renew", "1")]));
+        (a.code != 0).then(|| {
+            rollback();
+            a
+        })
+    };
+    let r2 = match admin_retrying(host, "/admin/reset-state", &body, &renew) {
+        Ok(r) => r,
+        Err(a) => return a,
+    };
+    match r2 {
         Ok((200, _)) => {}
         Ok((s, v)) => {
             rollback();
             let code = v["code"].as_str().unwrap_or("admin.refused").to_string();
             let exit = match code.as_str() {
-                "reset.data_present" => EXIT_PREREQUISITE,
+                "reset.data_present" | "reset.containers_present" => EXIT_PREREQUISITE,
                 "reset.in_progress" | "reset.busy" => 5,
                 _ if s >= 500 => 1,
                 _ => EXIT_USAGE,
@@ -261,8 +337,12 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
             );
         }
     }
-    // R6: the proxy checks the data volumes again and ends the window.
-    match host.admin("POST", "/admin/reset-done", &body) {
+    // R6: the proxy checks data volumes and containers again and ends the window.
+    let r6 = match admin_retrying(host, "/admin/reset-done", &body, &|| None) {
+        Ok(r) => r,
+        Err(a) => return a,
+    };
+    match r6 {
         // The proxy names the reset it holds afterwards: none, or the window is not over.
         Ok((200, v)) if v["reset"].is_null() => {}
         Ok((200, v)) => {
@@ -285,6 +365,18 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
                     v["message"].as_str().unwrap_or("")
                 ),
                 "data volumes exist again: go back with reset-state --abort",
+            )
+        }
+        Ok((_, v)) if v["code"] == "reset.containers_present" => {
+            return Answer::fail(
+                EXIT_PREREQUISITE,
+                "reset.containers_present",
+                format!(
+                    "the proxy refused to end the reset: {}",
+                    v["message"].as_str().unwrap_or("")
+                ),
+                "containers of the instance exist again: remove them, then repeat \
+                 reset-state --confirm; or go back with reset-state --abort",
             )
         }
         other => return admin_failed("reset-done", other),
@@ -324,9 +416,14 @@ fn reset_abort(host: &dyn Host, req: &CommandRequest, begun: Option<String>) -> 
             )
         }
     };
-    // A3: the proxy restores its snapshot and closes the window.
+    // A3: the proxy restores its snapshot and closes the window (repeated while the gate
+    // turns it away).
     let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
-    match host.admin("POST", "/admin/reset-abort", &body) {
+    let a3 = match admin_retrying(host, "/admin/reset-abort", &body, &|| None) {
+        Ok(r) => r,
+        Err(a) => return a,
+    };
+    match a3 {
         Ok((200, _)) => {}
         Ok((409, v)) => {
             return Answer::fail(

@@ -47,7 +47,7 @@ the proxy resolved.
 | `GET /containers/{id}/stats` | `stream=false` (required), `one-shot` | |
 | `GET /containers/{id}/top` | `ps_args=-eo huser,hgroup,pid` exactly | |
 | `POST /containers/{id}/start` | — | never for helpers that are only written into (`pkg`, `secret`); one-shots start once (`start.once`), and the checks of the create are repeated against the current state |
-| `POST /containers/{id}/stop` | `t` ≤ 600 | |
+| `POST /containers/{id}/stop` | `t` ≤ 600: one to four decimal digits after decoding, nothing else (no sign, no space) | |
 | `DELETE /containers/{id}` | — | never `force` or `v` |
 | `PUT /containers/{id}/archive` | `path` (fixed per target) | only into a never-started helper: `pkg` (packages), `secret` (secrets), or `db-cli` carrying the open backup volume (`manifest.json`, exactly once); the archive itself is checked (one regular file, owner, mode, size) |
 | `GET`/`HEAD /containers/{id}/archive` | — | never; the proxy reads one result file itself (`take-file`) |
@@ -107,12 +107,19 @@ These never reach the runtime as such.
 
 ### Release choice
 
-- A higher `serial` of the chosen set moves the current choice to `previousRelease`. With
-  `keepPrevious: true` the current previous release stays and the replaced choice is dropped.
+- After ready, a higher `serial` of the chosen set (with an approval, *planned*) moves the current
+  choice to `previousRelease`. With `keepPrevious: true` the current previous release stays and
+  the replaced choice is dropped.
 - `dropPrevious: true` with the set of the choice drops the previous release and needs no
   approval. With another set it is refused (`release.drop_other`). Both switches together give
   `400 body.invalid`.
-- Before ready, the proxy takes the choice the controller asks for, if a matching release exists.
+- Before ready, the proxy takes the choice the controller asks for, if a matching release exists,
+  as long as nothing of the instance is created: no container of the roles `db`, `kernel`, `ui`
+  of the base set and no data volume, each with the label of the instance. Otherwise another
+  set or a higher serial gets `409 release.fixed`, and the controller waits with
+  `release.gone`. The proxy reads the runtime for this under the gate, within 10 s; without an
+  answer `502 runtime.unavailable`, nothing changed. With no choice yet, the first one is always
+  taken. Before ready a replaced choice never becomes the previous one.
 - After ready it takes only the existing choice again (`200`). Any other set, or the same set
   with a higher serial, needs a one-time approval (`release.not_approved`); the approval belongs
   to `upgrade`, which is *planned*. If no choice was made yet, the first one is taken once without
@@ -176,15 +183,19 @@ close the window.
   the answer). It checks `reset` again under the gate. A body held back does not hold the gate,
   and neither does an answer nobody reads.
 - `reset-state`, `reset-abort` and `reset-done` take the write side. They wait at most 30 s;
-  otherwise `409 reset.busy` and nothing changes.
+  otherwise `409 reset.busy` and nothing changes. The command on the exec side tries again by
+  itself for up to 10 minutes.
 - While a writer waits, new changing calls get `409 reset.busy` at once. After a writer gave up,
-  this goes on while any holder still has the gate, for at most 10 minutes, and only until a
-  `reset-*` call gets the gate.
+  this refusal goes on until a `reset-*` call gets the gate, or until `gate_refuse_max` (10
+  minutes from the first writer that gave up; a later one does not lengthen it) is over. It
+  does not end when the holders reach 0: so the repeated command finds the gate empty.
+- Order of a changing call: check the refusal, count itself as a holder, take the read side;
+  at the end set it free, then stop counting.
 - Lock order: gate, then the backup lock, then the state. The check of the data volumes under
   the gate has a deadline of 10 s (`502` if the runtime does not answer).
 
-The time limits are fields of the proxy's configuration (`gate_wait`, `gate_runtime_deadline`,
-`answer_timeout`, and the 10-minute limit), so tests can shorten them; there is no switch for
+The time limits are fields of the proxy's configuration (`gate_wait`, `gate_refuse_max`,
+`gate_runtime_deadline`, `answer_timeout`), so tests can shorten them; there is no switch for
 them on the command line.
 
 ## Backups at the proxy
@@ -196,6 +207,14 @@ them on the command line.
   is open (`backup.open`).
 - The name must not lie more than 60 s ahead of the proxy's clock (`backup.name_invalid`).
 - The proxy sets `i3cm.role=backup` on the volume itself.
+- The proxy checks `manifest.json` against its state and the images that run: `format` 1 and
+  `complete` true; `instance` and `start` of this instance and build; `kernelDigest` and
+  `dbDigest` equal to the images of the running `kernel` and `db` of the base set, as `inspect`
+  names them (read under the gate, within 10 s, else `502 runtime.unavailable`); those images
+  belong to the choice or the previous choice, and `release`, `serial`, `kernel` and
+  `postgresMajor` are those of the same one. Otherwise `403 archive.content`, and the backup stays
+  open. Without a choice no manifest is taken. The proxy cannot check `mode`, `development`,
+  `created` and the checksums in `files`.
 - Writing `manifest.json` into the open volume closes it, exactly once. A second write gets
   `403 archive.backup`. While a backup writer runs, closing is refused
   (`409 backup.writer_running`).
@@ -207,5 +226,5 @@ them on the command line.
 | `400` | `body.invalid` |
 | `403` | every refusal by a rule: `endpoint.not_allowed`, `query.*`, `admin.*`, `persons.after_ready`, `release.*`, `trust.*`, `reset.data_present`, `reset.containers_present`, `backup.open`, `backup.name_invalid`, `start.once`, `image.not_in_release`, `self.not_self`, `volume.*`, `archive.*` |
 | `404` | `cert.unknown`, `cert.not_pending`; an object of another instance at inspect |
-| `409` | `cert.name_taken`, `reset.in_progress`, `reset.busy`, `backup.exists`, `backup.writer_running`, `state.foreign_container` |
+| `409` | `cert.name_taken`, `reset.in_progress`, `reset.busy`, `release.fixed`, `backup.exists`, `backup.writer_running`, `state.foreign_container` |
 | `500`, `502` | the state could not be written; the runtime does not answer, or answers wrongly |

@@ -361,14 +361,14 @@ impl Proxy {
                 // (the runtime's own 10 s then, the templates set no StopTimeout): every
                 // holder of the gate is done within the wait of reset-abort and reset-done.
                 // Judged on the decoded query, as the policy and the runtime read it: no key,
-                // or exactly `t` with a plain number; a query the policy refuses never passes.
+                // or exactly `t` with one to four digits (the reading of the policy); a query
+                // the policy refuses never passes.
                 let short =
                     parse_query(head.target.split_once('?').map(|(_, q)| q)).is_ok_and(|q| {
                         q.iter().all(|(k, v)| {
                             k == "t"
-                                && !v.is_empty()
-                                && v.bytes().all(|c| c.is_ascii_digit())
-                                && v.parse::<u64>().is_ok_and(|t| t <= WINDOW_MAX_STOP)
+                                && policy::request::stop_grace(v)
+                                    .is_some_and(|t| t <= WINDOW_MAX_STOP)
                         })
                     });
                 if path.starts_with("/v1.44/")
@@ -766,6 +766,26 @@ impl Proxy {
                 "keepPrevious and dropPrevious exclude each other",
             );
         }
+        // Whether something of the instance is created is read from the runtime only when
+        // the rule needs it, and never while the state lock is held; the decision is then
+        // taken again with the answer.
+        let mut created = None;
+        loop {
+            match self.choose_release_with(&b, created) {
+                Ok(a) => return a,
+                Err(NeedsView) => match self.instance_view() {
+                    Ok(v) => created = Some(v.created(&self.instance_name())),
+                    Err(a) => return a,
+                },
+            }
+        }
+    }
+
+    fn choose_release_with(
+        &self,
+        b: &ReleaseBody,
+        created: Option<bool>,
+    ) -> Result<Answer, NeedsView> {
         let mut inner = self.lock();
         let current = inner.latch.release.clone();
         let answer = |d: &crate::store::ReleaseDoc| {
@@ -782,10 +802,10 @@ impl Proxy {
                 let mut latch = inner.latch.clone();
                 latch.previous_release = None;
                 if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
-                    return a;
+                    return Ok(a);
                 }
             }
-            return answer(&current);
+            return Ok(answer(&current));
         }
         let listed = inner
             .latch
@@ -799,17 +819,21 @@ impl Proxy {
             && current.set == b.set
             && listed.as_ref().is_none_or(|r| r.withdrawn)
         {
-            return answer(&current);
+            return Ok(answer(&current));
         }
         let Some(r) = listed else {
-            return Answer::deny(
+            return Ok(Answer::deny(
                 403,
                 "release.unknown",
                 "the verified list of i3cm-org names no such release",
-            );
+            ));
         };
         if r.withdrawn {
-            return Answer::deny(403, "release.withdrawn", "the release is withdrawn");
+            return Ok(Answer::deny(
+                403,
+                "release.withdrawn",
+                "the release is withdrawn",
+            ));
         }
         // The existing choice itself (same set, same serial): only dropPrevious acts, and an
         // empty images (from an earlier build) is filled once; keepPrevious has no effect.
@@ -835,27 +859,27 @@ impl Proxy {
             }
             if changed {
                 if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
-                    return a;
+                    return Ok(a);
                 }
             }
-            return answer(&current);
+            return Ok(answer(&current));
         }
         if b.drop_previous && current.set != r.set {
-            return Answer::deny(
+            return Ok(Answer::deny(
                 403,
                 "release.drop_other",
                 "the previous choice is dropped only together with the set chosen now",
-            );
+            ));
         }
         // After "ready" every other choice (another set, or the same with a higher serial)
         // needs an approval of the person; the admin call that gives it is not built yet,
         // so none exists. With no choice yet, the first one is taken once.
         if inner.latch.ready && !current.set.is_empty() {
-            return Answer::deny(
+            return Ok(Answer::deny(
                 403,
                 "release.not_approved",
                 "after ready another release is chosen only with an approval",
-            );
+            ));
         }
         // The first choice after ready is taken without an approval only if it is the one
         // the shared rule gives for the own version (the controller chooses by the same).
@@ -872,11 +896,27 @@ impl Proxy {
                 })
                 .collect();
             if policy::release::choose(&candidates, env!("CARGO_PKG_VERSION")) != Some(&r.set) {
-                return Answer::deny(
+                return Ok(Answer::deny(
                     403,
                     "release.not_approved",
                     "the first choice after ready is only the release the list gives for this version",
-                );
+                ));
+            }
+        }
+        // Before ready, what is created fixes the choice: another set or a higher serial is
+        // refused while a base container or a data volume of the instance exists. With an
+        // empty choice the first one is always taken (there is nothing to compare with).
+        if !inner.latch.ready && !current.set.is_empty() {
+            match created {
+                None => return Err(NeedsView),
+                Some(true) => {
+                    return Ok(Answer::deny(
+                        409,
+                        "release.fixed",
+                        "before ready the choice stays while objects of the instance exist",
+                    ))
+                }
+                Some(false) => {}
             }
         }
         // The serial never falls below the bound in effect: the serial of the choice, or
@@ -884,11 +924,11 @@ impl Proxy {
         if r.serial < inner.latch.effective_floor()
             || (r.serial == current.serial && !current.set.is_empty() && current.set != r.set)
         {
-            return Answer::deny(
+            return Ok(Answer::deny(
                 403,
                 "release.stale",
                 "the serial of the release is lower than the current one, or taken by another set",
-            );
+            ));
         }
         let had_out = crate::features_of(&inner.latch.release.features).cli_out;
         let mut latch = inner.latch.clone();
@@ -901,24 +941,25 @@ impl Proxy {
         };
         if b.drop_previous {
             latch.previous_release = None;
-        } else if r.serial > current.serial && !current.set.is_empty() {
-            // A higher serial pushes the choice so far to the previous one; with keepPrevious
-            // an existing previous one stays and the displaced choice goes (without a
-            // previous one the switch has no effect).
+        } else if inner.latch.ready && r.serial > current.serial && !current.set.is_empty() {
+            // After ready, a higher serial pushes the choice so far to the previous one; with
+            // keepPrevious an existing previous one stays and the displaced choice goes
+            // (without a previous one the switch has no effect). Before ready a displaced
+            // choice never becomes the previous one: nothing was created with it.
             if !(b.keep_previous && latch.previous_release.is_some()) {
                 latch.previous_release = Some(current);
             }
         }
         latch.release = chosen.clone();
         if let Err(a) = self.persist(&mut inner, None, Some(latch), None) {
-            return a;
+            return Ok(a);
         }
         drop(inner);
         // The result volume exists only with the feature; it appears when the feature does.
         if !had_out && crate::features_of(&r.features).cli_out {
             self.renew_out_volume_at_start();
         }
-        answer(&chosen)
+        Ok(answer(&chosen))
     }
 
     fn announce_deployment(&self, body: &[u8]) -> Answer {
@@ -1165,6 +1206,91 @@ impl Proxy {
         }
     }
 
+    /// Whether the call puts an archive into the `db-cli` helper of the base set (the
+    /// manifest of a backup).
+    fn is_manifest_target(&self, head: &Head, view: &RuntimeView) -> bool {
+        let Ok(segs) = normalize_path(head.path()) else {
+            return false;
+        };
+        segs.len() == 3
+            && segs[0] == "containers"
+            && segs[2] == "archive"
+            && view.container(&segs[1]).is_some_and(|c| {
+                c.role() == Some(Role::DbCli) && c.deployment() == Some(policy::names::BASIS)
+            })
+    }
+
+    /// The facts the manifest must agree with: the own version, the choice and the previous
+    /// choice, and the images of the running `kernel` and `db` of the base set, as `inspect`
+    /// names them (within the runtime deadline of the gate; otherwise `502
+    /// runtime.unavailable`, repeatable).
+    fn manifest_facts(
+        &self,
+        state: &ProxyState,
+        view: &RuntimeView,
+        choices: &[crate::store::ReleaseDoc],
+    ) -> Result<policy::state::ManifestFacts, Answer> {
+        let digest = |reference: &str| {
+            reference
+                .split_once('@')
+                .map(|(_, d)| d.to_string())
+                .filter(|d| d.starts_with("sha256:"))
+        };
+        let deadline = std::time::Instant::now() + self.cfg.gate_runtime_deadline;
+        let mut running = std::collections::BTreeMap::new();
+        for role in [Role::Kernel, Role::Db] {
+            let Some(c) = view.containers.iter().find(|c| {
+                state.owns(&c.labels)
+                    && c.role() == Some(role)
+                    && c.deployment() == Some(policy::names::BASIS)
+            }) else {
+                continue;
+            };
+            let left = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(std::time::Duration::from_millis(1));
+            let r = runtime::get_by(
+                &self.cfg.runtime_socket,
+                &format!("/v1.44/containers/{}/json", c.id),
+                left,
+            )
+            .map_err(|e| Answer::runtime(&e))?;
+            if r.status == 404 {
+                continue;
+            }
+            if r.status != 200 {
+                return Err(Answer::deny(
+                    502,
+                    "runtime.unavailable",
+                    &format!("inspect of {}: status {}", c.name, r.status),
+                ));
+            }
+            let v: Value = serde_json::from_slice(&r.body)
+                .map_err(|e| Answer::deny(502, "runtime.unavailable", &e.to_string()))?;
+            if let Some(d) = v["Config"]["Image"].as_str().and_then(digest) {
+                running.insert(role.as_str().to_string(), d);
+            }
+        }
+        Ok(policy::state::ManifestFacts {
+            start: env!("CARGO_PKG_VERSION").to_string(),
+            choices: choices
+                .iter()
+                .map(|r| policy::state::ChoiceFacts {
+                    set: r.set.clone(),
+                    serial: r.serial,
+                    kernel: r.versions.get("kernel").cloned(),
+                    postgres_major: r
+                        .versions
+                        .get("db")
+                        .and_then(|v| policy::state::postgres_major(v)),
+                    kernel_digest: r.images.get("kernel").and_then(|i| digest(i)),
+                    db_digest: r.images.get("db").and_then(|i| digest(i)),
+                })
+                .collect(),
+            running,
+        })
+    }
+
     fn policy_call(&self, head: &Head, body: &[u8], data: Option<ViewData>) -> Answer {
         let probe = match self.probe() {
             Ok(p) => p,
@@ -1182,14 +1308,27 @@ impl Proxy {
             subnets,
             created,
         } = data;
-        let state = {
+        let (mut state, choices) = {
             let inner = self.lock();
             let state = self.state(&inner, probe, Some((&view, &subnets)));
             for c in &mut view.containers {
                 c.logs_taken = inner.logs_taken.contains(&c.id);
             }
-            state
+            let choices: Vec<crate::store::ReleaseDoc> = std::iter::once(&inner.latch.release)
+                .chain(inner.latch.previous_release.iter())
+                .filter(|r| !r.set.is_empty())
+                .cloned()
+                .collect();
+            (state, choices)
         };
+        // The manifest of a backup is checked against the choice and the images that run;
+        // they are read here, under the gate, only for this call.
+        if head.method == "PUT" && self.is_manifest_target(head, &view) {
+            match self.manifest_facts(&state, &view, &choices) {
+                Ok(f) => state.manifest_facts = Some(f),
+                Err(a) => return a,
+            }
+        }
         let out = volume_name(&state.prefix(), &VolumeKind::BasisOut);
         view.out_file_ready =
             state.features.cli_out && view.volume(&out).is_some_and(|v| state.owns(&v.labels));
@@ -2341,3 +2480,6 @@ fn percent(name: &str) -> String {
         })
         .collect()
 }
+
+/// The decision on a release choice needs the runtime's listing (outside the state lock).
+struct NeedsView;

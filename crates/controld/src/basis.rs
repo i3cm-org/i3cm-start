@@ -6,7 +6,7 @@
 //! chosen release. Where the mirror and the proxy disagree, the proxy refuses the request
 //! (`template.mismatch`, `label.spec`), never the other way round.
 
-use crate::state::{StartYaml, BACKEND, SOLO};
+use crate::state::{StartYaml, BACKEND, SINGLE};
 use policy::commands::DbCommand;
 use policy::names::{Deployment, InstanceName};
 use policy::state::{Features, Mode, ProxyState, RuntimeKind};
@@ -78,7 +78,7 @@ impl Inputs {
     pub fn mirror(&self) -> ProxyState {
         let mode = match self.mode.as_str() {
             BACKEND => Mode::Backend,
-            _ => Mode::Solo,
+            _ => Mode::Single,
         };
         ProxyState {
             instance: InstanceName::new(&self.instance)
@@ -115,6 +115,7 @@ impl Inputs {
             },
             now: 0,
             highest_time: 0,
+            manifest_facts: None,
         }
     }
 
@@ -248,7 +249,7 @@ impl BaseSet<'_> {
                 );
                 f.env = kernel_env(self.inputs, self.password, &self.yaml.time_zone);
                 // The kernel publishes the port only when it serves the UI itself.
-                f.publish = self.inputs.kernel_serves_ui() && self.inputs.mode == SOLO;
+                f.publish = self.inputs.kernel_serves_ui() && self.inputs.mode == SINGLE;
                 f
             }
             Member::Ui => {
@@ -257,7 +258,7 @@ impl BaseSet<'_> {
                     self.images.ui.as_deref().unwrap_or(""),
                     class(&self.yaml.limits.ui),
                 );
-                f.publish = self.inputs.mode == SOLO || self.inputs.behind_proxy;
+                f.publish = self.inputs.mode == SINGLE || self.inputs.behind_proxy;
                 f
             }
         }
@@ -330,7 +331,7 @@ mod tests {
 
     fn yaml() -> StartYaml {
         let a: StartArgs = serde_json::from_value(serde_json::json!({
-            "format": 1, "mode": "solo", "development": true, "tenant": "dev", "login": "admin",
+            "format": 1, "mode": "single", "development": true, "tenant": "dev", "login": "admin",
             "port": 8090, "publicName": null, "operator": null, "behindProxy": false,
             "httpPort": 80, "httpsPort": 443, "tlsCert": false, "instance": "i3cm",
             "avoidSubnets": [], "restore": null

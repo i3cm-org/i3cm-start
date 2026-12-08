@@ -31,7 +31,7 @@ fn a_command_socket_that_cannot_be_bound_ends_the_controller() {
 fn changed_arguments_halt_and_the_controller_ends_with_exit_4() {
     let f = Fakes::new("differ");
     ready(&f);
-    let mut a = start_args(Some("solo"));
+    let mut a = start_args(Some("single"));
     a["port"] = 9000.into();
     f.write_args(a);
     let e = run(&f).unwrap_err();
@@ -73,7 +73,7 @@ fn changed_arguments_halt_and_the_controller_ends_with_exit_4() {
     }
     shared.ctl.lock().unwrap().release_lock();
     // --avoid-subnet does not count, and a start without a profile continues.
-    let mut a = start_args(Some("solo"));
+    let mut a = start_args(Some("single"));
     a["avoidSubnets"] = serde_json::json!(["10.10.0.0/16"]);
     f.write_args(a);
     ready(&f);

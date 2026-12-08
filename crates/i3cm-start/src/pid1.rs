@@ -261,6 +261,17 @@ pub fn limit_self() -> Result<(), Halt> {
     sys::restrict_capabilities(sys::SETID_CAPS).map_err(|e| fail("restrict its capabilities", e))
 }
 
+/// The last line when the container ends: the containers of the instance are not stopped
+/// (replacing `i3cm-start` must not take kernel and database down); they run on without
+/// supervision until the next start takes them up again by label and hash.
+pub fn unsupervised() -> String {
+    "notice start.unsupervised the containers of the instance keep running without \
+     supervision: no proxy, no reconcile, no restart of a container that falls; next: to \
+     stop the instance in order, run stop-all before you stop i3cm-start; the next start of \
+     i3cm-start takes the running containers up again"
+        .into()
+}
+
 /// Stays as PID 1 without starting anything, repeating `h` every ten minutes, until
 /// `SIGTERM`. Ending would make `--restart always` loop.
 pub fn halt_forever(h: Halt) -> ! {
@@ -432,6 +443,7 @@ impl State {
                 }
                 if let Some(s) = self.sup.as_mut() {
                     s.shutdown(&[("controld", CONTROLLER_GRACE), ("proxyd", PROXY_GRACE)]);
+                    say(&unsupervised());
                 }
                 std::process::exit(0);
             }
@@ -536,6 +548,13 @@ pub fn run(start: StartArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_line_says_the_instance_runs_unsupervised() {
+        let l = unsupervised();
+        assert!(l.starts_with("notice start.unsupervised "));
+        assert!(l.contains("stop-all"));
+    }
 
     #[test]
     fn a_start_with_restore_halts_while_restore_is_not_built() {

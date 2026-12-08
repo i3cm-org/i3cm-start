@@ -49,7 +49,7 @@ fn status_check_catalog_and_list_certs_read_only() {
     let before = f.w().changes().len();
     let a = run(&s, "status", &[], &[("--resources", "")]);
     assert_eq!(a.code, 0, "{a:?}");
-    assert_eq!(a.data["mode"], "solo");
+    assert_eq!(a.data["mode"], "single");
     assert_eq!(a.data["ready"], true);
     assert_eq!(a.data["stage"], "S10");
     assert_eq!(a.data["release"], "2026.12");

@@ -37,7 +37,7 @@ fn exit_codes_and_json() {
     // Missing --confirm: 8, before anything else.
     for args in [
         &["restore", "P-backup-1", "--json"][..],
-        &["mode", "solo", "--json"],
+        &["mode", "single", "--json"],
         &["upgrade", "2026.12", "--json"],
         &["reset-state", "--json"],
     ] {

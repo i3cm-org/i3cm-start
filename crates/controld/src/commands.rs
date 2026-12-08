@@ -125,7 +125,7 @@ fn handover_keys(command: &str) -> &'static [&'static str] {
     match command {
         "add-cert" => &["rootFile"],
         "dev-install" => &["packageFile", "sha256"],
-        "reset-state" => &["id", "abort", "fresh"],
+        "reset-state" => &["id", "abort", "fresh", "renew"],
         "trust-reset" => &["previous", "exit", "error"],
         _ => &[],
     }
@@ -743,6 +743,29 @@ impl Shared {
                         items.push(json!({"id": e.code(), "state": "missing", "next": e.next()}));
                     }
                 }
+                // Containers without root: the same function as S0.
+                items.push(match proxy.info() {
+                    Ok(info) => match policy::host::runtime_root(&info) {
+                        policy::host::RuntimeRoot::Rootless if p.podman => {
+                            json!({"id": "runtime.rootless", "state": "ok", "next": ""})
+                        }
+                        policy::host::RuntimeRoot::Rootless => json!({
+                            "id": "runtime.rootless", "state": "notice",
+                            "code": policy::host::NO_SIGNATURE_CHECK,
+                            "next": policy::host::no_signature_check_text()}),
+                        policy::host::RuntimeRoot::Root => {
+                            missing = true;
+                            json!({"id": policy::host::ROOT_SOCKET, "state": "missing",
+                                "detail": policy::host::root_socket_detail(p.podman),
+                                "next": policy::host::root_socket_next()})
+                        }
+                    },
+                    Err(e) => {
+                        missing = true;
+                        json!({"id": "runtime.rootless", "state": "open",
+                            "next": format!("/info gave no answer ({})", e.detail())})
+                    }
+                });
             }
             Err(e) => {
                 missing = true;
@@ -1621,7 +1644,10 @@ fn reset_state(c: &mut Ctl, req: &CommandRequest, shared: &Shared) -> Result<Ans
             };
             // The holder of the lock hands over `fresh`: any other count comes from a call
             // that died.
+            // `renew`: the same call waits at the gate; the ten minutes begin anew, and the
+            // count of calls stays.
             let (since, takers) = match &resting {
+                Some((i, _, n)) if *i == id && req.handed("renew").is_some() => (now, *n),
                 Some((i, since, n)) if *i == id && req.handed("fresh").is_none() => (*since, n + 1),
                 Some((i, since, _)) if *i == id => (*since, 1),
                 _ => (now, 1),

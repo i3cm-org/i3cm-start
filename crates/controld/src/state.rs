@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-/// The profile value in state files. The command line says `up single`; the state files keep
-/// the value `solo` until the name of the profile is decided.
-pub const SOLO: &str = "solo";
+/// The profile value in state files and on the command line (`up single`).
+pub const SINGLE: &str = "single";
 /// The other profile.
 pub const BACKEND: &str = "backend";
 
@@ -19,7 +18,7 @@ pub const BACKEND: &str = "backend";
 pub struct StartArgs {
     /// Always 1.
     pub format: u32,
-    /// `solo`, `backend`, or `null` (continue in the saved profile).
+    /// `single`, `backend`, or `null` (continue in the saved profile).
     pub mode: Option<String>,
     /// `--development`.
     pub development: bool,
@@ -61,10 +60,24 @@ impl StartArgs {
         };
         let a: StartArgs = parse_json(path, &bytes)?;
         match a.mode.as_deref() {
-            None | Some(SOLO) | Some(BACKEND) => Ok(a),
-            Some(m) => Err(unknown_format(path, format!("unknown mode {m:?}"))),
+            None | Some(SINGLE) | Some(BACKEND) => Ok(a),
+            Some(m) => Err(invalid_mode(path, m)),
         }
     }
+}
+
+/// A profile this build does not know, such as `solo` from an older build: the state is read
+/// strictly and not migrated.
+fn invalid_mode(path: &Path, mode: &str) -> Stop {
+    Stop::halt(
+        "state.invalid",
+        format!(
+            "{}: unknown profile {mode:?}; the profiles are \"single\" and \"backend\"",
+            path.display()
+        ),
+        "this state is not taken over: set the instance up anew (remove its containers and \
+         volumes with your runtime, then start with `up single …` or `up backend …`)",
+    )
 }
 
 /// Size classes of the base set.
@@ -89,7 +102,7 @@ pub struct StartYaml {
     pub format: u32,
     /// Instance name.
     pub instance: String,
-    /// Profile: `solo` or `backend`.
+    /// Profile: `single` or `backend`.
     pub mode: String,
     /// Development instance.
     pub development: bool,
@@ -171,7 +184,7 @@ const KEYS: [&str; 21] = [
 /// `listen` and `tls` as the switches set them.
 pub fn listen_tls(mode: &str, behind_proxy: bool, tls_cert: bool) -> (&'static str, &'static str) {
     match (mode, behind_proxy, tls_cert) {
-        (SOLO, _, _) => ("loopback", "none"),
+        (SINGLE, _, _) => ("loopback", "none"),
         (_, true, _) => ("loopback", "external"),
         (_, false, true) => ("public", "cert"),
         _ => ("public", "acme"),
@@ -253,8 +266,8 @@ impl StartYaml {
         }
         let y: StartYaml =
             serde_json::from_value(Value::Object(map)).map_err(|e| unknown_format(path, e))?;
-        if y.mode != SOLO && y.mode != BACKEND {
-            return Err(unknown_format(path, format!("unknown mode {:?}", y.mode)));
+        if y.mode != SINGLE && y.mode != BACKEND {
+            return Err(invalid_mode(path, &y.mode));
         }
         Ok(y)
     }
@@ -599,7 +612,7 @@ mod tests {
     fn start_yaml_round_trip_and_compare() {
         let d = crate::testutil::temp_dir("yaml");
         let p = d.join("start.yaml");
-        let a = args(Some(SOLO));
+        let a = args(Some(SINGLE));
         let y = StartYaml::from_args(&a).unwrap();
         y.write(&p).unwrap();
         let back = StartYaml::read(&p).unwrap().unwrap();
@@ -630,6 +643,15 @@ mod tests {
             StartYaml::read(&p).unwrap_err().code(),
             "state.unknown_format"
         );
+        // A profile written by an older build (`solo`) is not migrated.
+        std::fs::write(
+            &p,
+            String::from_utf8(y.render())
+                .unwrap()
+                .replace("mode: \"single\"", "mode: \"solo\""),
+        )
+        .unwrap();
+        assert_eq!(StartYaml::read(&p).unwrap_err().code(), "state.invalid");
         // `listen` that does not follow from the switches.
         let mut bad = y.clone();
         bad.listen = "public".into();
