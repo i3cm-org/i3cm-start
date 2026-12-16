@@ -593,8 +593,9 @@ impl Shared {
             .map(|d| {
                 let mut v: Vec<String> = d
                     .filter_map(|e| e.ok())
+                    // Hidden files (partly written ones) by their own name, not by the path.
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
                     .map(|e| e.path().display().to_string())
-                    .filter(|p| !p.contains("/."))
                     .collect();
                 v.sort();
                 v

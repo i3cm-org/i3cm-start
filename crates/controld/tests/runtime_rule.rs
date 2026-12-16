@@ -117,7 +117,10 @@ fn docker_rootless_starts_with_one_notice() {
         .filter(|l| l.contains("runtime.no_signature_check"))
         .collect();
     assert_eq!(notices.len(), 1, "{lines:#?}");
-    assert!(notices[0].starts_with("notice"), "{lines:#?}");
+    assert!(
+        notices[0].starts_with("i3cm-start: notice runtime.no_signature_check "),
+        "{lines:#?}"
+    );
     assert!(
         !lines.iter().any(|l| l.contains("root_socket")),
         "{lines:#?}"

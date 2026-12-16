@@ -66,7 +66,7 @@ fn admin_retrying(
     path: &str,
     body: &[u8],
     before: &dyn Fn() -> Option<Answer>,
-) -> Result<Result<(u16, Value), String>, Answer> {
+) -> Result<Result<(u16, Value), String>, Box<Answer>> {
     let started = std::time::Instant::now();
     let mut said: Option<std::time::Instant> = None;
     loop {
@@ -85,7 +85,7 @@ fn admin_retrying(
         }
         host.retry_pause();
         if let Some(a) = before() {
-            return Err(a);
+            return Err(Box::new(a));
         }
     }
 }
@@ -264,7 +264,7 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     };
     let r2 = match admin_retrying(host, "/admin/reset-state", &body, &renew) {
         Ok(r) => r,
-        Err(a) => return a,
+        Err(a) => return *a,
     };
     match r2 {
         Ok((200, _)) => {}
@@ -340,7 +340,7 @@ fn reset_state(host: &dyn Host, req: &CommandRequest) -> Answer {
     // R6: the proxy checks data volumes and containers again and ends the window.
     let r6 = match admin_retrying(host, "/admin/reset-done", &body, &|| None) {
         Ok(r) => r,
-        Err(a) => return a,
+        Err(a) => return *a,
     };
     match r6 {
         // The proxy names the reset it holds afterwards: none, or the window is not over.
@@ -421,7 +421,7 @@ fn reset_abort(host: &dyn Host, req: &CommandRequest, begun: Option<String>) -> 
     let body = serde_json::to_vec(&json!({ "id": id })).expect("JSON");
     let a3 = match admin_retrying(host, "/admin/reset-abort", &body, &|| None) {
         Ok(r) => r,
-        Err(a) => return a,
+        Err(a) => return *a,
     };
     match a3 {
         Ok((200, _)) => {}

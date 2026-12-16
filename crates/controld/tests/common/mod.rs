@@ -1097,8 +1097,11 @@ impl std::io::Write for NoLog {
 static N: AtomicU32 = AtomicU32::new(0);
 
 pub fn temp_dir(tag: &str) -> PathBuf {
+    // Kept short: the sockets below it must stay within the 108 bytes of a socket path,
+    // also under a long TMPDIR. Process id and counter keep the name unique.
+    let tag: String = tag.chars().take(12).collect();
     let d = std::env::temp_dir().join(format!(
-        "controld-it-{tag}-{}-{}",
+        "cit-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));

@@ -136,7 +136,7 @@ With `--instance <name>` the container is `i3cm-start-<name>` and the volume
 
 With a later release one line will do the same:
 `podman run --rm -it -v $XDG_RUNTIME_DIR/podman/podman.sock:/run/podman.sock ghcr.io/i3cm-org/i3cm-start:<version> up single`
-(Docker: `/var/run/docker.sock:/run/docker.sock`). That run will be a starter: it creates
+(rootless Docker: `$XDG_RUNTIME_DIR/docker.sock:/run/docker.sock`). That run will be a starter: it creates
 the state volume and the lasting container shown above, hardened and with
 `--restart always`, hands over to it, reads its output until the line `ready` and ends. The lasting container
 stays, with autostart; the first line the starter prints says what stays behind and how to
@@ -186,8 +186,8 @@ is its operator. The web entrance (reverse proxy) runs in every instance; on a s
 without TLS and bound to `127.0.0.1`. That is *planned*: today the entrance exists only in a
 backend, and on a single seat the UI container publishes the port. The single-seat profile is
 called `single` everywhere: in the command, the messages and the stored state. There is no
-alias; `up solo` and the forms without `up` are wrong calls (`call.invalid`). *Working
-assumption, open:* both profiles require the same of the host (see the runtime notes above).
+alias; `up solo` and the forms without `up` are wrong calls (`call.invalid`). Both profiles
+require the same of the host: a runtime without root (see the runtime notes above).
 
 | Profile and switch | Meaning | Default |
 |---|---|---|

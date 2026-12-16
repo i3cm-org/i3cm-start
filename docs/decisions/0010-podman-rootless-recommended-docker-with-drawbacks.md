@@ -1,8 +1,8 @@
-# 0010 — Podman rootless is recommended; Docker works with stated drawbacks
+# 0010 — Podman rootless is recommended; Docker only rootless, with stated drawbacks
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-06
-- Updated: 2026-12-07 (containers without root in every profile; built)
+- Updated: 2026-12-07 (containers without root in every profile; built; Docker Desktop still open)
 
 ## Context
 

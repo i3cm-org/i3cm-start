@@ -19,7 +19,7 @@ start, and how to check the image before you do, is in the [README](../../README
 |---|---|
 | profile `single` with `--development` (reachable on `127.0.0.1` only, without TLS) | built |
 | profile `single` without `--development` | *planned*: needs a kernel that serves a single seat without TLS (`start.no_solo_http`) |
-| profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable`. *Working assumption, open:* the host has to meet the same floor as a single seat |
+| profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable`. The host has to meet the same floor as a single seat: a runtime without root |
 | the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself. The one line will leave the lasting container behind, with autostart, and `--replace` will name the new image by digest |
 | `--restore <volume>`, `restore` | *planned*. A start with `--restore` halts with `start.restore_unavailable` and creates nothing; start without it for an empty instance |
 | commands `status`, `check`, `catalog`, `invite`, `stop-all`, `start-all`, `repair`, `backup`, `reset-state`, `trust-reset`, `add-cert`, `confirm-cert`, `list-certs`, `remove-cert`, `dev-install` | built |

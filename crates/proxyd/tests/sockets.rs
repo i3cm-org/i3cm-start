@@ -1103,7 +1103,9 @@ fn the_wait_for_the_gate_ends_in_reset_busy_for_each_writer() {
         // gets the gate or after gate_refuse_max, not when the holders reach 0.
         let (s, v) = send(&sock, "POST", "/v1.44/containers/abc/stop", b"");
         assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
-        let left = (gave_up + refuse_max + Duration::from_millis(300))
+        // The refusal begins when the writer gives up (after gate_wait) and lasts
+        // gate_refuse_max; wait past both with room to spare.
+        let left = (gave_up + Duration::from_millis(300) + refuse_max + Duration::from_millis(500))
             .saturating_duration_since(Instant::now());
         std::thread::sleep(left);
     }
