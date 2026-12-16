@@ -213,7 +213,8 @@ mod tests {
     const ID: &str = "abcdef12abcdef12abcdef12abcdef12";
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("i3cm-reset-{tag}-{}", std::process::id()));
+        let d =
+            std::path::Path::new("/tmp").join(format!("i3cm-reset-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("ctl")).unwrap();
         d

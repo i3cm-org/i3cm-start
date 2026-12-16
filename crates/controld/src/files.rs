@@ -183,7 +183,8 @@ mod tests {
 
     #[test]
     fn only_regular_files_are_read_and_never_a_fifo() {
-        let dir = std::env::temp_dir().join(format!("controld-regular-{}", std::process::id()));
+        let dir =
+            std::path::Path::new("/tmp").join(format!("controld-regular-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a"), b"abc").unwrap();

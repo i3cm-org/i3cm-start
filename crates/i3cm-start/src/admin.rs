@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn stdin_is_copied_with_a_limit() {
-        let dir = std::env::temp_dir().join(format!("i3cm-admin-{}", sys::pid()));
+        let dir = std::path::Path::new("/tmp").join(format!("i3cm-admin-{}", sys::pid()));
         let _ = std::fs::remove_dir_all(&dir);
         let sha = copy_limited(&mut &b"abc"[..], &dir, "a.json", 10).unwrap();
         assert_eq!(

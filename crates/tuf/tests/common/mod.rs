@@ -224,7 +224,7 @@ pub fn codes(o: &tuf::Outcome) -> Vec<&'static str> {
 }
 
 pub fn temp_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
+    let d = std::path::Path::new("/tmp").join(format!(
         "tuf-test-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()

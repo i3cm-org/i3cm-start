@@ -417,7 +417,8 @@ mod tests {
 
     #[test]
     fn an_answer_that_trickles_ends_at_the_deadline() {
-        let dir = std::env::temp_dir().join(format!("controld-slow-{}", std::process::id()));
+        let dir =
+            std::path::Path::new("/tmp").join(format!("controld-slow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("s");
@@ -447,7 +448,8 @@ mod tests {
 
     #[test]
     fn round_trip_over_a_unix_socket() {
-        let dir = std::env::temp_dir().join(format!("controld-http-{}", std::process::id()));
+        let dir =
+            std::path::Path::new("/tmp").join(format!("controld-http-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("s");

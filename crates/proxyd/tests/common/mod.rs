@@ -295,10 +295,11 @@ pub fn fake_runtime(dir: &Path, handler: Option<Handler>) -> FakeRuntime {
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh temporary directory (0700) under the system temp directory.
+/// A fresh temporary directory (0700) below /tmp (not TMPDIR: socket paths must stay short).
 pub fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let d = std::env::temp_dir().join(format!("proxyd-test-{}-{tag}-{n}", std::process::id()));
+    let d =
+        std::path::Path::new("/tmp").join(format!("proxyd-test-{}-{tag}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
