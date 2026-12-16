@@ -158,6 +158,16 @@ pub fn check_launch(s: &LaunchState, method: &str, target: &str, body: &[u8]) ->
 }
 
 fn launch_call(s: &LaunchState, method: &str, target: &str, body: &[u8]) -> Check {
+    // The one call of the libpod API in the list: the distribution of a Podman in rootful
+    // mode (is it a podman machine?), exactly this form, without query and body. Every other
+    // path below `/libpod/` stays closed (`path.libpod` below).
+    if method == "GET" && target == crate::host::LIBPOD_INFO {
+        return if body.is_empty() {
+            Ok(())
+        } else {
+            deny("launch.body", "no body allowed here")
+        };
+    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
@@ -373,6 +383,8 @@ mod tests {
         let mut s = state();
         assert!(allow(&s, "GET", "/v1.44/version", b""));
         assert!(allow(&s, "GET", "/v1.44/info", b""));
+        // Only this form of the libpod API: the distribution of Podman in rootful mode.
+        assert!(allow(&s, "GET", "/v1.44/libpod/info", b""));
         assert!(allow(
             &s,
             "GET",
@@ -491,7 +503,17 @@ mod tests {
             ),
             ("POST", format!("/v1.44/containers/{OWN}/start"), b""),
             ("POST", "/v1.44/containers/2222/start".into(), b""),
-            ("GET", "/v1.44/libpod/info".into(), b""),
+            ("GET", "/v1.44/libpod/info".into(), b"{}"),
+            ("GET", "/v1.44/libpod/info?x=1".into(), b""),
+            ("GET", "/v1.44/libpod/info?".into(), b""),
+            ("GET", "/libpod/info".into(), b""),
+            ("GET", "/v1.43/libpod/info".into(), b""),
+            ("GET", "/v5.0.0/libpod/info".into(), b""),
+            ("GET", "/v1.44/libpod/info/".into(), b""),
+            ("GET", "/v1.44/libpod/version".into(), b""),
+            ("GET", "/v1.44/libpod/containers/json".into(), b""),
+            ("GET", "/v1.44/LIBPOD/info".into(), b""),
+            ("POST", "/v1.44/libpod/info".into(), b""),
             ("GET", "/v1.43/version".into(), b""),
             ("POST", format!("/v1.44/containers/{FOUND}/exec"), b""),
             ("GET", "/v1.44/version".into(), b"{}"),

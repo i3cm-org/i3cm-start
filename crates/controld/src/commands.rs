@@ -744,29 +744,40 @@ impl Shared {
                         items.push(json!({"id": e.code(), "state": "missing", "next": e.next()}));
                     }
                 }
-                // Containers without root: the same function as S0.
-                items.push(match proxy.info() {
-                    Ok(info) => match policy::host::runtime_root(&info) {
-                        policy::host::RuntimeRoot::Rootless if p.podman => {
-                            json!({"id": "runtime.rootless", "state": "ok", "next": ""})
-                        }
-                        policy::host::RuntimeRoot::Rootless => json!({
+                // Containers without root, or root only in a VM: the same function as S0.
+                use policy::host::{self, RuntimeClass, Vm};
+                match proxy.runtime_class(p.podman) {
+                    Ok(RuntimeClass::Rootless) if p.podman => {
+                        items.push(json!({"id": "runtime.rootless", "state": "ok", "next": ""}))
+                    }
+                    Ok(RuntimeClass::Rootless) => items.push(json!({
+                        "id": "runtime.rootless", "state": "notice",
+                        "code": host::NO_SIGNATURE_CHECK,
+                        "next": host::no_signature_check_text()})),
+                    Ok(RuntimeClass::RootInVm(vm)) => {
+                        items.push(json!({
                             "id": "runtime.rootless", "state": "notice",
-                            "code": policy::host::NO_SIGNATURE_CHECK,
-                            "next": policy::host::no_signature_check_text()}),
-                        policy::host::RuntimeRoot::Root => {
-                            missing = true;
-                            json!({"id": policy::host::ROOT_SOCKET, "state": "missing",
-                                "detail": policy::host::root_socket_detail(p.podman),
-                                "next": policy::host::root_socket_next()})
+                            "code": host::ROOT_IN_VM,
+                            "next": host::root_in_vm_text(vm)}));
+                        if vm == Vm::DockerDesktop {
+                            items.push(json!({
+                                "id": host::NO_SIGNATURE_CHECK, "state": "notice",
+                                "code": host::NO_SIGNATURE_CHECK,
+                                "next": host::no_signature_check_text()}));
                         }
-                    },
+                    }
+                    Ok(RuntimeClass::Root(why)) => {
+                        missing = true;
+                        items.push(json!({"id": host::ROOT_SOCKET, "state": "missing",
+                            "detail": host::root_socket_detail(&why),
+                            "next": host::root_socket_next(&why)}));
+                    }
                     Err(e) => {
                         missing = true;
-                        json!({"id": "runtime.rootless", "state": "open",
-                            "next": format!("/info gave no answer ({})", e.detail())})
+                        items.push(json!({"id": "runtime.rootless", "state": "open",
+                            "next": format!("/info gave no answer ({})", e.detail())}));
                     }
-                });
+                }
             }
             Err(e) => {
                 missing = true;

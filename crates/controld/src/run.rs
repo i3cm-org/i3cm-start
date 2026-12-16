@@ -857,29 +857,41 @@ impl Ctl {
         self.write_log()
     }
 
-    /// The runtime must run without root (compatible `/info`, `name=rootless`). Docker
-    /// rootless starts with a notice: it checks no signatures itself.
+    /// The runtime must run without root, or with root only inside the VM of Docker Desktop
+    /// or of a podman machine (`policy::host::runtime_class`). The notices (root in a VM;
+    /// Docker checks no signatures) appear once per process.
     fn check_rootless(&mut self, probe: &Probe) -> Result<(), Stop> {
-        let info = self.proxy.info().map_err(|e| {
+        use policy::host::{self, RuntimeClass};
+        let class = self.proxy.runtime_class(probe.podman).map_err(|e| {
             Stop::waiting(
                 "runtime.unreachable",
                 e.detail().to_string(),
                 "check that the container runtime runs and its socket is mounted",
             )
         })?;
-        if policy::host::runtime_root(&info) == policy::host::RuntimeRoot::Root {
-            return Err(Stop::waiting(
-                policy::host::ROOT_SOCKET,
-                policy::host::root_socket_detail(probe.podman),
-                policy::host::root_socket_next(),
-            ));
-        }
-        if !probe.podman && !self.runtime_noticed {
+        let vm = match class {
+            RuntimeClass::Root(why) => {
+                return Err(Stop::waiting(
+                    host::ROOT_SOCKET,
+                    host::root_socket_detail(&why),
+                    host::root_socket_next(&why),
+                ))
+            }
+            RuntimeClass::RootInVm(vm) => Some(vm),
+            RuntimeClass::Rootless => None,
+        };
+        if !self.runtime_noticed {
             self.runtime_noticed = true;
-            self.cfg.out.notice(
-                policy::host::NO_SIGNATURE_CHECK,
-                &policy::host::no_signature_check_text(),
-            );
+            if let Some(vm) = vm {
+                self.cfg
+                    .out
+                    .notice(host::ROOT_IN_VM, &host::root_in_vm_text(vm));
+            }
+            if !probe.podman {
+                self.cfg
+                    .out
+                    .notice(host::NO_SIGNATURE_CHECK, &host::no_signature_check_text());
+            }
         }
         Ok(())
     }

@@ -6,14 +6,20 @@ Start i3cm with Podman:
 podman run --rm -it -v $XDG_RUNTIME_DIR/podman/podman.sock:/run/podman.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
 ```
 
-With rootless Docker (Linux only; a Docker with a root daemon, Docker Desktop included, is
-refused):
+With rootless Docker (Linux only):
 
 ```sh
 docker run --rm -it -v $XDG_RUNTIME_DIR/docker.sock:/run/docker.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
 ```
 
-> **Status:** pre-release. The image is not published yet, and these two short commands are
+With Docker Desktop (macOS and Windows; on Linux mount `~/.docker/desktop/docker.sock` instead;
+not tested yet). A Docker with a root daemon directly on a Linux computer is refused:
+
+```sh
+docker run --rm -it -v /var/run/docker.sock:/run/docker.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
+```
+
+> **Status:** pre-release. The image is not published yet, and these short commands are
 > not yet available: they come with a later release. Today an instance is started with the
 > long form in the [README of this repository](../README.md#quickstart), with
 > `--development` (a development instance, for trying, not for real data). Prompt 2 does

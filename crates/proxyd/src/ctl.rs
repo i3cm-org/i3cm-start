@@ -38,6 +38,9 @@ pub const RELEASE_PATH: &str = "/i3cm/release";
 pub const SELF_PATH: &str = "/i3cm/self";
 /// Own operation of the controller: the check of a create of the base set, without effect.
 pub const CHECK_CREATE_PATH: &str = "/i3cm/check-create";
+/// Own operation of the controller: `distribution` and `variant` of a Podman in rootful mode,
+/// read by the proxy from `GET /v1.44/libpod/info` (the libpod API stays closed otherwise).
+pub const RUNTIME_DISTRIBUTION_PATH: &str = "/i3cm/runtime-distribution";
 /// Largest number of persons.
 pub const MAX_PERSONS: usize = 8;
 /// Mount point of the result volume in the proxy's own helper.
@@ -438,6 +441,17 @@ impl Proxy {
                     403,
                     "endpoint.not_allowed",
                     "the own image is read with GET, without query or body",
+                ),
+                Err(e) => Answer::from_http(&e),
+            },
+            RUNTIME_DISTRIBUTION_PATH => match body(head, reader, JSON_LIMIT, false) {
+                Ok(b) if b.is_empty() && head.method == "GET" && !head.target.contains('?') => {
+                    self.runtime_distribution()
+                }
+                Ok(_) => Answer::deny(
+                    403,
+                    "endpoint.not_allowed",
+                    "the distribution is read with GET, without query or body",
                 ),
                 Err(e) => Answer::from_http(&e),
             },

@@ -57,29 +57,58 @@ The line formats and the JSON form of answers are in
 |---|---|
 | Podman, rootless | recommended. The socket belongs to your user; the instance can do what your user can do. Minimum version 5.0 (checked at start) |
 | Docker, rootless | works, in both profiles, Linux only. Docker cannot enforce image signatures in the runtime: the start says `notice runtime.no_signature_check`, and `check` lists it |
-| Docker with a root daemon | refused: `waiting runtime.root_socket`, nothing is created. The socket would be equal to root on the machine |
-| Podman in rootful mode (on the machine, or `podman machine --rootful`) | refused, the same way |
-| Docker Desktop | refused, the same way (*working assumption, open*): its daemon runs as root inside its VM, and the VM holds the volumes of the instance and all other containers. The price: on macOS and Windows Docker Desktop alone is not enough; use `podman machine` (on Windows also through Podman Desktop), not tested yet |
+| Docker Desktop (macOS, Windows, Linux) | works, not tested yet. Its daemon runs as root, but only inside the VM of Docker Desktop, not on your computer. The start says `notice runtime.root_in_vm` and `notice runtime.no_signature_check`; `check` lists both. No helper role `tool` |
+| Podman in rootful mode inside a `podman machine` whose machine image says variant `podman-machine-os` | works, not tested yet. The start says `notice runtime.root_in_vm`; rootless stays the recommended mode of the machine. At most the base set and its fillers get a UID block; no deployments and no role `tool` until a test on a real machine shows where the blocks lie |
+| Docker with a root daemon on a Linux computer | refused: `waiting runtime.root_socket`, nothing is created. The socket would be equal to root on the computer |
+| Podman in rootful mode on a Linux computer, in a `podman machine` with an older machine image (no variant `podman-machine-os`), or in your own WSL distribution | refused, the same way. From outside these cases look alike, so the line names every way out |
+| Other runtimes in a VM with a root daemon (Colima, Lima, Rancher Desktop, OrbStack) | refused, the same way: they do not identify themselves as Docker Desktop or a `podman machine`. Without root they start like any rootless runtime (not tested) |
+| An answer of the runtime that is half, contradictory or unreadable | refused, the same way; the line names the field and its value |
 
 The proxy needs Docker API version 1.44 or newer (it creates the kernel with four networks at
 once). Below the minimum, the start waits with `runtime.too_old`. If the socket is not mounted,
 PID 1 waits with `runtime.socket_missing`. It looks for the socket at `/run/i3cm/runtime.sock`,
 `/run/podman.sock` and `/run/docker.sock`.
 
-**How "without root" is recognised:** the compatible `GET /info` of the runtime lists
-`name=rootless` in `SecurityOptions`; rootless Podman (from 5.0 on) and rootless Docker both do. An
-answer without that entry counts as a runtime with root. There is no exception for a runtime
-inside a VM, and the check does not ask whether there is one. The controller checks this at the
-begin of every start (stage 0) and in `check`; the starter of the one-line command will check
-it too (*planned*, with the starter). The line names the next step for every platform, since
-`i3cm-start` sees only the runtime, not your operating system: on Linux Podman rootless or
-Docker rootless; on macOS `podman machine` without `--rootful`; on Windows Podman Desktop or
-`podman machine` without `--rootful`. The last two are not tested yet.
+**How the runtime is recognised.** `i3cm-start` sees only the runtime's socket and what the
+runtime says there about itself, not your operating system. It decides in this order, with one
+function in the controller (stage 0 and `check`) and, *planned*, in the starter of the one-line
+command:
+
+1. **Without root:** the compatible `GET /info` lists `name=rootless` in `SecurityOptions`.
+   Rootless Podman (from 5.0 on) and rootless Docker both do. Nothing else is read.
+2. **Docker Desktop:** the runtime is Docker, and `/info` says exactly `OperatingSystem: "Docker
+   Desktop"`, `Name: "docker-desktop"` and `OSType: "linux"`.
+3. **A `podman machine`:** the runtime is Podman, and `host.distribution` of the libpod info
+   says exactly `distribution: "fedora"` and `variant: "podman-machine-os"`. The controller
+   does not reach the libpod API; the proxy reads this one answer itself and hands on only
+   these two values.
+4. **Anything else** counts as root on the computer: `runtime.root_socket`.
+
+Every value of the runtime in a line is cut to 64 characters, and every character outside
+letters, digits, space and `._()/-` becomes `?`. The label Docker Desktop sets in `/info` holds a
+path with your user name; it is never read into a line, a file or a report. The check relies
+on what the runtime says about itself: it protects your computer from a mistake, not from a
+runtime that lies about itself. There is no switch to accept a refused runtime.
+
+The next step of the refusal names every way out for the kind of runtime it found:
+
+- **Podman:** if this is a `podman machine`, `podman machine set --rootful=false` and restart
+  it (rootless is its default), or recreate it with a current image; if this is Podman in your
+  own WSL distribution or on a Linux computer, Podman rootless under a normal user with that
+  user's socket (`$XDG_RUNTIME_DIR/podman/podman.sock`); or Docker Desktop.
+- **Docker:** on Linux Docker rootless or Podman rootless; Docker Desktop on Linux with its own
+  socket `~/.docker/desktop/docker.sock`; on macOS and Windows Docker Desktop or
+  `podman machine`. Colima, Lima, Rancher Desktop and OrbStack are not recognised and start
+  only without root.
+- **Docker with `OSType: "windows"`:** it runs Windows containers; i3cm needs Linux containers.
+  If this is Docker Desktop, switch it to Linux containers.
+
+macOS and Windows are not tested yet.
 
 A user of its own and a start through systemd are recommended, not required.
 
-macOS and Windows (`podman machine`) and SELinux hosts are not tested yet; the README has the
-notes for them.
+macOS and Windows (`podman machine`, Docker Desktop) and SELinux hosts are not tested yet; the
+README has the notes for them.
 
 ## Restarts
 

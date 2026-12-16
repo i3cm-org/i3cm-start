@@ -1,0 +1,38 @@
+{
+  "source": "rewritten from the public text output of docker info / podman info into the fields of the API; not a capture of the JSON answer",
+  "platform": "Windows with WSL 2, older machine image",
+  "version": {
+    "Version": "5.4.0",
+    "ApiVersion": "1.41",
+    "Components": [
+      {
+        "Name": "Podman Engine",
+        "Version": "5.4.0"
+      }
+    ]
+  },
+  "info": {
+    "ID": "0",
+    "Name": "machine",
+    "OperatingSystem": "fedora",
+    "OSType": "linux",
+    "KernelVersion": "6.6.87.2-microsoft-standard-WSL2",
+    "SecurityOptions": [
+      "name=seccomp,profile=default",
+      "name=selinux"
+    ],
+    "Labels": [],
+    "Rootless": false,
+    "Driver": "overlay"
+  },
+  "libpod_info": {
+    "host": {
+      "distribution": {
+        "distribution": "fedora",
+        "version": "41",
+        "variant": "container"
+      }
+    }
+  },
+  "expect": "root"
+}

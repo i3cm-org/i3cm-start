@@ -1,6 +1,9 @@
-//! Containers without root: the runtime must report itself as rootless in the compatible
-//! `/info`. A Docker daemon as root (also Docker Desktop) and Podman in rootful mode wait with
-//! `runtime.root_socket` before anything is created; Docker rootless starts with a notice.
+//! Containers without root, or root only inside the VM of Docker Desktop or of a podman
+//! machine. Root on the host, and every half, contradictory or unreadable answer, waits with
+//! `runtime.root_socket` before anything is created; Docker rootless and Docker Desktop start
+//! with a notice that Docker checks no signatures; the two runtimes with root in a VM start
+//! with the notice `runtime.root_in_vm`. Judged on recorded answers of real runtimes
+//! (`crates/policy/tests/fixtures/runtime/`).
 
 mod common;
 
@@ -21,6 +24,53 @@ fn podman() -> Value {
         "Components": [{"Name": "Podman Engine", "Version": "5.4.2"}]})
 }
 
+fn recording(name: &str) -> Value {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../policy/tests/fixtures/runtime")
+        .join(name);
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+fn recordings() -> Vec<(String, Value)> {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policy/tests/fixtures/runtime");
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".json"))
+        .map(|n| {
+            let v = recording(&n);
+            (n, v)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn is_podman(version: &Value) -> bool {
+    version["Components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["Name"].as_str() == Some("Podman Engine"))
+}
+
+/// Puts a recording into the fake world; on Docker the fake proxy judges as the real one.
+fn use_recording(f: &Fakes, r: &Value) {
+    let mut w = f.w();
+    w.version = r["version"].clone();
+    w.info = r["info"].clone();
+    w.libpod_info = if r["libpod_info"].is_null() {
+        (404, b"{}".to_vec())
+    } else {
+        (200, serde_json::to_vec(&r["libpod_info"]).unwrap())
+    };
+    if !is_podman(&r["version"]) {
+        w.state.runtime = policy::state::RuntimeKind::Docker;
+        w.state.userns_blocks = false;
+    }
+}
+
 /// The answers of `/info` the rule refuses, with the `/version` that goes with them.
 fn refused() -> Vec<(&'static str, Value, Value)> {
     vec![
@@ -31,50 +81,213 @@ fn refused() -> Vec<(&'static str, Value, Value)> {
         ),
         ("an answer without the entry", docker(), json!({})),
         (
-            "a daemon as root that says it is Docker Desktop",
+            "a daemon as root that says it is Docker Desktop, with another name",
             docker(),
             json!({"SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"],
-                "OperatingSystem": "Docker Desktop", "Name": "docker-desktop"}),
+                "OperatingSystem": "Docker Desktop", "Name": "build-host", "OSType": "linux"}),
         ),
         (
-            "Podman in rootful mode",
+            "Podman in rootful mode on a Linux host",
             podman(),
             json!({"SecurityOptions": ["name=seccomp,profile=default", "name=selinux"]}),
         ),
     ]
 }
 
-fn waits_before_anything(f: &Fakes, what: &str) {
+fn waits_before_anything(f: &Fakes, what: &str, podman: bool) {
     let e = Ctl::new(f.config()).run().unwrap_err();
     assert_eq!(e.code(), "runtime.root_socket", "{what}: {e}");
-    for w in [
-        "Podman rootless",
-        "Docker rootless",
-        "podman machine",
-        "Windows",
-        "not tested yet",
-    ] {
+    let words: &[&str] = if podman {
+        &[
+            "podman machine set --rootful=false",
+            "$XDG_RUNTIME_DIR/podman/podman.sock",
+            "Docker Desktop",
+            "not tested yet",
+        ]
+    } else {
+        &[
+            "Docker rootless",
+            "Podman rootless",
+            "~/.docker/desktop/docker.sock",
+            "podman machine",
+            "not tested yet",
+        ]
+    };
+    for w in words {
         assert!(e.next().contains(w), "{what}: {w} in {}", e.next());
     }
+    assert!(!e.next().contains("6.0"), "{what}");
     assert!(f.w().changes().is_empty(), "{what}: {:?}", f.w().changes());
     assert!(!f.ctl("start.yaml").exists(), "{what}");
+    assert!(
+        !f.lines().iter().any(|l| l.contains("runtime.root_in_vm")),
+        "{what}"
+    );
 }
 
 #[test]
 fn a_runtime_with_root_waits_and_nothing_is_created() {
     for (what, version, info) in refused() {
         let f = Fakes::new("root-socket");
+        let podman = is_podman(&version);
         {
             let mut w = f.w();
             w.version = version;
             w.info = info;
         }
-        waits_before_anything(&f, what);
+        waits_before_anything(&f, what, podman);
     }
 }
 
 #[test]
-fn the_rule_reads_info_through_the_real_proxy() {
+fn every_recording_starts_or_waits_after_its_class() {
+    for (n, r) in recordings() {
+        let f = Fakes::new("recording");
+        use_recording(&f, &r);
+        let podman = is_podman(&r["version"]);
+        match r["expect"].as_str().unwrap() {
+            "root" => waits_before_anything(&f, &n, podman),
+            expect => {
+                let mut c = Ctl::new(f.config());
+                c.run()
+                    .unwrap_or_else(|e| panic!("{n}: {e}\n{:#?}", f.lines()));
+                c.run()
+                    .unwrap_or_else(|e| panic!("{n}: {e}\n{:#?}", f.lines()));
+                let lines = f.lines();
+                let count = |code: &str| lines.iter().filter(|l| l.contains(code)).count();
+                let in_vm: Vec<_> = lines
+                    .iter()
+                    .filter(|l| l.starts_with("i3cm-start: notice runtime.root_in_vm "))
+                    .collect();
+                match expect {
+                    "root-in-vm docker-desktop" => {
+                        assert_eq!(in_vm.len(), 1, "{n}: {lines:#?}");
+                        assert!(in_vm[0].contains("Docker Desktop"), "{n}");
+                        assert_eq!(count("runtime.no_signature_check"), 1, "{n}");
+                    }
+                    "root-in-vm podman-machine" => {
+                        assert_eq!(in_vm.len(), 1, "{n}: {lines:#?}");
+                        assert!(in_vm[0].contains("podman machine"), "{n}");
+                        assert_eq!(count("runtime.no_signature_check"), 0, "{n}");
+                    }
+                    "rootless" => {
+                        assert!(in_vm.is_empty(), "{n}");
+                        assert_eq!(
+                            count("runtime.no_signature_check"),
+                            usize::from(!podman),
+                            "{n}"
+                        );
+                    }
+                    other => panic!("{n}: {other}"),
+                }
+                assert_eq!(count("root_socket"), 0, "{n}");
+                // The distribution is asked only of Podman with root.
+                let asked = f.w().distribution_calls > 0;
+                assert_eq!(asked, podman && expect != "rootless", "{n}");
+                // The label of Docker Desktop (a path with the person's name) is in no output
+                // and in no file of the state.
+                assert!(
+                    !lines.iter().any(|l| l.contains("com.docker.desktop")),
+                    "{n}"
+                );
+                assert!(!grep_dir(&f.dir, "com.docker.desktop"), "{n}");
+            }
+        }
+    }
+}
+
+/// Whether any file below `dir` contains `needle`.
+fn grep_dir(dir: &std::path::Path, needle: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => grep_dir(&p, needle),
+            Ok(t) if t.is_file() => std::fs::read(&p)
+                .map(|b| String::from_utf8_lossy(&b).contains(needle))
+                .unwrap_or(false),
+            _ => false,
+        }
+    })
+}
+
+#[test]
+fn rootless_wins_over_every_recording() {
+    for (n, mut r) in recordings() {
+        r["info"]["SecurityOptions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("name=rootless"));
+        let f = Fakes::new("rootless-wins");
+        use_recording(&f, &r);
+        Ctl::new(f.config())
+            .run()
+            .unwrap_or_else(|e| panic!("{n}: {e}\n{:#?}", f.lines()));
+        assert!(
+            !f.lines().iter().any(|l| l.contains("runtime.root_in_vm")),
+            "{n}"
+        );
+        assert_eq!(f.w().distribution_calls, 0, "{n}");
+    }
+}
+
+#[test]
+fn unreadable_distributions_wait_with_the_ways_out_for_podman() {
+    let r = recording("podman-machine-rootful-macos.json");
+    for (what, answer) in [
+        (
+            "variant as a number",
+            (
+                200,
+                br#"{"host":{"distribution":{"distribution":"fedora","variant":44}}}"#.to_vec(),
+            ),
+        ),
+        ("not JSON", (200, b"fedora".to_vec())),
+        ("no host.distribution", (200, br#"{"host":{}}"#.to_vec())),
+        ("no answer", (500, b"{}".to_vec())),
+    ] {
+        let f = Fakes::new("distribution-unreadable");
+        use_recording(&f, &r);
+        f.w().libpod_info = answer;
+        let e = Ctl::new(f.config()).run().unwrap_err();
+        assert_eq!(e.code(), "runtime.root_socket", "{what}");
+        assert!(e.detail().contains("could not be read"), "{what}: {e}");
+        assert!(
+            e.detail().contains("runtime.distribution_unreadable"),
+            "{what}: {e}"
+        );
+        assert!(
+            e.next().contains("podman machine set --rootful=false"),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn values_of_the_runtime_stay_one_short_clean_line() {
+    let r = recording("docker-desktop-macos.json");
+    for os in [
+        "Docker\nDesktop".to_string(),
+        "x".repeat(300),
+        "\u{1b}[31mDocker Desktop".to_string(),
+    ] {
+        let f = Fakes::new("runtime-values");
+        use_recording(&f, &r);
+        f.w().info["OperatingSystem"] = json!(os);
+        let e = Ctl::new(f.config()).run().unwrap_err();
+        assert_eq!(e.code(), "runtime.root_socket");
+        for t in [e.detail(), e.next()] {
+            assert!(!t.chars().any(|c| c.is_control()), "{t:?}");
+            assert!(!t.contains(&"x".repeat(65)), "{t}");
+            assert!(!t.contains("com.docker.desktop"), "{t}");
+        }
+    }
+}
+
+#[test]
+fn the_rule_reads_through_the_real_proxy() {
     let f = Fakes::with_real_proxy("root-socket-real");
     f.w().info = json!({"SecurityOptions": ["name=seccomp,profile=default"]});
     let e = Ctl::new(f.config()).run().unwrap_err();
@@ -84,16 +297,70 @@ fn the_rule_reads_info_through_the_real_proxy() {
         "{:?}",
         f.w().runtime_requests
     );
-    assert!(!f
+    // Podman with root: the proxy, not the controller, read the distribution, in exactly the
+    // form with the prefix.
+    let libpod: Vec<String> = f
         .w()
         .runtime_requests
         .iter()
-        .any(|(_, t, _)| t.contains("/libpod/")));
+        .filter(|(_, t, _)| t.contains("/libpod/"))
+        .map(|(m, t, _)| format!("{m} {t}"))
+        .collect();
+    assert_eq!(libpod, vec!["GET /v1.44/libpod/info"]);
     // Rootless: the same start goes on.
     f.w().info = json!({"SecurityOptions": ["name=seccomp,profile=default", "name=rootless"]});
     Ctl::new(f.config())
         .run()
         .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+}
+
+#[test]
+fn a_podman_machine_starts_through_the_real_proxy() {
+    let f = Fakes::with_real_proxy("podman-machine-real");
+    let r = recording("podman-machine-rootful-wsl.json");
+    {
+        let mut w = f.w();
+        w.info = r["info"].clone();
+        w.libpod_info = (200, serde_json::to_vec(&r["libpod_info"]).unwrap());
+    }
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let lines = f.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("i3cm-start: notice runtime.root_in_vm ")
+                && l.contains("podman machine"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    assert!(!lines
+        .iter()
+        .any(|l| l.contains("runtime.no_signature_check")));
+    let libpod: Vec<String> = f
+        .w()
+        .runtime_requests
+        .iter()
+        .filter(|(_, t, _)| t.contains("libpod"))
+        .map(|(m, t, _)| format!("{m} {t}"))
+        .collect();
+    assert!(!libpod.is_empty());
+    assert!(
+        libpod.iter().all(|t| t == "GET /v1.44/libpod/info"),
+        "{libpod:?}"
+    );
+    // The controller itself never reaches the libpod API.
+    let p = controld::runtime::Proxy::new(&f.config().paths.proxy_socket());
+    for t in ["/v1.44/libpod/info", "/libpod/info"] {
+        let a = p.call("GET", t, b"").unwrap();
+        assert_eq!(
+            (a.status, a.code().as_deref()),
+            (403, Some("path.libpod")),
+            "{t}"
+        );
+    }
 }
 
 #[test]
@@ -125,10 +392,11 @@ fn docker_rootless_starts_with_one_notice() {
         !lines.iter().any(|l| l.contains("root_socket")),
         "{lines:#?}"
     );
+    assert_eq!(f.w().distribution_calls, 0);
 }
 
 #[test]
-fn check_names_the_runtime_with_root_as_missing() {
+fn check_names_the_class_of_the_runtime() {
     let f = Fakes::new("check-root");
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
@@ -143,10 +411,10 @@ fn check_names_the_runtime_with_root_as_missing() {
             ..Default::default()
         })
     };
+    let items = |a: &controld::ctlsock::Answer| a.data["items"].as_array().unwrap().clone();
     let a = check();
     assert_eq!(a.code, 0, "{a:?}");
-    let items = a.data["items"].as_array().unwrap().clone();
-    assert!(items
+    assert!(items(&a)
         .iter()
         .any(|i| i["id"] == "runtime.rootless" && i["state"] == "ok"));
     f.w().info = json!({"SecurityOptions": ["name=seccomp,profile=default"]});
@@ -156,11 +424,46 @@ fn check_names_the_runtime_with_root_as_missing() {
         (3, Some("check.missing")),
         "{a:?}"
     );
-    assert!(a.data["items"]
-        .as_array()
-        .unwrap()
+    assert!(items(&a)
         .iter()
         .any(|i| i["id"] == "runtime.root_socket" && i["state"] == "missing"));
+    // A podman machine in rootful mode: a notice, the exit as without it.
+    use_recording(&f, &recording("podman-machine-rootful-macos.json"));
+    let a = check();
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(items(&a).iter().any(|i| i["id"] == "runtime.rootless"
+        && i["state"] == "notice"
+        && i["code"] == "runtime.root_in_vm"));
+    assert!(!items(&a)
+        .iter()
+        .any(|i| i["id"] == "runtime.no_signature_check"));
+    // Docker Desktop: two notices; the label appears nowhere.
+    use_recording(&f, &recording("docker-desktop-wsl2.json"));
+    let a = check();
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(items(&a).iter().any(|i| i["id"] == "runtime.rootless"
+        && i["state"] == "notice"
+        && i["code"] == "runtime.root_in_vm"));
+    assert!(items(&a)
+        .iter()
+        .any(|i| i["id"] == "runtime.no_signature_check" && i["state"] == "notice"));
+    assert!(!format!("{a:?}").contains("com.docker.desktop"));
+    // Docker Desktop for Windows containers: missing, with its own sentence.
+    f.w().info["OSType"] = json!("windows");
+    let a = check();
+    assert_eq!(a.code, 3, "{a:?}");
+    let item = items(&a)
+        .into_iter()
+        .find(|i| i["id"] == "runtime.root_socket")
+        .unwrap();
+    assert!(item["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Windows containers"));
+    assert!(item["next"]
+        .as_str()
+        .unwrap()
+        .contains("switch Docker Desktop to Linux containers"));
     // Docker rootless: a notice, not a missing prerequisite.
     {
         let mut w = f.w();
@@ -169,11 +472,7 @@ fn check_names_the_runtime_with_root_as_missing() {
     }
     let a = check();
     assert_eq!(a.code, 0, "{a:?}");
-    assert!(a.data["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|i| i["id"] == "runtime.rootless"
-            && i["state"] == "notice"
-            && i["code"] == "runtime.no_signature_check"));
+    assert!(items(&a).iter().any(|i| i["id"] == "runtime.rootless"
+        && i["state"] == "notice"
+        && i["code"] == "runtime.no_signature_check"));
 }

@@ -320,6 +320,51 @@ impl Proxy {
         self.json_ok("GET", &format!("{API}/info"), &[])
     }
 
+    /// `GET /i3cm/runtime-distribution`: the distribution of a Podman in rootful mode, read by
+    /// the proxy (the controller never calls below `/libpod/`). The outer error is no answer
+    /// at all; the inner one the code of the proxy (or of an answer that is not two strings),
+    /// which the rule counts as root on the host.
+    pub fn runtime_distribution(&self) -> Result<Result<policy::host::Distribution, String>, Stop> {
+        let r = self.call("GET", "/i3cm/runtime-distribution", &[])?;
+        if !r.ok() {
+            return Ok(Err(r
+                .code()
+                .unwrap_or_else(|| format!("http.{}", r.status))));
+        }
+        let v: Value = match serde_json::from_slice(&r.body) {
+            Ok(v) => v,
+            Err(_) => return Ok(Err("runtime.invalid_answer".into())),
+        };
+        match (v["distribution"].as_str(), v["variant"].as_str()) {
+            (Some(d), Some(var)) => Ok(Ok(policy::host::Distribution {
+                distribution: policy::host::cut(d),
+                variant: policy::host::cut(var),
+            })),
+            _ => Ok(Err("runtime.invalid_answer".into())),
+        }
+    }
+
+    /// The class of the runtime after the rule (`policy::host::runtime_class`): reads `/info`
+    /// and, only for Podman without `name=rootless`, the distribution through the proxy. An
+    /// error is no answer from the proxy at all.
+    pub fn runtime_class(&self, podman: bool) -> Result<policy::host::RuntimeClass, Stop> {
+        let info = self.info()?;
+        let mut no_answer = None;
+        let class =
+            policy::host::runtime_class(podman, &info, || match self.runtime_distribution() {
+                Ok(d) => d,
+                Err(e) => {
+                    let detail = e.detail().to_string();
+                    no_answer = Some(e);
+                    Err(detail)
+                }
+            });
+        match no_answer {
+            Some(e) => Err(e),
+            None => Ok(class),
+        }
+    }
+
     /// All containers of the instance (the proxy filters by label).
     pub fn containers(&self) -> Result<Vec<Container>, Stop> {
         let v = self.json_ok("GET", &format!("{API}/containers/json?all=1"), &[])?;

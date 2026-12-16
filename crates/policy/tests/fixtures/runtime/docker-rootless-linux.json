@@ -1,0 +1,30 @@
+{
+  "source": "reconstructed for the common case on a Linux host; to be replaced by a capture of the JSON answer",
+  "platform": "Linux",
+  "version": {
+    "Version": "28.5.1",
+    "ApiVersion": "1.51",
+    "Components": [
+      {
+        "Name": "Engine",
+        "Version": "28.5.1"
+      }
+    ]
+  },
+  "info": {
+    "ID": "0",
+    "Name": "host",
+    "OperatingSystem": "Debian GNU/Linux 13 (trixie)",
+    "OSType": "linux",
+    "KernelVersion": "6.12.48+deb13-amd64",
+    "SecurityOptions": [
+      "name=seccomp,profile=builtin",
+      "name=rootless",
+      "name=cgroupns"
+    ],
+    "Labels": [],
+    "Driver": "overlayfs"
+  },
+  "libpod_info": null,
+  "expect": "rootless"
+}

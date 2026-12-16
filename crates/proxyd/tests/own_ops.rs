@@ -756,3 +756,190 @@ fn versions_of_a_choice_from_an_earlier_build_are_filled_from_the_same_release()
     choose(&r);
     assert!(r.proxy.latch().release.versions.is_empty());
 }
+
+// ------------------------------------------------------------ GET /i3cm/runtime-distribution
+
+fn recording(name: &str) -> Value {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../policy/tests/fixtures/runtime")
+        .join(name);
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+/// A fake runtime that answers `/version` as `version` and `GET /v1.44/libpod/info` with
+/// `libpod`; the path without the prefix answers 404, as on Podman.
+fn distribution_env(tag: &str, version: Value, libpod: (u16, Vec<u8>)) -> Env {
+    let handler: Handler = std::sync::Arc::new(move |r: &Recorded| match r.path() {
+        "/v1.44/version" => Some((200, serde_json::to_vec(&version).unwrap())),
+        "/v1.44/libpod/info" => Some(libpod.clone()),
+        "/libpod/info" => Some((404, b"{}".to_vec())),
+        _ => None,
+    });
+    env_with(tag, Some(handler))
+}
+
+fn libpod_reads(e: &Env) -> Vec<String> {
+    e.runtime
+        .all()
+        .iter()
+        .filter(|r| r.target.contains("libpod"))
+        .map(|r| format!("{} {}", r.method, r.target))
+        .collect()
+}
+
+#[test]
+fn the_distribution_of_a_podman_machine_is_read_once_per_probe() {
+    let f = recording("podman-machine-rootful-macos.json");
+    let e = distribution_env(
+        "distribution",
+        f["version"].clone(),
+        (200, serde_json::to_vec(&f["libpod_info"]).unwrap()),
+    );
+    let mut cfg = e.config(true);
+    cfg.probe_ttl = std::time::Duration::from_millis(400);
+    let r = proxyd::start(cfg).unwrap();
+    let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v,
+        json!({"distribution": "fedora", "variant": "podman-machine-os"})
+    );
+    // Within the life of the probe the runtime is not asked again.
+    assert_eq!(
+        get(&r.controller_socket, "/i3cm/runtime-distribution").0,
+        200
+    );
+    assert_eq!(libpod_reads(&e), vec!["GET /v1.44/libpod/info"]);
+    // After the probe expired, it is.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        get(&r.controller_socket, "/i3cm/runtime-distribution").0,
+        200
+    );
+    assert_eq!(
+        libpod_reads(&e),
+        vec!["GET /v1.44/libpod/info", "GET /v1.44/libpod/info"]
+    );
+    // The libpod API stays closed to the controller, with and without the prefix.
+    for t in ["/v1.44/libpod/info", "/libpod/info"] {
+        let (s, v) = get(&r.controller_socket, t);
+        assert_eq!((s, v["code"].as_str()), (403, Some("path.libpod")), "{t}");
+    }
+    assert_eq!(libpod_reads(&e).len(), 2);
+    // Only GET, without query or body; not at the admin socket.
+    let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution?x=1");
+    assert_eq!((s, v["code"].as_str()), (403, Some("endpoint.not_allowed")));
+    let (s, _) = send(
+        &r.controller_socket,
+        "POST",
+        "/i3cm/runtime-distribution",
+        b"",
+    );
+    assert_eq!(s, 403);
+    assert_ne!(get(&r.admin_socket, "/i3cm/runtime-distribution").0, 200);
+    assert_eq!(libpod_reads(&e).len(), 2);
+}
+
+#[test]
+fn on_docker_the_distribution_is_refused_without_asking_the_runtime() {
+    let f = recording("docker-desktop-macos.json");
+    let e = distribution_env(
+        "distribution-docker",
+        f["version"].clone(),
+        (
+            200,
+            serde_json::to_vec(&recording("podman-machine-rootful-macos.json")["libpod_info"])
+                .unwrap(),
+        ),
+    );
+    let r = e.start();
+    let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution");
+    assert_eq!((s, v["code"].as_str()), (409, Some("runtime.not_podman")));
+    assert!(libpod_reads(&e).is_empty(), "{:?}", libpod_reads(&e));
+}
+
+#[test]
+fn an_unreadable_distribution_is_502_and_not_held() {
+    let podman = recording("podman-machine-rootful-macos.json")["version"].clone();
+    let big = {
+        let mut v = recording("podman-machine-rootful-macos.json")["libpod_info"].clone();
+        v["host"]["padding"] = json!("x".repeat(proxyd::runtime::MAX_BUFFERED + 1));
+        serde_json::to_vec(&v).unwrap()
+    };
+    for (what, answer) in [
+        (
+            "variant as a number",
+            (
+                200,
+                br#"{"host":{"distribution":{"distribution":"fedora","variant":44}}}"#.to_vec(),
+            ),
+        ),
+        (
+            "distribution as null",
+            (
+                200,
+                br#"{"host":{"distribution":{"distribution":null}}}"#.to_vec(),
+            ),
+        ),
+        ("no host.distribution", (200, br#"{"host":{}}"#.to_vec())),
+        ("not JSON", (200, b"fedora".to_vec())),
+        ("no answer", (500, b"{}".to_vec())),
+        ("larger than the limit", (200, big)),
+    ] {
+        let e = distribution_env("distribution-bad", podman.clone(), answer);
+        let r = e.start();
+        for _ in 0..2 {
+            let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution");
+            assert_eq!(
+                (s, v["code"].as_str()),
+                (502, Some("runtime.distribution_unreadable")),
+                "{what}"
+            );
+        }
+        assert_eq!(libpod_reads(&e).len(), 2, "{what}: a failure is not held");
+        assert!(
+            libpod_reads(&e)
+                .iter()
+                .all(|t| t == "GET /v1.44/libpod/info"),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn the_distribution_is_answered_in_the_window_of_a_reset() {
+    let f = recording("podman-machine-rootful-wsl.json");
+    let e = distribution_env(
+        "distribution-reset",
+        f["version"].clone(),
+        (200, serde_json::to_vec(&f["libpod_info"]).unwrap()),
+    );
+    let r = e.start();
+    assert_eq!(
+        send(
+            &r.admin_socket,
+            "POST",
+            "/admin/reset-state",
+            br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#
+        )
+        .0,
+        200
+    );
+    let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["variant"], "podman-machine-os");
+}
+
+#[test]
+fn podman_rootful_in_a_vm_gets_at_most_one_block() {
+    for n in [
+        "podman-machine-rootful-macos.json",
+        "podman-machine-rootful-wsl.json",
+    ] {
+        let mut info = recording(n)["info"].clone();
+        // Even an answer that named a subordinate range.
+        info["host"] = json!({"idMappings": {"uidmap": [
+            {"container_id": 1, "host_id": 100000, "size": 65536 * 8}]}});
+        assert!(proxyd::block_limit_from_info(&info) <= 1, "{n}");
+    }
+}

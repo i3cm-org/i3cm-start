@@ -142,6 +142,9 @@ pub struct Config {
     pub boot_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Interval of writing `highestTime` (one hour).
     pub highest_time_interval: Duration,
+    /// How long a probe of the runtime, and the distribution read with it, is reused
+    /// ([`PROBE_TTL`]).
+    pub probe_ttl: Duration,
     /// Time a client has for one request.
     pub request_deadline: Duration,
     /// Longest wait of `reset-state`, `reset-abort` and `reset-done` for the gate
@@ -190,6 +193,9 @@ pub(crate) struct Inner {
     /// (`Err` for a container that is not identified).
     pub(crate) own_self: Option<Result<OwnSelf, ()>>,
     probe: Option<Probe>,
+    /// The distribution of a Podman in rootful mode (`GET /v1.44/libpod/info`), held with the
+    /// time of the probe it was read under: it expires with that probe.
+    distribution: Option<(Instant, policy::host::Distribution)>,
 }
 
 /// The own container and its image, as read once from the runtime.
@@ -687,6 +693,7 @@ impl Proxy {
                 own_self: None,
                 latch_unwritten: false,
                 probe: None,
+                distribution: None,
             }),
             take_lock: Mutex::new(()),
             backup_lock: Mutex::new(()),
@@ -776,7 +783,8 @@ impl Proxy {
 
     /// The probe of the runtime, reused for a minute; a failure is not cached.
     pub(crate) fn probe(&self) -> Result<Probe, runtime::RuntimeError> {
-        if let Some(p) = self.lock().probe.filter(|p| p.at.elapsed() < PROBE_TTL) {
+        let ttl = self.cfg.probe_ttl;
+        if let Some(p) = self.lock().probe.filter(|p| p.at.elapsed() < ttl) {
             return Ok(p);
         }
         let v = view::get(&self.cfg.runtime_socket, "/v1.44/version")?;
@@ -805,6 +813,53 @@ impl Proxy {
         };
         self.lock().probe = Some(p);
         Ok(p)
+    }
+
+    /// `GET /i3cm/runtime-distribution`: `distribution` and `variant` of `host.distribution`
+    /// in `GET /v1.44/libpod/info`, read by the proxy itself (the libpod API stays closed to
+    /// the controller). Only on Podman: on Docker `409 runtime.not_podman` without asking the
+    /// runtime. Held as long as the probe it was read under; an unreadable answer is not held.
+    pub(crate) fn runtime_distribution(&self) -> Answer {
+        use policy::host::{
+            distribution_from_libpod, DISTRIBUTION_UNREADABLE, LIBPOD_INFO, NOT_PODMAN,
+        };
+        let probe = match self.probe() {
+            Ok(p) => p,
+            Err(e) => return Answer::runtime(&e),
+        };
+        if probe.runtime != RuntimeKind::Podman {
+            return Answer::deny(
+                409,
+                NOT_PODMAN,
+                "the runtime is not Podman; it has no libpod distribution",
+            );
+        }
+        let answer = |d: &policy::host::Distribution| {
+            Answer::json(
+                200,
+                json!({"distribution": d.distribution, "variant": d.variant}),
+            )
+        };
+        if let Some((at, d)) = &self.lock().distribution {
+            if *at == probe.at {
+                return answer(d);
+            }
+        }
+        let read = view::get(&self.cfg.runtime_socket, LIBPOD_INFO)
+            .map_err(|e| e.0)
+            .and_then(|v| distribution_from_libpod(&v));
+        match read {
+            Ok(d) => {
+                let a = answer(&d);
+                self.lock().distribution = Some((probe.at, d));
+                a
+            }
+            Err(e) => Answer::deny(
+                502,
+                DISTRIBUTION_UNREADABLE,
+                &format!("GET {LIBPOD_INFO}: {e}"),
+            ),
+        }
     }
 
     /// The policy state from the files, the probe and (optionally) the view of the runtime.
@@ -1060,12 +1115,18 @@ impl Proxy {
     }
 }
 
-/// Highest UID block from `GET /info`.
+/// Highest UID block from `GET /info`. A runtime without `name=rootless` in its answer
+/// (Podman in rootful mode inside a podman machine; root on the host is refused before) has
+/// no subordinate range: its blocks would count in the UIDs of the VM, so the limit is 1
+/// (base set and fillers, no deployment) until a test on a real machine shows what holds.
 // ASSUMPTION: the size of the subordinate UID range is taken from an ID mapping in the
 // answer (`host.idMappings.uidmap` or `IDMappings.UIDMap`, entries above container id 0); if
 // the answer names none, the limit is 1 (base set and fillers, no deployment) until the
 // pre-test shows where the compatible API names it.
 pub fn block_limit_from_info(info: &Value) -> u32 {
+    if !policy::host::reports_rootless(info) {
+        return 1;
+    }
     let maps = [
         &info["host"]["idMappings"]["uidmap"],
         &info["IDMappings"]["UIDMap"],
@@ -1157,11 +1218,14 @@ mod tests {
 
     #[test]
     fn block_limits() {
-        let i = json!({"host": {"idMappings": {"uidmap": [
+        let i = json!({"SecurityOptions": ["name=rootless"], "host": {"idMappings": {"uidmap": [
             {"container_id": 0, "host_id": 1000, "size": 1},
             {"container_id": 1, "host_id": 100000, "size": 65536 * 5}
         ]}}});
         assert_eq!(block_limit_from_info(&i), 4);
         assert_eq!(block_limit_from_info(&json!({})), 1);
+        let mut rootful = i.clone();
+        rootful["SecurityOptions"] = json!(["name=seccomp,profile=default"]);
+        assert_eq!(block_limit_from_info(&rootful), 1);
     }
 }

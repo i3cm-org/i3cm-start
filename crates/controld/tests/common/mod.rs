@@ -328,6 +328,11 @@ pub struct World {
     pub version: Value,
     /// The answer of `/info`.
     pub info: Value,
+    /// The answer of `GET /v1.44/libpod/info` (status and body); the path without the version
+    /// prefix answers 404, as on Podman.
+    pub libpod_info: (u16, Vec<u8>),
+    /// Calls of `GET /i3cm/runtime-distribution` the fake proxy answered.
+    pub distribution_calls: u32,
     /// The kernel answers `/health` only while its container runs.
     pub kernel_up: bool,
     /// `GET /v1/me` says `syncing` this many more times; `GET /v1/tokens` answers 503
@@ -937,6 +942,37 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
                 .collect();
             return ok(json!({"persons": w.state.persons.len()}));
         }
+        ("GET", "/i3cm/runtime-distribution") => {
+            // As the real proxy: only on Podman, read strictly from the libpod answer.
+            w.distribution_calls += 1;
+            let podman = w.version["Components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["Name"].as_str() == Some("Podman Engine"));
+            if !podman {
+                return (
+                    409,
+                    json!({"code": "runtime.not_podman", "message": "not Podman"})
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+            let read = (w.libpod_info.0 == 200)
+                .then(|| serde_json::from_slice::<Value>(&w.libpod_info.1).ok())
+                .flatten()
+                .ok_or_else(|| "no answer".to_string())
+                .and_then(|v| policy::host::distribution_from_libpod(&v));
+            return match read {
+                Ok(d) => ok(json!({"distribution": d.distribution, "variant": d.variant})),
+                Err(e) => (
+                    502,
+                    json!({"code": "runtime.distribution_unreadable", "message": e})
+                        .to_string()
+                        .into_bytes(),
+                ),
+            };
+        }
         ("POST", "/i3cm/ready") => {
             w.state.ready = true;
             w.reset = None;
@@ -993,6 +1029,12 @@ fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, 
     w.runtime_requests
         .push((method.to_string(), target.to_string(), body.to_vec()));
     let path = target.split('?').next().unwrap_or("");
+    // Podman registers the libpod info only with the version prefix.
+    match (method, path) {
+        ("GET", "/v1.44/libpod/info") => return w.libpod_info.clone(),
+        ("GET", "/libpod/info") => return (404, b"{}".to_vec()),
+        _ => {}
+    }
     let p = path.trim_start_matches("/v1.44");
     match (method, p) {
         ("GET", "/info") => return ok(w.info.clone()),
@@ -1323,6 +1365,9 @@ impl Fakes {
             version: json!({"Version": "5.4.2", "ApiVersion": "1.41",
                 "Components": [{"Name": "Podman Engine", "Version": "5.4.2"}]}),
             info: json!({"SecurityOptions": ["name=seccomp,profile=default", "name=rootless"]}),
+            libpod_info: ok(json!({"host": {"distribution":
+                {"distribution": "debian", "version": "13"}}})),
+            distribution_calls: 0,
             kernel_up: false,
             exit_by_cmd: BTreeMap::new(),
             foreign_names: BTreeSet::new(),
@@ -1383,6 +1428,7 @@ impl Fakes {
                 gate_refuse_max: proxyd::GATE_REFUSE_MAX,
                 answer_timeout: proxyd::ANSWER_TIMEOUT,
                 highest_time_interval: Duration::from_secs(3600),
+                probe_ttl: proxyd::PROBE_TTL,
                 request_deadline: Duration::from_secs(10),
                 max_ctl_connections: 64,
                 max_admin_connections: 8,

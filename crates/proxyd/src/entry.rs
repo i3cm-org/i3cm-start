@@ -84,6 +84,7 @@ pub fn run(path: &str) -> ! {
                 .unwrap_or(0)
         }),
         highest_time_interval: Duration::from_secs(3600),
+        probe_ttl: crate::PROBE_TTL,
         request_deadline: crate::REQUEST_DEADLINE,
         max_ctl_connections: MAX_CTL_CONNECTIONS,
         max_admin_connections: MAX_ADMIN_CONNECTIONS,

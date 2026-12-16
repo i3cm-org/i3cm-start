@@ -72,13 +72,21 @@ Check on the machine where the instance will run. `<rt>` is `podman` or `docker`
 |---|---|
 | Podman, rootless (`podman info --format '{{.Host.Security.Rootless}}'` is `true`) | use it; it is the recommended runtime |
 | `podman machine`, rootless (macOS, Windows; its default) | use it; macOS and Windows are not tested yet |
-| `podman machine` in rootful mode | `i3cm-start` refuses it (`runtime.root_socket`). Ask the person before you switch it: `podman machine set --rootful=false` |
+| `podman machine` in rootful mode, and `podman info --format '{{.Host.Distribution.Variant}}'` says `podman-machine-os` | use it; the start says `notice runtime.root_in_vm`. Tell the person that rootless is still the recommended mode of the machine; not tested yet |
+| Podman in rootful mode, and the variant says anything else (an older machine image, Podman in the person's own WSL distribution, or Podman on a Linux computer) | `i3cm-start` refuses it (`runtime.root_socket`). Ask the person before you change anything, and offer the way that fits: if this is a `podman machine`, `podman machine set --rootful=false` and a restart of the machine, or recreating the machine with a current image; if this is Podman in their own WSL distribution or on a Linux computer, Podman rootless under a normal user with that user's socket; or Docker Desktop |
 | Docker rootless (Linux; `docker info --format '{{.SecurityOptions}}'` names `rootless`) | use it, and tell the person the drawback below |
-| Docker with a root daemon, Docker Desktop included | stop: "i3cm-start runs only on a runtime without root. Install Podman (on macOS and Windows Podman Desktop or `podman machine`), or switch Docker to rootless mode on Linux, then start this prompt again." |
-| only Apple's `container` or the container tool built into WSL | stop: "This runtime is not supported yet. Install Podman Desktop (recommended), then start this prompt again." |
+| Docker Desktop (macOS, Windows, Linux; `docker info --format '{{.OperatingSystem}}'` says `Docker Desktop`) | use it, and tell the person the two drawbacks below; not tested yet |
+| Colima, Lima, Rancher Desktop, OrbStack | use it only if it runs without root (`docker info --format '{{.SecurityOptions}}'` names `rootless`); otherwise stop: "i3cm-start does not recognise this runtime with root. Use Docker Desktop or Podman (`podman machine`), then start this prompt again." |
+| Docker with a root daemon on a Linux computer | stop: "i3cm-start runs only on a runtime without root, or with root only inside the VM of Docker Desktop or of a podman machine. Install Podman rootless, or switch Docker to rootless mode, then start this prompt again." |
+| only Apple's `container` or the container tool built into WSL | stop: "This runtime is not supported yet. Install Podman Desktop (recommended) or Docker Desktop, then start this prompt again." |
 
-Drawback of Docker rootless: it cannot enforce image signatures, so the check rests on
+Drawback of every Docker: it cannot enforce image signatures, so the check rests on
 `i3cm-start` alone (the start says `notice runtime.no_signature_check`).
+
+Drawback of Docker Desktop and of a `podman machine` in rootful mode: the runtime runs as root
+inside its VM. Whoever holds its socket is root in that VM and reaches the volumes of the
+instance, every other container in the same VM and every folder shared with it (with Docker
+Desktop usually the home folder). The start says `notice runtime.root_in_vm`.
 
 **The socket.** Find it; do not guess.
 
@@ -88,6 +96,9 @@ Drawback of Docker rootless: it cannot enforce image signatures, so the check re
   `systemctl --user enable --now podman.socket` turns it on. It is a unit of the person's
   account: ask before you run it.
 - Docker rootless (Linux): `$XDG_RUNTIME_DIR/docker.sock`.
+- Docker Desktop on macOS and Windows: `/var/run/docker.sock`. Docker Desktop on Linux: its own
+  socket, `~/.docker/desktop/docker.sock`; `/var/run/docker.sock` there belongs to a Docker
+  Engine installed next to it, which runs as root on the computer and is refused.
 
 If a container `i3cm-start` or a volume `i3cm-start-state` exists, stop: there is an instance
 already. Tell the person what you found (`<rt> exec i3cm-start i3cm-start status`, if it
@@ -284,7 +295,7 @@ tenant from step 3 (`dev`). For a backend the operator does this on the host.
 
 Write `INSTANCE.md`, in a workshop under `instances/<name>/` (default name `test1`), else
 under `~/i3cm/<name>/`: mode, development or not, machine or host, address, port, runtime
-(rootless or not), socket path, tag and digest of `i3cm-start`, key compared and signature
+and its class (rootless, root inside the VM of Docker Desktop or of a `podman machine`), socket path, tag and digest of `i3cm-start`, key compared and signature
 checked (or the person's yes), names of the containers from `status`, kernel version, modules,
 the section "Selected modules" from step 5, how the instance comes back
 after a restart, date. For the commands, point to the README's "Commands for later". In a

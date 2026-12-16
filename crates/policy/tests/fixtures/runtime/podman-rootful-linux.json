@@ -1,0 +1,37 @@
+{
+  "source": "reconstructed for the common case on a Linux host; to be replaced by a capture of the JSON answer",
+  "platform": "Linux",
+  "version": {
+    "Version": "5.4.2",
+    "ApiVersion": "1.41",
+    "Components": [
+      {
+        "Name": "Podman Engine",
+        "Version": "5.4.2"
+      }
+    ]
+  },
+  "info": {
+    "ID": "0",
+    "Name": "host",
+    "OperatingSystem": "debian",
+    "OSType": "linux",
+    "KernelVersion": "6.12.48+deb13-amd64",
+    "SecurityOptions": [
+      "name=apparmor",
+      "name=seccomp,profile=default"
+    ],
+    "Labels": [],
+    "Rootless": false,
+    "Driver": "overlay"
+  },
+  "libpod_info": {
+    "host": {
+      "distribution": {
+        "distribution": "debian",
+        "version": "13"
+      }
+    }
+  },
+  "expect": "root"
+}

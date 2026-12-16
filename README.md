@@ -98,23 +98,47 @@ needs a kernel that offers a single seat without TLS.
 **Podman is recommended**, rootless, version 5.0 or newer (checked at start). If its socket is off:
 `systemctl --user enable --now podman.socket`.
 
-**Containers without root, in every profile.** The runtime has to run rootless: `i3cm-start`
-asks the runtime (`/info`) and starts only if it reports itself as rootless. Docker with a root
-daemon and Podman in rootful mode wait with `runtime.root_socket`, and nothing is created.
+**Containers without root, or root only inside a VM.** `i3cm-start` asks the runtime (`/info`)
+before it creates anything and starts only if the runtime runs rootless, or runs as root only
+inside the VM of Docker Desktop or of a `podman machine`. Root directly on a Linux computer
+(Docker with a root daemon, Podman in rootful mode) waits with `runtime.root_socket`, and
+nothing is created. There is no switch to allow it anyway.
+
 **Docker rootless works**, with a drawback: Docker cannot enforce image signatures, so the start
 says `notice runtime.no_signature_check`. Use the same commands with `docker`, without
 `--network podman` and without `--security-opt label=disable`, and with the socket
 `$XDG_RUNTIME_DIR/docker.sock`. Docker rootless runs on Linux only.
 
-**Docker Desktop is refused as well** (*working assumption, open*): its daemon runs as root inside
-its VM, and that VM holds the volumes of the instance and all your other containers. The price:
-whoever has only Docker Desktop on macOS or Windows needs Podman beside it.
+**macOS and Windows (not tested yet): Podman or Docker Desktop.**
 
-**macOS and Windows (not tested yet):** `podman machine` (on Windows also through Podman
-Desktop), rootless, which is its default; a machine created with `--rootful` is switched with
-`podman machine set --rootful=false`. The socket path is the one inside the machine:
-`podman info --format '{{.Host.RemoteSocket.Path}}'`, not the forwarded socket on your
-computer. Apple's `container` tool and the container tool built into WSL are not supported.
+- **`podman machine`** (on Windows also through Podman Desktop), rootless, which is its
+  default. The socket path is the one inside the machine:
+  `podman info --format '{{.Host.RemoteSocket.Path}}'`, not the forwarded socket on your
+  computer. A machine in rootful mode is accepted if its machine image says variant
+  `podman-machine-os` (`podman info --format '{{.Host.Distribution.Variant}}'`); older machine
+  images do not, and then the start waits with `runtime.root_socket`: switch the machine with
+  `podman machine set --rootful=false`, or recreate it with a current image. The start says
+  `notice runtime.root_in_vm`.
+- **Docker Desktop.** Its daemon runs as root, but only inside the VM of Docker Desktop, not on
+  your computer. Use the same commands with `docker`, without `--network podman` and without
+  `--security-opt label=disable`, and mount `/var/run/docker.sock`:
+  `-v /var/run/docker.sock:/run/i3cm/runtime.sock`. The start says two notices:
+  `runtime.root_in_vm` and `runtime.no_signature_check` (Docker cannot enforce image
+  signatures).
+
+What the VM does not separate, with Docker Desktop and with a rootful `podman machine`: whoever
+holds the runtime's socket is root in that VM. It reaches the volumes of the instance, every
+other container you run in the same VM, and every folder of your computer shared with the VM
+(with Docker Desktop usually your home folder). The VM separates your computer's operating
+system, not these.
+
+**Docker Desktop on Linux** runs in a VM as well and is accepted the same way. Mount its own
+socket, `~/.docker/desktop/docker.sock`; `/var/run/docker.sock` there belongs to a Docker Engine
+installed next to it, which runs as root on the computer and is refused.
+
+Other runtimes that run in a VM (Colima, Lima, Rancher Desktop, OrbStack) are not recognised:
+they start only if they run without root. Apple's `container` tool and the container tool
+built into WSL are not supported.
 
 **SELinux** (Fedora, RHEL, CentOS Stream; not tested yet): `label=disable` in the command
 lets this one container open your socket. Never relabel the socket (`:z`, `:Z`, `chcon`) and

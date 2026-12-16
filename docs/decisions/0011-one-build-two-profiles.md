@@ -41,7 +41,8 @@ double what must be built, reviewed and kept secure.
 ## Open questions
 
 - Decided and built: the host has to meet one floor in both profiles, not a stricter one for a
-  backend: containers without root (rootless Podman or rootless Docker; a runtime with root
-  waits with `runtime.root_socket`). A user of its own and a start through systemd are
-  recommended, not required. Still open: Docker Desktop, refused as a working assumption. See
+  backend: containers without root (rootless Podman or rootless Docker), or root only inside
+  the VM of Docker Desktop or of a `podman machine`; a runtime with root on the computer waits
+  with `runtime.root_socket`. A user of its own and a start through systemd are recommended,
+  not required. See
   [0010](0010-podman-rootless-recommended-docker-with-drawbacks.md).

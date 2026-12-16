@@ -1,0 +1,38 @@
+{
+  "source": "rewritten from the public text output of docker info / podman info into the fields of the API; not a capture of the JSON answer",
+  "platform": "macOS, older machine image",
+  "version": {
+    "Version": "5.3.2",
+    "ApiVersion": "1.41",
+    "Components": [
+      {
+        "Name": "Podman Engine",
+        "Version": "5.3.2"
+      }
+    ]
+  },
+  "info": {
+    "ID": "0",
+    "Name": "localhost.localdomain",
+    "OperatingSystem": "fedora",
+    "OSType": "linux",
+    "KernelVersion": "6.12.11-200.fc41.aarch64",
+    "SecurityOptions": [
+      "name=seccomp,profile=default",
+      "name=selinux"
+    ],
+    "Labels": [],
+    "Rootless": false,
+    "Driver": "overlay"
+  },
+  "libpod_info": {
+    "host": {
+      "distribution": {
+        "distribution": "fedora",
+        "version": "41",
+        "variant": "coreos"
+      }
+    }
+  },
+  "expect": "root"
+}

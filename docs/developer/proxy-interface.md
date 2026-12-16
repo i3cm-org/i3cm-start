@@ -94,6 +94,7 @@ These never reach the runtime as such.
 | Call | Body | Answer and rules |
 |---|---|---|
 | `GET /i3cm/trust` | — | `highestTime`; per list `rootVersion`, `targetsVersion`, `targetsExpires`; `release` and `previousRelease`, each `{"set", "serial", "features": […], "images": {"<role>": "<name>@sha256:<hex>"}, "versions": {"<role>": "<version>"}}` or `null`; `serialFloor`, the lowest serial a choice may have (the serial of the choice, or after a `reset-state` the serial the emptied choice had; it never falls). No documents and no keys |
+| `GET /i3cm/runtime-distribution` | — | `{"distribution": "fedora", "variant": "podman-machine-os"}`: the two values of `host.distribution` in `GET /v1.44/libpod/info`, which the proxy reads itself at the runtime's socket (only this form, with the version prefix; without it the path does not exist on Podman), with the same size limit as `/info`. Each value at most 64 characters; a missing `variant` is `""`. Read strictly by type: `host.distribution` an object, `distribution` a string, `variant` a string or absent; anything else is unreadable. Nothing else of that answer leaves the proxy. On a runtime that is not Podman `409 runtime.not_podman`, without asking the runtime; no readable answer `502 runtime.distribution_unreadable`. Only reading, also in the window of a `reset-state`. Held as long as the probe of the runtime (one minute) and expires with it; an unreadable answer is not held. Only `GET`, without query or body; not at `proxy-admin.sock`. Used by the controller's check of the runtime (rootless, or root only inside the VM of a `podman machine`). The libpod API itself stays closed to the controller (`403 path.libpod`), with or without the prefix |
 | `GET /i3cm/self` | — | `{"ready", "reset", "imageId", "repoDigests", "listed": "yes"\|"no"\|"unverifiable", "version", "durable", "hardened"}`. Every answer of this call, errors included (`403 self.not_self`, `502`), carries `ready` and `reset` |
 | `POST /i3cm/trust-update` | the verified documents of one list | `{"list", "rootVersion", "targetsVersion", "images", "packages", "dropped": […]}`; the proxy verifies everything again (`trust.*`) |
 | `POST /i3cm/release` | `{"set", "dropPrevious": false, "keepPrevious": false}` | `{"set", "serial", "features"}`; see [Release choice](#release-choice) |
@@ -226,5 +227,11 @@ them on the command line.
 | `400` | `body.invalid` |
 | `403` | every refusal by a rule: `endpoint.not_allowed`, `query.*`, `admin.*`, `persons.after_ready`, `release.*`, `trust.*`, `reset.data_present`, `reset.containers_present`, `backup.open`, `backup.name_invalid`, `start.once`, `image.not_in_release`, `self.not_self`, `volume.*`, `archive.*` |
 | `404` | `cert.unknown`, `cert.not_pending`; an object of another instance at inspect |
-| `409` | `cert.name_taken`, `reset.in_progress`, `reset.busy`, `release.fixed`, `backup.exists`, `backup.writer_running`, `state.foreign_container` |
-| `500`, `502` | the state could not be written; the runtime does not answer, or answers wrongly |
+| `409` | `cert.name_taken`, `reset.in_progress`, `reset.busy`, `release.fixed`, `backup.exists`, `backup.writer_running`, `state.foreign_container`, `runtime.not_podman` |
+| `500`, `502` | the state could not be written; the runtime does not answer, or answers wrongly; always `502`: `runtime.distribution_unreadable` |
+
+`runtime.not_podman` is `409`, not `403`: the call is allowed and breaks no rule, it only does
+not fit the state, here the kind of runtime. Unlike the other `409` codes it is no conflict about
+a name or a running operation, and trying again changes nothing. The controller does not call
+it on Docker; if it gets `409` anyway, it counts the runtime as root on the computer, as for
+`502`.

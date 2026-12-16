@@ -1,0 +1,34 @@
+{
+  "source": "rewritten from the public text output of docker info / podman info into the fields of the API; not a capture of the JSON answer",
+  "platform": "Linux",
+  "version": {
+    "Version": "29.1.3",
+    "ApiVersion": "1.52",
+    "Components": [
+      {
+        "Name": "Engine",
+        "Version": "29.1.3"
+      }
+    ]
+  },
+  "info": {
+    "ID": "0",
+    "Name": "docker-desktop",
+    "OperatingSystem": "Docker Desktop",
+    "OSType": "linux",
+    "Architecture": "x86_64",
+    "KernelVersion": "6.10.11-linuxkit",
+    "SecurityOptions": [
+      "name=seccomp,profile=builtin",
+      "name=cgroupns"
+    ],
+    "Labels": [
+      "com.docker.desktop.address=unix:///home/user/.docker/desktop/docker-cli.sock"
+    ],
+    "ServerVersion": "29.1.3",
+    "Driver": "overlayfs",
+    "CgroupVersion": "2"
+  },
+  "libpod_info": null,
+  "expect": "root-in-vm docker-desktop"
+}

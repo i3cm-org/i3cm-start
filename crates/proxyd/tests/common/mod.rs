@@ -397,6 +397,7 @@ impl Env {
             gate_refuse_max: proxyd::GATE_REFUSE_MAX,
             answer_timeout: proxyd::ANSWER_TIMEOUT,
             highest_time_interval: Duration::from_secs(3600),
+            probe_ttl: proxyd::PROBE_TTL,
             request_deadline: Duration::from_secs(5),
             max_ctl_connections: 64,
             max_admin_connections: 8,
