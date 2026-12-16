@@ -661,7 +661,13 @@ impl Ctl {
         if self.proxy_ready {
             return self.resume();
         }
-        self.stage(3, "Database password", Ctl::s3)?;
+        // A drift before "ready" holds until reset-state: checked before anything is created
+        // (S3 to S5 would create a missing container with the image of the choice on the old
+        // data volumes).
+        self.stage(3, "Database password", |c| {
+            c.hold_basis_drift()?;
+            c.s3()
+        })?;
         self.stage(4, "Database", Ctl::s4)?;
         self.stage(5, "Kernel", Ctl::s5)?;
         self.stage(6, "Packages", Ctl::s6)?;
@@ -2001,7 +2007,11 @@ impl Ctl {
     /// way out is only the one with the person: remove containers and data volumes, then
     /// `reset-state --confirm` (repair replaces only images of the choices, and before ready
     /// there is no previous choice).
-    fn wait_for_basis_images(&self) -> Result<(), Stop> {
+    ///
+    /// The first drift is kept in `stage.json` (`basisDrift`): the wait holds from then on,
+    /// also over a restart of the controller and when the container is removed, and ends only
+    /// with `reset-state`, which sets `ctl/` aside.
+    fn wait_for_basis_images(&mut self) -> Result<(), Stop> {
         if self.proxy_ready {
             return Ok(());
         }
@@ -2024,18 +2034,39 @@ impl Ctl {
                 continue;
             };
             if *want != image {
-                return Err(Stop::waiting(
-                    "basis.drift",
-                    format!(
-                        "{name} carries {image}; the chosen release {} serial {} names {} for \
-                         {role}. The instance does not become ready in a mixed state",
-                        choice.set, choice.serial, want
-                    ),
-                    self.rebuild_remedy(),
-                ));
+                let detail = format!(
+                    "{name} carries {image}; the chosen release {} serial {} names {} for \
+                     {role}. The instance does not become ready in a mixed state",
+                    choice.set, choice.serial, want
+                );
+                if self.log.basis_drift.is_none() && self.lock.is_some() {
+                    self.log.basis_drift = Some(detail.clone());
+                    self.write_log()?;
+                }
+                return Err(Stop::waiting("basis.drift", detail, self.rebuild_remedy()));
             }
         }
         Ok(())
+    }
+
+    /// Before S3: a drift seen before "ready" (kept in `stage.json`) holds, whatever the
+    /// containers look like now; otherwise the images are compared as before S6, so that
+    /// no pass creates or starts anything on a foreign state.
+    fn hold_basis_drift(&mut self) -> Result<(), Stop> {
+        if self.proxy_ready {
+            return Ok(());
+        }
+        if let Some(seen) = self.log.basis_drift.clone() {
+            return Err(Stop::waiting(
+                "basis.drift",
+                format!(
+                    "{seen}. The wait holds until reset-state --confirm, also when the \
+                     container is gone"
+                ),
+                self.rebuild_remedy(),
+            ));
+        }
+        self.wait_for_basis_images()
     }
 
     fn s6(&mut self) -> Result<(), Stop> {

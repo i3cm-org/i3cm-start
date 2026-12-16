@@ -497,6 +497,21 @@ fn the_manifest_agrees_with_the_choice_and_the_running_images() {
     doc["kernel"] = serde_json::json!(null);
     doc["postgresMajor"] = serde_json::json!(null);
     assert!(matches!(check(&prev, &doc), policy::Verdict::Allow));
+    // Choice and previous choice name the same images (a higher serial with the same
+    // digests): the values of either are taken, others are not.
+    let mut both = s.clone();
+    both.manifest_facts.as_mut().unwrap().choices[1].kernel_digest = Some(KERNEL_3.into());
+    assert!(matches!(
+        check(&both, &manifest_doc()),
+        policy::Verdict::Allow
+    ));
+    let mut doc = manifest_doc();
+    doc["serial"] = serde_json::json!(2);
+    doc["kernel"] = serde_json::json!(null);
+    doc["postgresMajor"] = serde_json::json!(null);
+    assert!(matches!(check(&both, &doc), policy::Verdict::Allow));
+    doc["serial"] = serde_json::json!(1);
+    assert_deny(&check(&both, &doc), "archive.content");
     // The kernel container is missing; an image outside both choices; no facts at all.
     let mut gone = s.clone();
     gone.manifest_facts

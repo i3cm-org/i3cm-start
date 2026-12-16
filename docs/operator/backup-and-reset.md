@@ -93,7 +93,10 @@ the command ends with exit 5 `reset.busy`, takes the rest of the controller back
 changes; run it again. The longest call that can hold this up is a `stop` with its grace of up to
 600 s. If you interrupt the command while it waits, the proxy keeps turning changing calls of the
 controller away until its 10 minutes are over (the controller tries again in its next pass;
-reading, `status` and the running containers are not affected). A second `reset-state` while the
+reading, `status` and the running containers are not affected). Commands that need an approval
+of the proxy (`invite`, `dev-install`, `add-cert`, `confirm-cert`, `remove-cert`,
+`trust-reset`) end meanwhile with exit 5 `reset.busy`; run `reset-state` again, or wait. The
+same holds when the command ends because it could not renew the rest of the controller. A second `reset-state` while the
 first one runs ends at once with exit 5, without trying again. If the controller does not end after the rename, the command ends
 with exit 1 `reset.controller_alive`; run it again or restart the container.
 

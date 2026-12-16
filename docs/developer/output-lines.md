@@ -35,7 +35,7 @@ Codes you will meet most often:
 |---|---|---|
 | `runtime.socket_missing` | PID 1 | `waiting`: no runtime socket at `/run/i3cm/runtime.sock`, `/run/podman.sock` or `/run/docker.sock` |
 | `state.bad_permissions` | PID 1 or controller | `halted` |
-| `child.crash_loop` | PID 1 | `halted`: a child ended three times in its first second, or its pause reached 60 s, or the controller ended with exit 0 more than twelve times within 60 s; tried again every 60 s |
+| `child.crash_loop` | PID 1 | `notice`: a child ended three times in its first second, or its pause reached 60 s, or the controller ended with exit 0 more than twelve times within 60 s; tried again every 60 s |
 | `start.unsupervised` | PID 1 | `notice`, the last line when the container ends: the containers of the instance run on without supervision; `stop-all` stops them in order |
 | `child.stopped` | PID 1 | `halted`: a child ended with exit 4; the line names its last code |
 | `start.self_unlisted`, `start.self_unverifiable` | controller | `notice`: the running image is not in the signed list, or could not be compared |

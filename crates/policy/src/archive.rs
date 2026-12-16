@@ -363,7 +363,7 @@ fn check_content(
 
 /// `manifest.json`: strict JSON object with `format: 1` and `complete: true`; `instance` and
 /// `start` of this instance and build; `kernelDigest` and `dbDigest` equal to the images of
-/// the running base containers `kernel` and `db`, and those belong to the choice or the
+/// the base containers `kernel` and `db` (running or stopped), and those belong to the choice or the
 /// previous choice, whose `release`, `serial`, `kernel` and `postgresMajor` the manifest
 /// names. The checksums in `files` come from `db-cli`; the proxy does not check them, nor
 /// `mode`, `development` and `created`.
@@ -386,7 +386,7 @@ fn check_manifest(state: &ProxyState, content: &[u8]) -> Check {
     }
     let bad = |what: String| deny("archive.content", format!("manifest.json: {what}"));
     let Some(facts) = &state.manifest_facts else {
-        return bad("the running images could not be compared".into());
+        return bad("the images of the base containers could not be compared".into());
     };
     let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
     if text("instance") != Some(state.instance.as_str()) {
@@ -399,23 +399,36 @@ fn check_manifest(state: &ProxyState, content: &[u8]) -> Check {
         return bad("the kernel or the database container of the base set is missing".into());
     };
     if text("kernelDigest") != Some(kernel.as_str()) || text("dbDigest") != Some(db.as_str()) {
-        return bad("kernelDigest and dbDigest are not the images that run".into());
+        return bad("kernelDigest and dbDigest are not the images of the base containers".into());
     }
-    let Some(c) = facts.choices.iter().find(|c| {
-        c.kernel_digest.as_deref() == Some(kernel.as_str())
-            && c.db_digest.as_deref() == Some(db.as_str())
-    }) else {
-        return bad("the running images belong to neither the choice nor the previous one".into());
+    // Choice and previous choice may name the same images (a higher serial with the same
+    // digests): the manifest may carry the values of either.
+    let matching: Vec<_> = facts
+        .choices
+        .iter()
+        .filter(|c| {
+            c.kernel_digest.as_deref() == Some(kernel.as_str())
+                && c.db_digest.as_deref() == Some(db.as_str())
+        })
+        .collect();
+    let Some(first) = matching.first() else {
+        return bad(
+            "the images of the base containers belong to neither the choice nor the previous one"
+                .into(),
+        );
     };
-    let same = text("release") == Some(c.set.as_str())
-        && v.get("serial").and_then(serde_json::Value::as_u64) == Some(c.serial)
-        && v.get("kernel") == Some(&c.kernel.clone().map_or(serde_json::Value::Null, Into::into))
-        && v.get("postgresMajor")
-            == Some(&c.postgres_major.map_or(serde_json::Value::Null, Into::into));
-    if !same {
+    let same = |c: &crate::state::ChoiceFacts| {
+        text("release") == Some(c.set.as_str())
+            && v.get("serial").and_then(serde_json::Value::as_u64) == Some(c.serial)
+            && v.get("kernel")
+                == Some(&c.kernel.clone().map_or(serde_json::Value::Null, Into::into))
+            && v.get("postgresMajor")
+                == Some(&c.postgres_major.map_or(serde_json::Value::Null, Into::into))
+    };
+    if !matching.iter().any(|c| same(c)) {
         return bad(format!(
             "release, serial, kernel and postgresMajor are not those of {} serial {}",
-            c.set, c.serial
+            first.set, first.serial
         ));
     }
     Ok(())

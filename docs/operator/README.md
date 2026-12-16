@@ -20,7 +20,7 @@ start, and how to check the image before you do, is in the [README](../../README
 | profile `single` with `--development` (reachable on `127.0.0.1` only, without TLS) | built |
 | profile `single` without `--development` | *planned*: needs a kernel that serves a single seat without TLS (`start.no_solo_http`) |
 | profile `backend` (reachable from the network, TLS) | *planned*: a start with `up backend` halts with `start.profile_unavailable`. The host has to meet the same floor as a single seat: a runtime without root |
-| the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself. The one line will leave the lasting container behind, with autostart, and `--replace` will name the new image by digest |
+| the starter (the one-line `podman run --rm … up single`) and `--replace` | *planned*; today you create the lasting container yourself. The one line will leave the lasting container behind, with autostart, and `--replace` will name the new image by digest. Its lines `start.replace_needs_digest` and `notice start.durable` come with it |
 | `--restore <volume>`, `restore` | *planned*. A start with `--restore` halts with `start.restore_unavailable` and creates nothing; start without it for an empty instance |
 | commands `status`, `check`, `catalog`, `invite`, `stop-all`, `start-all`, `repair`, `backup`, `reset-state`, `trust-reset`, `add-cert`, `confirm-cert`, `list-certs`, `remove-cert`, `dev-install` | built |
 | commands `upgrade`, `mode`, `adopt`, `rejoin`, `secret` | *planned*; they answer `command.not_implemented` |
@@ -67,7 +67,7 @@ PID 1 waits with `runtime.socket_missing`. It looks for the socket at `/run/i3cm
 `/run/podman.sock` and `/run/docker.sock`.
 
 **How "without root" is recognised:** the compatible `GET /info` of the runtime lists
-`name=rootless` in `SecurityOptions`; rootless Podman (5.4) and rootless Docker both do. An
+`name=rootless` in `SecurityOptions`; rootless Podman (from 5.0 on) and rootless Docker both do. An
 answer without that entry counts as a runtime with root. There is no exception for a runtime
 inside a VM, and the check does not ask whether there is one. The controller checks this at the
 begin of every start (stage 0) and in `check`; the starter of the one-line command will check
@@ -89,7 +89,7 @@ notes for them.
   open operation (a kernel restart, a repair, a backup) first.
 - **Of the processes inside:** PID 1 restarts the proxy and the controller after a crash, with a
   pause of 1 s that doubles up to 60 s. Three crashes within the first second, or a pause of 60 s,
-  give `halted child.crash_loop`; the child is then tried every 60 s. The controller may end
+  give `notice child.crash_loop`; the child is then tried every 60 s. The controller may end
   with exit 0 on purpose (after a `reset-state`); that starts it again at once, keeps the pause,
   and more than twelve such ends within 60 s are `child.crash_loop` too. A child that stops on a
   named case (exit 4) stays stopped until the container restarts.

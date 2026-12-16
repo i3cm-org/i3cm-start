@@ -1321,7 +1321,7 @@ impl Proxy {
                 .collect();
             (state, choices)
         };
-        // The manifest of a backup is checked against the choice and the images that run;
+        // The manifest of a backup is checked against the choice and the images of the base containers;
         // they are read here, under the gate, only for this call.
         if head.method == "PUT" && self.is_manifest_target(head, &view) {
             match self.manifest_facts(&state, &view, &choices) {

@@ -83,9 +83,17 @@ fn admin_retrying(
                 host.retry_window().as_secs().div_ceil(60)
             ));
         }
+        // The window is checked again after the pause and after the renewal: no attempt
+        // begins after it, so the command ends at most one attempt (30 s) after it.
         host.retry_pause();
+        if started.elapsed() >= host.retry_window() {
+            return Ok(r);
+        }
         if let Some(a) = before() {
             return Err(Box::new(a));
+        }
+        if started.elapsed() >= host.retry_window() {
+            return Ok(r);
         }
     }
 }

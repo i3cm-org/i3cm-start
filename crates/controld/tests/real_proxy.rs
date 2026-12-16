@@ -1652,6 +1652,70 @@ fn before_ready_what_is_created_fixes_the_choice_and_a_foreign_image_never_becom
     assert!(l.previous_release.is_none());
     assert!(!l.ready);
     assert!(!c.log.done("S6"));
+    drop(c);
+    // The wait holds: stage.json keeps the drift, and with only the drifting container
+    // removed the next process still waits and creates nothing (no kernel of the choice on
+    // the old data volumes).
+    let log: StageLog =
+        serde_json::from_slice(&std::fs::read(f.ctl("stage.json")).unwrap()).unwrap();
+    assert!(
+        log.basis_drift
+            .as_deref()
+            .is_some_and(|d| d.contains("i3cm-basis-kernel")),
+        "{log:?}"
+    );
+    f.w()
+        .view
+        .containers
+        .retain(|c| c.name != "i3cm-basis-kernel");
+    let before = runtime_changes(&f).len();
+    let mut c = Ctl::new(f.config());
+    let e = c.run().unwrap_err();
+    assert_eq!(e.code(), "basis.drift", "{e}");
+    assert!(e.detail().contains("until reset-state --confirm"), "{e}");
+    assert!(e.next().contains("reset-state --confirm"), "{e}");
+    // Nothing is created or started (S0 may connect the controller's own container to its
+    // network, as in every pass).
+    let changes = runtime_changes(&f);
+    let made: Vec<_> = changes[before..]
+        .iter()
+        .filter(|(_, t)| t.contains("/create") || t.ends_with("/start"))
+        .collect();
+    assert!(made.is_empty(), "{made:?}");
+    assert!(f.w().container("i3cm-basis-kernel").is_none());
+    assert!(!c.log.done("S6"));
+    assert!(!f.proxyd.as_ref().unwrap().proxy.latch().ready);
+    drop(c);
+    // Containers and data volumes removed, then the reset (R2, R3 sets ctl/ aside with the
+    // marker, R6): the instance comes up clean with the images of the new choice.
+    let data = ["i3cm_pgdata", "i3cm_modules", "i3cm_data"];
+    f.w()
+        .view
+        .containers
+        .retain(|c| c.labels.get("i3cm.instance").map(String::as_str) != Some("i3cm"));
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !data.contains(&v.name.as_str()));
+    let id = format!("{:032x}", 31);
+    assert_eq!(
+        admin_call(&f, "/admin/reset-state", &serde_json::json!({ "id": id })).0,
+        200
+    );
+    std::fs::rename(f.dir.join("state/ctl"), f.dir.join("state/ctl.old")).unwrap();
+    assert_eq!(
+        admin_call(&f, "/admin/reset-done", &serde_json::json!({ "id": id })).0,
+        200
+    );
+    std::fs::create_dir_all(f.dir.join("state/ctl")).unwrap();
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    assert!(c.log.basis_drift.is_none());
+    let l = f.proxyd.as_ref().unwrap().proxy.latch();
+    assert!(l.ready);
+    assert_eq!(l.release.serial, 4);
+    let new = format!("{BASE}@sha256:{}", digest(0x99));
+    assert_eq!(kernel_image_of(&f).as_deref(), Some(new.as_str()));
 }
 
 #[test]

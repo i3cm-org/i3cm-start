@@ -376,6 +376,15 @@ pub struct StageLog {
     /// build.
     #[serde(default)]
     pub recovered: Option<String>,
+    /// Set at the first `basis.drift` before "ready" with its detail: from then on no pass
+    /// creates anything, also when the container is gone, until `reset-state` sets `ctl/`
+    /// aside with this file. Missing in a file of an earlier build and while unset.
+    #[serde(
+        default,
+        rename = "basisDrift",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub basis_drift: Option<String>,
     /// The latest entry per stage.
     pub stages: Vec<StageEntry>,
     /// Package files installed by the package stage, each as `<file>@sha256:<hex>` (an

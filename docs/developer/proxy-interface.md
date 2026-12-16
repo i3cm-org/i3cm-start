@@ -207,10 +207,10 @@ them on the command line.
   is open (`backup.open`).
 - The name must not lie more than 60 s ahead of the proxy's clock (`backup.name_invalid`).
 - The proxy sets `i3cm.role=backup` on the volume itself.
-- The proxy checks `manifest.json` against its state and the images that run: `format` 1 and
+- The proxy checks `manifest.json` against its state and the images of the base containers: `format` 1 and
   `complete` true; `instance` and `start` of this instance and build; `kernelDigest` and
-  `dbDigest` equal to the images of the running `kernel` and `db` of the base set, as `inspect`
-  names them (read under the gate, within 10 s, else `502 runtime.unavailable`); those images
+  `dbDigest` equal to the images of the containers `kernel` and `db` of the base set (running or
+  stopped), as `inspect` names them (read under the gate, within 10 s, else `502 runtime.unavailable`); those images
   belong to the choice or the previous choice, and `release`, `serial`, `kernel` and
   `postgresMajor` are those of the same one. Otherwise `403 archive.content`, and the backup stays
   open. Without a choice no manifest is taken. The proxy cannot check `mode`, `development`,

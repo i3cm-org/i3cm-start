@@ -293,7 +293,7 @@ pub struct ProxyState {
     /// set back does not revive expired metadata.
     pub highest_time: i64,
     /// What the manifest of a backup is checked against; filled by the proxy only for the
-    /// `PUT` of the manifest (it reads the running images under the gate). Without it no
+    /// `PUT` of the manifest (it reads the images of the base containers under the gate). Without it no
     /// manifest is taken.
     pub manifest_facts: Option<ManifestFacts>,
 }
@@ -305,7 +305,7 @@ pub struct ManifestFacts {
     pub start: String,
     /// The choice, then the previous choice.
     pub choices: Vec<ChoiceFacts>,
-    /// Digest (`sha256:<hex>`) of the image of the running base containers `kernel` and
+    /// Digest (`sha256:<hex>`) of the image of the base containers `kernel` and
     /// `db`, as the runtime names them (`inspect`); a missing role means no such container
     /// or an image without digest.
     pub running: BTreeMap<String, String>,

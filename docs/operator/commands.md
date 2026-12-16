@@ -106,7 +106,7 @@ taken in this process, `repair` ends with exit 3 (`start.no_release` or `image.n
 | 0 | done, or nothing to do |
 | 1 | error without a class of its own (also `command.not_implemented`) |
 | 2 | wrong call: command, switch, form of a value; a command that needs a terminal without one |
-| 3 | a prerequisite is missing; nothing was changed (also `proxy.unavailable`, `runtime.root_socket`, `reset.containers_present`) |
+| 3 | a prerequisite is missing; nothing was changed (also `reset.containers_present`, and for `check` and `reset-state` `proxy.unavailable` and `runtime.root_socket`; in the controller's own run these two are `waiting` lines, not an exit) |
 | 4 | halted: a named case is open and a person has to decide ([halts.md](halts.md)) |
 | 5 | busy: another operation runs, the start is not ready yet, or a reset is under way |
 | 6 | the kernel is not reachable for the moment |

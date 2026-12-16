@@ -22,7 +22,8 @@ rootless, and Docker cannot enforce image signatures in the runtime, so the chec
    rootful mode are refused, on the machine and in a VM. Docker rootless works, Linux only,
    with one drawback the start names (`notice runtime.no_signature_check`): the runtime enforces
    no image signatures.
-3. Minimum versions: Podman 5.0, Docker 25.0 (API 1.44). The proxy speaks the fixed API prefix
+3. Minimum versions: Podman 5.0, Docker 25.0 (API 1.44). Both report `name=rootless` in the
+   compatible `/info` when they run without root (Podman from 5.0 on). The proxy speaks the fixed API prefix
    `/v1.44/`; below the minimum the start waits with `runtime.too_old`.
 4. macOS and Windows work through `podman machine` (on Windows also through Podman Desktop),
    rootless, its default. They, and hosts with SELinux, stay in the documentation marked "not

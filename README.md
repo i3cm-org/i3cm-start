@@ -200,7 +200,7 @@ require the same of the host: a runtime without root (see the runtime notes abov
 | `--name <public name>` (`backend` only) | DNS name of the instance | — |
 | `--behind-proxy [--port <n>]` (`backend` only) | TLS ends at a web server you already run on the host; the instance listens only at `127.0.0.1:<n>` | port 8090 |
 | `--http-port <n> --https-port <m>` (`backend` only) | publish these ports instead of 80 and 443 | 80, 443 |
-| `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches; the command names the new image by digest | off |
+| `--replace` (short command only; not yet available) | replace an existing `i3cm-start` container that has another image or other switches; the command names the new image by digest. *Planned* with it: `start.replace_needs_digest` when the image is not named by digest, and `notice start.durable` for the lasting container it leaves behind | off |
 | `--instance <name>` | name of the instance, for a second one beside the first | `i3cm` |
 | `--avoid-subnet <CIDR>` (up to eight times) | networks of the host that no network of the instance may overlap (LAN, VPN); IPv4 only | none |
 | `--restore <volume>` (not yet available) | start from a backup. This build halts with `start.restore_unavailable` and creates nothing; start without it for an empty instance | — |

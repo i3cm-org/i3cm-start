@@ -74,7 +74,7 @@ a child that has switched to 10001 for good.
 
 PID 1 restarts a child that ends, with a pause of 1 s that doubles up to 60 s. The pause starts
 over after a run of 60 s. Three ends within the first second of a run, or a pause that has
-reached 60 s, give `halted child.crash_loop`, and the child is then tried every 60 s. An
+reached 60 s, give `notice child.crash_loop`, and the child is then tried every 60 s. An
 intended end of the controller (exit 0 after at least 2 s) starts it again at once, but it is
 bounded, not trusted: it does not reset the pause, and more than twelve of them within 60 s give
 `child.crash_loop` as well. A child that ends with exit 4 (a named case a person must decide) is not restarted
