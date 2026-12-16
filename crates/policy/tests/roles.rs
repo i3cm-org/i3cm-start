@@ -336,7 +336,7 @@ fn second_instance_uses_its_prefix() {
 #[test]
 fn during_a_mode_switch_both_modes_count() {
     let mut s = solo_dev();
-    s.modes = vec![Mode::Solo, Mode::Backend];
+    s.modes = vec![Mode::Single, Mode::Backend];
     s.public_name = Some("i3cm.example.org".into());
     let v = view(&s);
     allow(&s, &v, Role::Ui);

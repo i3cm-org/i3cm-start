@@ -12,7 +12,7 @@ use crate::kernel::{Kernel, TokenState};
 use crate::names::FileName;
 use crate::runtime::{basis_labels, Probe, Proxy};
 use crate::state::{
-    Issued, IssuedToken, Lock, Operation, StageLog, StartArgs, StartYaml, BACKEND, SOLO,
+    Issued, IssuedToken, Lock, Operation, StageLog, StartArgs, StartYaml, BACKEND, SINGLE,
 };
 use crate::stop::Stop;
 use policy::archive::{build_archive, ArchiveTarget};
@@ -47,7 +47,20 @@ pub const VOLUMES: [&str; 5] = ["_pgdata", "_modules", "_data", "_pkg", "-basis-
 pub const DATA_VOLUMES: [&str; 3] = policy::state::DATA_VOLUME_SUFFIXES;
 /// Deadline of the question to the proxy whether the instance is ready.
 pub const PROXY_DEADLINE: Duration = Duration::from_secs(10);
-/// The stages of this build stage, in order (without S8).
+/// The stages of this build stage, in order (without S8), as the output names them:
+///
+/// - S0 Checks: state directories, lock, the runtime (version, without root), a begun
+///   reset, the start arguments against `start.yaml`, the data volumes against the proxy's
+///   ready flag;
+/// - S1 List: the signed list, and the release chosen for this version (or the one the
+///   proxy holds);
+/// - S2 Images: the images of the choice, present or pulled by digest;
+/// - S3 Database password, S4 Database: the secret and the data volumes, then `db`;
+/// - S5 Kernel: `kernel` (and `ui`) of the base set, healthy;
+/// - S6 Packages: the packages of the choice installed in the kernel (only before ready);
+/// - S7 Tenant and person: the first tenant and the person who started the instance;
+/// - S9 Clean-up: images no choice names any more;
+/// - S10 Invitation: the invitation link, then "ready" at the proxy.
 pub const STAGES: [&str; 10] = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S9", "S10"];
 
 /// The controller during one run.
@@ -103,6 +116,8 @@ pub struct Ctl {
     pub proxy_answered: bool,
     /// When this process began.
     pub born: Instant,
+    /// The notice that Docker rootless checks no signatures was given in this process.
+    pub runtime_noticed: bool,
 }
 
 /// How a member of the base set was found.
@@ -255,6 +270,7 @@ impl Ctl {
             view: None,
             org: None,
             self_noticed: false,
+            runtime_noticed: false,
             release: None,
             choice: None,
             previous_choice: None,
@@ -835,6 +851,33 @@ impl Ctl {
         self.write_log()
     }
 
+    /// The runtime must run without root (compatible `/info`, `name=rootless`). Docker
+    /// rootless starts with a notice: it checks no signatures itself.
+    fn check_rootless(&mut self, probe: &Probe) -> Result<(), Stop> {
+        let info = self.proxy.info().map_err(|e| {
+            Stop::waiting(
+                "runtime.unreachable",
+                e.detail().to_string(),
+                "check that the container runtime runs and its socket is mounted",
+            )
+        })?;
+        if policy::host::runtime_root(&info) == policy::host::RuntimeRoot::Root {
+            return Err(Stop::waiting(
+                policy::host::ROOT_SOCKET,
+                policy::host::root_socket_detail(probe.podman),
+                policy::host::root_socket_next(),
+            ));
+        }
+        if !probe.podman && !self.runtime_noticed {
+            self.runtime_noticed = true;
+            self.cfg.out.notice(
+                policy::host::NO_SIGNATURE_CHECK,
+                &policy::host::no_signature_check_text(),
+            );
+        }
+        Ok(())
+    }
+
     fn s0(&mut self) -> Result<(), Stop> {
         let paths = self.cfg.paths.clone();
         ensure_dir(&paths.ctl(), 0o700).map_err(|e| files::write_failed(&paths.ctl(), e))?;
@@ -861,6 +904,7 @@ impl Ctl {
             )
         })?;
         probe.check()?;
+        self.check_rootless(&probe)?;
         self.probe = Some(probe);
         // A begun reset-state is checked first, before anything else about the state.
         self.check_reset_incomplete()?;
@@ -1299,7 +1343,7 @@ impl Ctl {
                 "use an image of i3cm-start that a release of the list admits",
             ));
         };
-        if yaml.mode == SOLO && !yaml.development && !choice.has("solo-http") {
+        if yaml.mode == SINGLE && !yaml.development && !choice.has("solo-http") {
             return Err(Stop::halt(
                 "start.no_solo_http",
                 format!(
@@ -1950,7 +1994,52 @@ impl Ctl {
         Ok(())
     }
 
+    /// Before "ready", a container of the base set whose image the choice does not name for
+    /// its role would make the instance ready in a mixed state (the packages of the choice on
+    /// a kernel of another release): S6 to S10 do not run. Checked before S6 and again before
+    /// S10. Only the image counts; any other difference from the template stays a notice. The
+    /// way out is only the one with the person: remove containers and data volumes, then
+    /// `reset-state --confirm` (repair replaces only images of the choices, and before ready
+    /// there is no previous choice).
+    fn wait_for_basis_images(&self) -> Result<(), Stop> {
+        if self.proxy_ready {
+            return Ok(());
+        }
+        // A choice of an earlier build without images cannot be compared.
+        let Some(choice) = self.choice.as_ref().filter(|c| !c.images.is_empty()) else {
+            return Ok(());
+        };
+        let prefix = self.prefix();
+        for m in [
+            crate::basis::Member::Db,
+            crate::basis::Member::Kernel,
+            crate::basis::Member::Ui,
+        ] {
+            let name = m.name(&prefix);
+            let Some(image) = self.container_image(&name) else {
+                continue;
+            };
+            let role = m.role().as_str();
+            let Some(want) = choice.images.get(role) else {
+                continue;
+            };
+            if *want != image {
+                return Err(Stop::waiting(
+                    "basis.drift",
+                    format!(
+                        "{name} carries {image}; the chosen release {} serial {} names {} for \
+                         {role}. The instance does not become ready in a mixed state",
+                        choice.set, choice.serial, want
+                    ),
+                    self.rebuild_remedy(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn s6(&mut self) -> Result<(), Stop> {
+        self.wait_for_basis_images()?;
         // The packages of the chosen release, from the list's copy of exactly that release
         // (same set and serial). Without it the stage never ends silently: an open restart of
         // the kernel is completed, then it waits.
@@ -2404,6 +2493,7 @@ impl Ctl {
     // ---------------------------------------------------------------- S10
 
     fn s10(&mut self) -> Result<(), Stop> {
+        self.wait_for_basis_images()?;
         let (tenant, login) = self.start_person()?;
         let path = self.cfg.paths.secret_file(&invite_file(&tenant, &login)?);
         if !(self.log.done("S10") && path.exists()) {

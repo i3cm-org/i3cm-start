@@ -42,6 +42,12 @@ struct TestHost<'a> {
     fail_rename: bool,
     /// Runs just before R3 (another call overtakes this one).
     before_r3: Option<fn(&TestHost<'_>)>,
+    /// The next this many `reset-*` calls are turned away by the gate (`409 reset.busy`).
+    busy_times: std::cell::Cell<u32>,
+    /// How long `reset-state` repeats after `reset.busy` (short in the tests).
+    retry_window: Duration,
+    /// The lines the command showed while it waited.
+    progress: RefCell<Vec<String>>,
 }
 
 type Tamper = fn(&TestHost<'_>, &mut CommandRequest, &mut Option<Answer>);
@@ -49,6 +55,13 @@ type Tamper = fn(&TestHost<'_>, &mut CommandRequest, &mut Option<Answer>);
 impl Host for TestHost<'_> {
     fn admin(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Value), String> {
         self.admin_calls.borrow_mut().push(path.to_string());
+        if path.starts_with("/admin/reset-") && self.busy_times.get() > 0 {
+            self.busy_times.set(self.busy_times.get() - 1);
+            return Ok((
+                409,
+                serde_json::json!({"code": "reset.busy", "message": "calls are under way"}),
+            ));
+        }
         if self.admin_busy && method == "POST" {
             return Ok((
                 409,
@@ -124,6 +137,15 @@ impl Host for TestHost<'_> {
         controld::reset::set_aside(&self.f.dir.join("state").join("ctl"), id, now())
             .map(|p| p.display().to_string())
             .map_err(|e| e.to_string())
+    }
+    fn retry_window(&self) -> Duration {
+        self.retry_window
+    }
+    fn retry_pause(&self) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fn progress(&self, line: &str) {
+        self.progress.borrow_mut().push(line.to_string());
     }
     fn pause(&self) {
         // A restart of the controller: the next answers come from a new one.
@@ -210,6 +232,9 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         restarted: RefCell::new(None),
         fail_rename: false,
         before_r3: None,
+        busy_times: std::cell::Cell::new(0),
+        retry_window: Duration::from_millis(300),
+        progress: RefCell::new(vec![]),
     }
 }
 
@@ -713,6 +738,61 @@ fn reset_state_sets_the_state_aside_only_without_data() {
         shared.halt().map(|h| h.code().to_string()).as_deref(),
         Some("state.reset")
     );
+}
+
+#[test]
+fn reset_state_repeats_while_the_gate_turns_it_away_and_renews_the_rest() {
+    let (f, shared, _) = started("reset-retry");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, b"");
+    h.restart_with = Some(restarted_controller);
+    halt_without_data(&f, &shared);
+    // R2 is turned away three times, then taken; the rest is renewed before each repetition
+    // without counting another call.
+    h.busy_times.set(3);
+    h.retry_window = Duration::from_secs(5);
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let r2 = h
+        .admin_calls
+        .borrow()
+        .iter()
+        .filter(|p| *p == "/admin/reset-state")
+        .count();
+    assert_eq!(r2, 4);
+    assert_eq!(h.progress.borrow().len(), 1, "one line per minute");
+    assert!(h.progress.borrow()[0].contains("reset.busy"));
+    assert!(proxy.latch().reset.is_none() && !proxy.latch().ready);
+}
+
+#[test]
+fn reset_state_gives_up_after_the_window_and_takes_r1_back() {
+    let (f, shared, _) = started("reset-retry-gives-up");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let h = host(&f, &shared, b"");
+    halt_without_data(&f, &shared);
+    h.busy_times.set(u32::MAX);
+    let t = std::time::Instant::now();
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!((a.code, a.id.as_deref()), (5, Some("reset.busy")), "{a:?}");
+    assert!(t.elapsed() >= Duration::from_millis(300));
+    assert_eq!(a.next, "nothing was changed");
+    assert!(shared.pending().is_none(), "R1 is taken back");
+    assert!(proxy.latch().ready, "nothing changed at the proxy");
+    assert_eq!(
+        shared.halt().map(|h| h.code().to_string()).as_deref(),
+        Some("state.state_without_data")
+    );
+    // The lock of the exec side is never repeated: a second call at once ends with 5.
+    let held = controld::reset::take_lock(&f.dir.join("run").join("reset.lock"))
+        .unwrap()
+        .unwrap();
+    h.busy_times.set(0);
+    let t = std::time::Instant::now();
+    let a = controld::hostcmd::run(&h, &req("reset-state", &[("--confirm", "")]));
+    assert_eq!((a.code, a.id.as_deref()), (5, Some("reset.busy")), "{a:?}");
+    assert!(t.elapsed() < Duration::from_millis(300));
+    drop(held);
 }
 
 #[test]

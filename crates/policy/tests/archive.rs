@@ -395,6 +395,7 @@ fn backup_setup(
 ) -> (policy::ProxyState, policy::RuntimeView, String) {
     let mut s = solo_dev();
     s.backup_open = Some(OPEN.into());
+    s.manifest_facts = Some(facts());
     let mut v = view(&s);
     let id = add_container(
         &mut v,
@@ -415,7 +416,110 @@ fn manifest(content: &[u8]) -> Vec<u8> {
     build_archive("manifest.json", 0o444, 999, 999, content)
 }
 
-const MANIFEST: &[u8] = br#"{"format":1,"instance":"i3cm","files":[],"complete":true}"#;
+const KERNEL_3: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+const DB_3: &str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const KERNEL_2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+/// The choice (serial 3) and the previous one (serial 2, another kernel, the same db), and
+/// the images of the choice running.
+fn facts() -> policy::state::ManifestFacts {
+    policy::state::ManifestFacts {
+        start: "0.1.0".into(),
+        choices: vec![
+            policy::state::ChoiceFacts {
+                set: "2026.12".into(),
+                serial: 3,
+                kernel: Some("0.11.3".into()),
+                postgres_major: Some(17),
+                kernel_digest: Some(KERNEL_3.into()),
+                db_digest: Some(DB_3.into()),
+            },
+            policy::state::ChoiceFacts {
+                set: "2026.12".into(),
+                serial: 2,
+                kernel: None,
+                postgres_major: None,
+                kernel_digest: Some(KERNEL_2.into()),
+                db_digest: Some(DB_3.into()),
+            },
+        ],
+        running: [("kernel", KERNEL_3), ("db", DB_3)]
+            .into_iter()
+            .map(|(r, d)| (r.to_string(), d.to_string()))
+            .collect(),
+    }
+}
+
+fn manifest_doc() -> serde_json::Value {
+    serde_json::json!({"format": 1, "instance": "i3cm", "created": "2026-12-07T12:00:00Z",
+        "mode": "single", "development": true, "start": "0.1.0", "release": "2026.12",
+        "serial": 3, "kernel": "0.11.3", "postgresMajor": 17, "kernelDigest": KERNEL_3,
+        "dbDigest": DB_3, "files": [], "complete": true})
+}
+
+const MANIFEST: &[u8] = br#"{"format":1,"instance":"i3cm","start":"0.1.0","release":"2026.12","serial":3,"kernel":"0.11.3","postgresMajor":17,"kernelDigest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","dbDigest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","files":[],"complete":true}"#;
+
+#[test]
+fn the_manifest_agrees_with_the_choice_and_the_running_images() {
+    let (s, v, id) = backup_setup(false, OPEN);
+    let check = |s: &policy::ProxyState, doc: &serde_json::Value| {
+        put(
+            s,
+            &v,
+            &id,
+            "/backup",
+            &manifest(&serde_json::to_vec(doc).unwrap()),
+        )
+    };
+    assert!(matches!(check(&s, &manifest_doc()), policy::Verdict::Allow));
+    for (key, value) in [
+        ("serial", serde_json::json!(4)),
+        ("kernelDigest", serde_json::json!(KERNEL_2)),
+        ("instance", serde_json::json!("other")),
+        ("start", serde_json::json!("0.2.0")),
+        ("release", serde_json::json!("2026.11")),
+        ("kernel", serde_json::json!(null)),
+        ("postgresMajor", serde_json::json!(16)),
+    ] {
+        let mut doc = manifest_doc();
+        doc[key] = value;
+        assert_deny(&check(&s, &doc), "archive.content");
+    }
+    // The kernel still runs the image of the previous choice: the values of the previous
+    // choice are taken, those of the choice are not.
+    let mut prev = s.clone();
+    let f = prev.manifest_facts.as_mut().unwrap();
+    f.running.insert("kernel".into(), KERNEL_2.into());
+    let mut doc = manifest_doc();
+    doc["kernelDigest"] = serde_json::json!(KERNEL_2);
+    assert_deny(&check(&prev, &doc), "archive.content");
+    doc["serial"] = serde_json::json!(2);
+    doc["kernel"] = serde_json::json!(null);
+    doc["postgresMajor"] = serde_json::json!(null);
+    assert!(matches!(check(&prev, &doc), policy::Verdict::Allow));
+    // The kernel container is missing; an image outside both choices; no facts at all.
+    let mut gone = s.clone();
+    gone.manifest_facts
+        .as_mut()
+        .unwrap()
+        .running
+        .remove("kernel");
+    assert_deny(&check(&gone, &manifest_doc()), "archive.content");
+    let mut foreign = s.clone();
+    let k = "sha256:".to_string() + &"9".repeat(64);
+    foreign
+        .manifest_facts
+        .as_mut()
+        .unwrap()
+        .running
+        .insert("kernel".into(), k.clone());
+    let mut doc = manifest_doc();
+    doc["kernelDigest"] = serde_json::json!(k);
+    assert_deny(&check(&foreign, &doc), "archive.content");
+    let mut none = s.clone();
+    none.manifest_facts = None;
+    assert_deny(&check(&none, &manifest_doc()), "archive.content");
+}
 
 #[test]
 fn manifest_into_the_open_backup_closes_it() {

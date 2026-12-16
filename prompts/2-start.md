@@ -71,13 +71,14 @@ Check on the machine where the instance will run. `<rt>` is `podman` or `docker`
 | Found | What you do |
 |---|---|
 | Podman, rootless (`podman info --format '{{.Host.Security.Rootless}}'` is `true`) | use it; it is the recommended runtime |
-| `podman machine` in rootful mode (macOS, Windows) | use it; tell the person that the machine is what separates |
-| Docker (`docker version` works without `sudo`) | use it, and tell the person the drawbacks below |
-| only Apple's `container` or the container tool built into WSL | stop: "This runtime is not supported yet. Install Podman Desktop (recommended) or Docker Desktop, then start this prompt again." |
+| `podman machine`, rootless (macOS, Windows; its default) | use it; macOS and Windows are not tested yet |
+| `podman machine` in rootful mode | `i3cm-start` refuses it (`runtime.root_socket`). Ask the person before you switch it: `podman machine set --rootful=false` |
+| Docker rootless (Linux; `docker info --format '{{.SecurityOptions}}'` names `rootless`) | use it, and tell the person the drawback below |
+| Docker with a root daemon, Docker Desktop included | stop: "i3cm-start runs only on a runtime without root. Install Podman (on macOS and Windows Podman Desktop or `podman machine`), or switch Docker to rootless mode on Linux, then start this prompt again." |
+| only Apple's `container` or the container tool built into WSL | stop: "This runtime is not supported yet. Install Podman Desktop (recommended), then start this prompt again." |
 
-Drawbacks of Docker: it cannot enforce image signatures, so the check rests on `i3cm-start`
-alone. And unless `docker info --format '{{.SecurityOptions}}'` names `rootless`, the socket
-is equal to root on the machine, as is membership in the group `docker`.
+Drawback of Docker rootless: it cannot enforce image signatures, so the check rests on
+`i3cm-start` alone (the start says `notice runtime.no_signature_check`).
 
 **The socket.** Find it; do not guess.
 
@@ -86,8 +87,7 @@ is equal to root on the machine, as is membership in the group `docker`.
   computer. If `{{.Host.RemoteSocket.Exists}}` answers `false` on Linux,
   `systemctl --user enable --now podman.socket` turns it on. It is a unit of the person's
   account: ask before you run it.
-- Docker: `/var/run/docker.sock` (Docker Desktop: always this path); rootless Docker on Linux:
-  `$XDG_RUNTIME_DIR/docker.sock`.
+- Docker rootless (Linux): `$XDG_RUNTIME_DIR/docker.sock`.
 
 If a container `i3cm-start` or a volume `i3cm-start-state` exists, stop: there is an instance
 already. Tell the person what you found (`<rt> exec i3cm-start i3cm-start status`, if it

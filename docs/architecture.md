@@ -73,15 +73,20 @@ a child that has switched to 10001 for good.
 ### Restarts
 
 PID 1 restarts a child that ends, with a pause of 1 s that doubles up to 60 s. The pause starts
-over after a run of 60 s, or after an intended end. Three ends within the first second of a run,
-or a pause that has reached 60 s, give `halted child.crash_loop`, and the child is then tried
-every 60 s. A child that ends with exit 4 (a named case a person must decide) is not restarted
+over after a run of 60 s. Three ends within the first second of a run, or a pause that has
+reached 60 s, give `halted child.crash_loop`, and the child is then tried every 60 s. An
+intended end of the controller (exit 0 after at least 2 s) starts it again at once, but it is
+bounded, not trusted: it does not reset the pause, and more than twelve of them within 60 s give
+`child.crash_loop` as well. A child that ends with exit 4 (a named case a person must decide) is not restarted
 until the container restarts. The controller ends with exit 0 on purpose only after a run of at
 least 2 s (for example at the end of a `reset-state`); an exit 0 of the proxy always counts as a
 crash. On `SIGTERM` PID 1 gives the controller 20 s (of which it uses 15 s to revoke its start
 tokens) and the proxy 5 s, which is why the container needs `--stop-timeout 30`. The containers of
 the instance are not stopped: they keep running without supervision (no proxy, no reconcile)
-until the container starts again. To stop everything, run `stop-all` first
+until the container starts again, and PID 1 says so in its last line, `notice
+start.unsupervised`. This is on purpose: replacing `i3cm-start` must not take kernel and database
+down, an orderly stop of the instance does not fit into 27 s, and at shutdown of the host the
+runtime stops the containers itself. To stop everything, run `stop-all` first
 ([operator/README.md](operator/README.md#restarts)).
 
 ## Sockets and directories

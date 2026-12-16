@@ -61,8 +61,8 @@ pub const MAX_ADMIN_CONNECTIONS: usize = 8;
 /// Longest wait for a client to take one write of an answer; then the connection is closed
 /// and the gate set free.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
-/// After a writer gave up, how long new changing calls are turned away at most while a
-/// holder has the gate (as long as the longest stop).
+/// After a writer gave up, how long new changing calls are turned away at most (as long as
+/// the longest stop); a `reset-*` that gets the gate ends it earlier.
 pub const GATE_REFUSE_MAX: Duration = Duration::from_secs(600);
 /// Longest wait of `reset-state`, `reset-abort` and `reset-done` for the gate.
 pub const GATE_WAIT: Duration = Duration::from_secs(30);
@@ -149,6 +149,9 @@ pub struct Config {
     pub gate_wait: Duration,
     /// Deadline for reading the data volumes under the gate ([`GATE_RUNTIME_DEADLINE`]).
     pub gate_runtime_deadline: Duration,
+    /// After a writer gave up, how long new changing calls are turned away at most
+    /// ([`GATE_REFUSE_MAX`]).
+    pub gate_refuse_max: Duration,
     /// Time a client has to take one write of an answer ([`ANSWER_TIMEOUT`]).
     pub answer_timeout: Duration,
     /// Connections at `proxy.sock`.
@@ -212,10 +215,12 @@ pub struct Proxy {
     /// Writers waiting for the gate; changing calls that come meanwhile are refused at once
     /// (checked before the gate is taken, never while it is held).
     pub(crate) writers_waiting: AtomicUsize,
-    /// Calls holding the read side of the gate now.
+    /// Calls holding or about to take the read side of the gate: raised before the gate is
+    /// taken, lowered after it is set free.
     pub(crate) gate_holders: AtomicUsize,
     /// After a writer gave up (`reset.busy`): until when new changing calls are still turned
-    /// away while a holder has the gate; cleared once a `reset-*` gets the gate.
+    /// away. It ends only when a `reset-*` gets the gate or the time runs out, never when the
+    /// holders reach 0 (the repeated command must find the gate empty).
     pub(crate) refusing_until: Mutex<Option<Instant>>,
     pub(crate) ctl_connections: AtomicUsize,
     pub(crate) admin_connections: AtomicUsize,
@@ -291,7 +296,7 @@ pub(crate) fn source_of(name: &str) -> Source {
 
 pub(crate) fn parse_mode(m: &str) -> Option<Mode> {
     match m {
-        "solo" => Some(Mode::Solo),
+        "single" => Some(Mode::Single),
         "backend" => Some(Mode::Backend),
         _ => None,
     }
@@ -361,21 +366,24 @@ impl Answer {
 
 /// The read side of the gate, counted while held.
 pub(crate) struct GateRead<'a> {
-    _guard: std::sync::RwLockReadGuard<'a, ()>,
+    guard: Option<std::sync::RwLockReadGuard<'a, ()>>,
     holders: &'a AtomicUsize,
 }
 
 impl Drop for GateRead<'_> {
     fn drop(&mut self) {
+        // Set the gate free first, then lower the count: the count is never 0 while the
+        // gate is still held.
+        drop(self.guard.take());
         self.holders.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 impl Proxy {
-    /// The read side of the gate for a changing call. Refused at once while a writer waits,
-    /// and after a writer gave up for as long as a holder still has the gate (at most
-    /// [`GATE_REFUSE_MAX`], and only until a `reset-*` gets the gate): so the gate runs
-    /// empty and the repeated command gets it.
+    /// The read side of the gate for a changing call. In this order: the refusal is
+    /// checked (a writer waits, or a writer gave up less than `gate_refuse_max` ago and no
+    /// `reset-*` got the gate since), then the count of holders is raised, then the gate is
+    /// taken. So the gate runs empty and the repeated command gets it.
     pub(crate) fn read_gate(&self) -> Result<GateRead<'_>, Answer> {
         if self.writers_waiting.load(Ordering::SeqCst) > 0 {
             return Err(Answer::busy());
@@ -386,18 +394,19 @@ impl Proxy {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(t) = *until {
-                if Instant::now() < t && self.gate_holders.load(Ordering::SeqCst) > 0 {
+                if Instant::now() < t {
                     return Err(Answer::busy());
                 }
                 *until = None;
             }
         }
-        let guard = self.gate.read().unwrap_or_else(|p| p.into_inner());
         self.gate_holders.fetch_add(1, Ordering::SeqCst);
-        Ok(GateRead {
-            _guard: guard,
+        let mut taken = GateRead {
+            guard: None,
             holders: &self.gate_holders,
-        })
+        };
+        taken.guard = Some(self.gate.read().unwrap_or_else(|p| p.into_inner()));
+        Ok(taken)
     }
 
     /// The write side of the gate, waited for at most `gate_wait`; otherwise
@@ -411,11 +420,16 @@ impl Proxy {
                 Err(std::sync::TryLockError::Poisoned(p)) => break Ok(p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
-                        *self
+                        // The refusal begins with the first writer that gives up; a
+                        // repetition does not lengthen it.
+                        let mut until = self
                             .refusing_until
                             .lock()
-                            .unwrap_or_else(|p| p.into_inner()) =
-                            Some(Instant::now() + GATE_REFUSE_MAX);
+                            .unwrap_or_else(|p| p.into_inner());
+                        if until.is_none_or(|t| Instant::now() >= t) {
+                            *until = Some(Instant::now() + self.cfg.gate_refuse_max);
+                        }
+                        drop(until);
                         break Err(Answer::deny(
                             409,
                             "reset.busy",
@@ -503,6 +517,14 @@ impl Proxy {
                 format: 1,
                 ..PulledFile::default()
             });
+        if let Some(m) = stored_latch
+            .iter()
+            .flat_map(|l| l.mode.iter())
+            .find(|m| parse_mode(m).is_none())
+        {
+            // A state that says `solo` (or anything else) is read strictly: no migration.
+            return Err(invalid(format!("latch.json: unknown mode {m:?}")));
+        }
         let had_latch = stored_latch.is_some();
         let mut latch = stored_latch.unwrap_or_else(|| first_latch(&cfg));
         latch.avoid_subnets = cfg
@@ -924,6 +946,7 @@ impl Proxy {
             features: features_of(&l.release.features),
             now: (self.cfg.clock)(),
             highest_time: trustcheck::time::parse(&inner.trust.highest_time).unwrap_or(0),
+            manifest_facts: None,
         }
     }
 

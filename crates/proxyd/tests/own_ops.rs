@@ -359,19 +359,15 @@ fn the_choice_carries_its_images_and_the_previous_one() {
         format!("ghcr.io/i3cm-org/i3cm-base@sha256:{DIGEST}")
     );
     assert!(l.previous_release.is_none());
-    // A higher serial pushes the choice so far to the previous one.
+    // Before ready, with nothing of the instance created, a higher serial replaces the
+    // choice; the displaced choice does not become the previous one (no container carried
+    // it), with or without keepPrevious.
     assert_eq!(choose(r#"{"set":"2026.11"}"#).0, 200);
-    assert_eq!(r.proxy.latch().previous_release.unwrap().set, "2026.10");
-    // keepPrevious: the previous stays, the displaced choice goes.
+    assert!(r.proxy.latch().previous_release.is_none());
     assert_eq!(choose(r#"{"set":"2026.12","keepPrevious":true}"#).0, 200);
     let l = r.proxy.latch();
-    assert_eq!(
-        (
-            l.release.set.as_str(),
-            l.previous_release.unwrap().set.as_str()
-        ),
-        ("2026.12", "2026.10")
-    );
+    assert_eq!(l.release.set, "2026.12");
+    assert!(l.previous_release.is_none());
     // dropPrevious only together with the set chosen now.
     let (s, b) = choose(r#"{"set":"2026.11","dropPrevious":true}"#);
     assert_eq!(s, 403, "{b}");
@@ -551,17 +547,14 @@ fn the_choice_of_a_release_before_and_after_ready() {
     // Both switches together: refused.
     let (s, b) = choose(r#"{"set":"2026.10","keepPrevious":true,"dropPrevious":true}"#);
     assert_eq!((s, b["code"].as_str()), (400, Some("body.invalid")), "{b}");
-    // Before ready a higher serial is taken; keepPrevious without a previous release has no
-    // effect: the choice so far becomes the previous one.
+    // Before ready, with nothing created, a higher serial is taken; the choice so far does
+    // not become the previous one.
     update(2, &[("2026.10", 6), ("2026.11", 9)], &same);
     assert_eq!(choose(r#"{"set":"2026.10","keepPrevious":true}"#).0, 200);
     let (_, t) = get(&r.controller_socket, "/i3cm/trust");
     let brief = |v: &Value| json!({"set": v["set"], "serial": v["serial"]});
     assert_eq!(brief(&t["release"]), json!({"set": "2026.10", "serial": 6}));
-    assert_eq!(
-        brief(&t["previousRelease"]),
-        json!({"set": "2026.10", "serial": 4})
-    );
+    assert!(t["previousRelease"].is_null(), "{t}");
     assert!(t["release"]["images"]["kernel"].is_string(), "{t}");
     assert_eq!(
         send(&r.controller_socket, "POST", "/i3cm/ready", b"").0,

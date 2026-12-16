@@ -127,8 +127,9 @@ mod tests {
         let l = Layout::below(&base);
         std::fs::create_dir_all(&l.run_dir).unwrap();
         std::fs::create_dir_all(&l.proxy).unwrap();
-        let s =
-            start("backend --name i3cm.example.org --operator ops --avoid-subnet 192.168.178.0/24");
+        let s = start(
+            "up backend --name i3cm.example.org --operator ops --avoid-subnet 192.168.178.0/24",
+        );
         write_settings(&s, &l, &l.runtime_sockets[0], 10001).unwrap();
         let read = proxyd::settings::Settings::read(&l.settings, crate::sys::euid()).unwrap();
         assert_eq!(read.mode, ["backend"]);
@@ -153,8 +154,9 @@ mod tests {
         let base = temp_dir("args");
         let l = Layout::below(&base);
         std::fs::create_dir_all(&l.run_dir).unwrap();
-        let s =
-            start("solo --development --tenant acme --login eve --port 8091 --restore P-backup-1");
+        let s = start(
+            "up single --development --tenant acme --login eve --port 8091 --restore P-backup-1",
+        );
         let gid = unsafe { libc::getegid() };
         write_start_args(&s, &l, gid).unwrap();
         let p = l.run_dir.join(START_ARGS);
@@ -162,7 +164,7 @@ mod tests {
         assert_eq!(m.permissions().mode() & 0o777, 0o640);
         assert_eq!(m.gid(), gid);
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        assert_eq!(v["mode"], "solo");
+        assert_eq!(v["mode"], "single");
         assert_eq!(v["tenant"], "acme");
         assert_eq!(v["login"], "eve");
         assert_eq!(v["port"], 8091);

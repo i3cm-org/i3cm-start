@@ -52,6 +52,9 @@ struct Slot {
     stopped: bool,
     reminded: Option<Instant>,
     next_start: Instant,
+    /// When the intended ends (exit 0 after the minimum run) of the last [`ZERO_WINDOW`]
+    /// happened.
+    zero_ends: std::collections::VecDeque<Instant>,
 }
 
 /// The pause before the next start after `failures` crashes in a row: 1 s, doubling, at
@@ -73,6 +76,12 @@ pub const MAX_QUICK: u32 = 3;
 pub const CALM: Duration = Duration::from_secs(60);
 /// Pause between tries of a child in `child.crash_loop`.
 pub const SLOW_RETRY: Duration = Duration::from_secs(60);
+/// Intended ends (exit 0) are bounded, not recognised: more than [`MAX_ZERO_ENDS`] of them
+/// within [`ZERO_WINDOW`] are `child.crash_loop` (a controller that ends with 0 by mistake
+/// would otherwise be started again at once without end).
+pub const MAX_ZERO_ENDS: usize = 12;
+/// The window in which intended ends are counted.
+pub const ZERO_WINDOW: Duration = Duration::from_secs(60);
 /// How often a child stopped for good is reported again.
 pub const REMIND: Duration = Duration::from_secs(600);
 /// Exit code with which a child reports a case a person has to decide (not restarted).
@@ -102,6 +111,7 @@ impl Supervisor {
                     stopped: false,
                     reminded: None,
                     next_start: now,
+                    zero_ends: std::collections::VecDeque::new(),
                 })
                 .collect(),
             log,
@@ -203,19 +213,9 @@ impl Supervisor {
             Exit::Signal(n) => format!("signal {n}"),
         };
         // Two counters: ends within the first second (reset by a longer run), and the pause
-        // (1 s, doubling to 60 s; it starts over only after a run of 60 s or after an
-        // intended end).
-        let intended = exit == Exit::Code(0) && s.spec.intended_exit.is_some_and(|d| ran >= d);
-        if intended {
-            s.quick = 0;
-            s.failures = 0;
-            s.next_start = now;
-            (self.log)(format!(
-                "notice child.ended {} (exit 0); started again at once",
-                s.spec.name
-            ));
-            return true;
-        }
+        // (1 s, doubling to 60 s; it starts over only after a run of 60 s). An intended end
+        // starts the child again at once and leaves the pause as it is: it is bounded, not
+        // recognised, so a child that ends with 0 by mistake does not reset its pause.
         if ran >= QUICK {
             s.quick = 0;
         } else {
@@ -223,6 +223,35 @@ impl Supervisor {
         }
         if ran >= CALM {
             s.failures = 0;
+        }
+        let intended = exit == Exit::Code(0) && s.spec.intended_exit.is_some_and(|d| ran >= d);
+        if intended {
+            while s
+                .zero_ends
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= ZERO_WINDOW)
+            {
+                s.zero_ends.pop_front();
+            }
+            s.zero_ends.push_back(now);
+            if s.zero_ends.len() > MAX_ZERO_ENDS {
+                s.next_start = now + SLOW_RETRY;
+                (self.log)(format!(
+                    "notice child.crash_loop {} ended with exit 0 {} times within {} s; next \
+                     try in {} s; next: read its last lines and fix the cause",
+                    s.spec.name,
+                    s.zero_ends.len(),
+                    ZERO_WINDOW.as_secs(),
+                    SLOW_RETRY.as_secs()
+                ));
+                return true;
+            }
+            s.next_start = now;
+            (self.log)(format!(
+                "notice child.ended {} (exit 0); started again at once",
+                s.spec.name
+            ));
+            return true;
         }
         s.failures += 1;
         let pause = backoff(s.failures);

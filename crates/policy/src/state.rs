@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Single seat.
-    Solo,
+    Single,
     /// Backend for several people.
     Backend,
 }
@@ -240,7 +240,7 @@ pub struct ProxyState {
     pub development: bool,
     /// One-way flag "ready".
     pub ready: bool,
-    /// Port of the UI at `127.0.0.1` (`solo`, `--behind-proxy`).
+    /// Port of the UI at `127.0.0.1` (`single`, `--behind-proxy`).
     pub port: u16,
     /// HTTP port of the reverse proxy.
     pub http_port: u16,
@@ -292,6 +292,46 @@ pub struct ProxyState {
     /// Highest time the proxy has seen so far (clock values and accepted metadata); a clock
     /// set back does not revive expired metadata.
     pub highest_time: i64,
+    /// What the manifest of a backup is checked against; filled by the proxy only for the
+    /// `PUT` of the manifest (it reads the running images under the gate). Without it no
+    /// manifest is taken.
+    pub manifest_facts: Option<ManifestFacts>,
+}
+
+/// The facts a backup manifest must agree with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ManifestFacts {
+    /// The version of `i3cm-start` that runs.
+    pub start: String,
+    /// The choice, then the previous choice.
+    pub choices: Vec<ChoiceFacts>,
+    /// Digest (`sha256:<hex>`) of the image of the running base containers `kernel` and
+    /// `db`, as the runtime names them (`inspect`); a missing role means no such container
+    /// or an image without digest.
+    pub running: BTreeMap<String, String>,
+}
+
+/// One release choice as the manifest names it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChoiceFacts {
+    /// Set.
+    pub set: String,
+    /// Serial.
+    pub serial: u64,
+    /// Version of the kernel image, if the choice knows it.
+    pub kernel: Option<String>,
+    /// Leading whole number of the version of the `db` image, if the choice knows it.
+    pub postgres_major: Option<u64>,
+    /// Digest (`sha256:<hex>`) of the `kernel` image of the choice.
+    pub kernel_digest: Option<String>,
+    /// Digest (`sha256:<hex>`) of the `db` image of the choice.
+    pub db_digest: Option<String>,
+}
+
+/// The leading whole number of a version (`17.2` → 17).
+pub fn postgres_major(version: &str) -> Option<u64> {
+    let digits: String = version.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 impl ProxyState {

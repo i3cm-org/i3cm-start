@@ -6,10 +6,11 @@ Start i3cm with Podman:
 podman run --rm -it -v $XDG_RUNTIME_DIR/podman/podman.sock:/run/podman.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
 ```
 
-With Docker:
+With rootless Docker (Linux only; a Docker with a root daemon, Docker Desktop included, is
+refused):
 
 ```sh
-docker run --rm -it -v /var/run/docker.sock:/run/docker.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
+docker run --rm -it -v $XDG_RUNTIME_DIR/docker.sock:/run/docker.sock ghcr.io/i3cm-org/i3cm-start:<version> up single
 ```
 
 > **Status:** pre-release. The image is not published yet, and these two short commands are

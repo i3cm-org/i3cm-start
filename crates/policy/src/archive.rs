@@ -355,15 +355,19 @@ fn check_content(
             }
         }
         (ArchiveTarget::Pkg, n) if n != TRUSTED_KEYS => return check_package(state, n, content),
-        (ArchiveTarget::BackupManifest, _) => check_manifest(content)?,
+        (ArchiveTarget::BackupManifest, _) => check_manifest(state, content)?,
         _ => {}
     }
     Ok(None)
 }
 
-/// `manifest.json`: strict JSON object with `format: 1` and `complete: true`. The checksums
-/// inside come from `db-cli`; the proxy does not check them.
-fn check_manifest(content: &[u8]) -> Check {
+/// `manifest.json`: strict JSON object with `format: 1` and `complete: true`; `instance` and
+/// `start` of this instance and build; `kernelDigest` and `dbDigest` equal to the images of
+/// the running base containers `kernel` and `db`, and those belong to the choice or the
+/// previous choice, whose `release`, `serial`, `kernel` and `postgresMajor` the manifest
+/// names. The checksums in `files` come from `db-cli`; the proxy does not check them, nor
+/// `mode`, `development` and `created`.
+fn check_manifest(state: &ProxyState, content: &[u8]) -> Check {
     json::check_no_duplicate_keys(content).map_err(|e| crate::Denial {
         code: "archive.content",
         detail: format!("manifest.json: {e}"),
@@ -374,14 +378,47 @@ fn check_manifest(content: &[u8]) -> Check {
     })?;
     let ok = v.get("format").and_then(serde_json::Value::as_u64) == Some(1)
         && v.get("complete").and_then(serde_json::Value::as_bool) == Some(true);
-    if ok {
-        Ok(())
-    } else {
-        deny(
+    if !ok {
+        return deny(
             "archive.content",
             "manifest.json needs format 1 and complete true",
-        )
+        );
     }
+    let bad = |what: String| deny("archive.content", format!("manifest.json: {what}"));
+    let Some(facts) = &state.manifest_facts else {
+        return bad("the running images could not be compared".into());
+    };
+    let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    if text("instance") != Some(state.instance.as_str()) {
+        return bad("instance is not this instance".into());
+    }
+    if text("start") != Some(facts.start.as_str()) {
+        return bad(format!("start is not {}", facts.start));
+    }
+    let (Some(kernel), Some(db)) = (facts.running.get("kernel"), facts.running.get("db")) else {
+        return bad("the kernel or the database container of the base set is missing".into());
+    };
+    if text("kernelDigest") != Some(kernel.as_str()) || text("dbDigest") != Some(db.as_str()) {
+        return bad("kernelDigest and dbDigest are not the images that run".into());
+    }
+    let Some(c) = facts.choices.iter().find(|c| {
+        c.kernel_digest.as_deref() == Some(kernel.as_str())
+            && c.db_digest.as_deref() == Some(db.as_str())
+    }) else {
+        return bad("the running images belong to neither the choice nor the previous one".into());
+    };
+    let same = text("release") == Some(c.set.as_str())
+        && v.get("serial").and_then(serde_json::Value::as_u64) == Some(c.serial)
+        && v.get("kernel") == Some(&c.kernel.clone().map_or(serde_json::Value::Null, Into::into))
+        && v.get("postgresMajor")
+            == Some(&c.postgres_major.map_or(serde_json::Value::Null, Into::into));
+    if !same {
+        return bad(format!(
+            "release, serial, kernel and postgresMajor are not those of {} serial {}",
+            c.set, c.serial
+        ));
+    }
+    Ok(())
 }
 
 /// A package file (or its signature) is accepted when a verified list names exactly this

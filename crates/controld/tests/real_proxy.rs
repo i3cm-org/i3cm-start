@@ -637,6 +637,36 @@ fn one_shot_containers_start_once_and_are_checked_again_at_the_start() {
         .all(|x| !x.name.starts_with("i3cm-basis-kernel-cli-")));
 }
 
+/// A manifest that names what runs: this instance, this version of `i3cm-start` and the
+/// choice whose kernel and database images the base set runs.
+fn manifest_of(proxy: &proxyd::Proxy) -> Vec<u8> {
+    let l = proxy.latch();
+    let r = &l.release;
+    let major = r
+        .versions
+        .get("db")
+        .and_then(|v| policy::state::postgres_major(v));
+    let digest = |role: &str| {
+        r.images
+            .get(role)
+            .and_then(|i| i.split_once('@'))
+            .map(|(_, d)| d.to_string())
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "format": 1,
+        "instance": l.instance,
+        "start": env!("CARGO_PKG_VERSION"),
+        "release": r.set,
+        "serial": r.serial,
+        "kernel": r.versions.get("kernel"),
+        "postgresMajor": major,
+        "kernelDigest": digest("kernel"),
+        "dbDigest": digest("db"),
+        "complete": true,
+    }))
+    .unwrap()
+}
+
 #[test]
 fn closing_a_backup_and_starting_a_writer_exclude_each_other() {
     use policy::commands::DbCommand;
@@ -659,7 +689,7 @@ fn closing_a_backup_and_starting_a_writer_exclude_each_other() {
         0o444,
         policy::template::POSTGRES_UID,
         policy::template::POSTGRES_UID,
-        br#"{"format":1,"complete":true}"#,
+        &manifest_of(proxy),
     );
     let code = |e: controld::stop::Stop| refused_code(&e);
     // (a) A writer created while the backup is open, started after the manifest.
@@ -866,7 +896,7 @@ fn w1_closing_starting_and_deleting_at_once_exclude_each_other() {
         0o444,
         policy::template::POSTGRES_UID,
         policy::template::POSTGRES_UID,
-        br#"{"format":1,"complete":true}"#,
+        &manifest_of(proxy),
     );
     let put = |n: &str| {
         proxy_send(
@@ -1566,8 +1596,8 @@ fn kernel_image_of(f: &Fakes) -> Option<String> {
 }
 
 #[test]
-fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleaned_up_last() {
-    let mut f = Fakes::with_real_proxy("previous-choice");
+fn before_ready_what_is_created_fixes_the_choice_and_a_foreign_image_never_becomes_ready() {
+    let mut f = Fakes::with_real_proxy("choice-fixed");
     // The first start stops in the kernel stage, before ready: the kernel container
     // carries the image of serial 3.
     f.w().kernel_start_fails = true;
@@ -1575,9 +1605,6 @@ fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleane
     assert!(c.run().is_err());
     drop(c);
     f.w().kernel_start_fails = false;
-    let old = format!("{BASE}@sha256:{}", digest(0x22));
-    let new = format!("{BASE}@sha256:{}", digest(0x99));
-    assert_eq!(kernel_image_of(&f).as_deref(), Some(old.as_str()));
     // Something is created, so the controller keeps the choice for this start: the higher
     // serial makes the package stage wait with release.gone.
     raise_serial(&mut f, 4);
@@ -1585,14 +1612,90 @@ fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleane
     let mut c = Ctl::new(f.config());
     let e = c.run().unwrap_err();
     assert_eq!(e.code(), "release.gone", "{e}");
-    // A choice changed by another way (as an upgrade will): the proxy takes the higher serial
-    // before ready, and serial 3 becomes the previous choice.
+    // The proxy itself refuses the higher serial while objects exist; the choice stays,
+    // without a previous one.
     let r = c
         .proxy
         .call("POST", "/i3cm/release", br#"{"set":"2026.12"}"#)
         .unwrap();
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json().unwrap()["code"], "release.fixed");
+    let l = f.proxyd.as_ref().unwrap().proxy.latch();
+    assert_eq!(l.release.serial, 3);
+    assert!(l.previous_release.is_none());
+    assert!(!l.ready);
     drop(c);
+    // A state with an empty choice (as an earlier build could leave it): the first choice
+    // is taken although objects exist, without a previous one. The kernel container carries
+    // an image this choice does not name: the instance does not become ready, and the way
+    // out named is only the one with the person.
+    let dir = f.dir.join("state/proxy");
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&dir).unwrap().uid()
+    };
+    let mut l: proxyd::store::Latch = proxyd::store::read(&dir, proxyd::store::LATCH, uid)
+        .unwrap()
+        .unwrap();
+    l.release = proxyd::store::ReleaseDoc::default();
+    l.previous_release = None;
+    proxyd::store::write(&dir, proxyd::store::LATCH, &l).unwrap();
+    f.restart_proxy();
+    let mut c = Ctl::new(f.config());
+    let e = c.run().unwrap_err();
+    assert_eq!(e.code(), "basis.drift", "{e}");
+    assert!(e.detail().contains("i3cm-basis-kernel"), "{e}");
+    assert!(e.next().contains("reset-state --confirm"), "{e}");
+    assert!(!e.next().contains("repair"), "{e}");
+    let l = f.proxyd.as_ref().unwrap().proxy.latch();
+    assert_eq!(l.release.serial, 4);
+    assert!(l.previous_release.is_none());
+    assert!(!l.ready);
+    assert!(!c.log.done("S6"));
+}
+
+#[test]
+fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleaned_up_last() {
+    let mut f = Fakes::with_real_proxy("previous-choice");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    drop(c);
+    let old = format!("{BASE}@sha256:{}", digest(0x22));
+    let new = format!("{BASE}@sha256:{}", digest(0x99));
+    assert_eq!(kernel_image_of(&f).as_deref(), Some(old.as_str()));
+    raise_serial(&mut f, 4);
+    f.repo.publish(2);
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    drop(c);
+    // A choice changed after ready by another way (as an upgrade with an approval will):
+    // the proxy's state carries serial 4 as the choice and serial 3 as the previous one.
+    let dir = f.dir.join("state/proxy");
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&dir).unwrap().uid()
+    };
+    let mut l: proxyd::store::Latch = proxyd::store::read(&dir, proxyd::store::LATCH, uid)
+        .unwrap()
+        .unwrap();
+    assert!(l.ready);
+    let row = l
+        .releases
+        .iter()
+        .find(|r| r.set == "2026.12")
+        .unwrap()
+        .clone();
+    assert_eq!(row.serial, 4);
+    l.previous_release = Some(l.release.clone());
+    l.release = proxyd::store::ReleaseDoc {
+        set: row.set,
+        serial: row.serial,
+        features: row.features,
+        images: row.images,
+        versions: row.versions,
+    };
+    proxyd::store::write(&dir, proxyd::store::LATCH, &l).unwrap();
+    f.restart_proxy();
     let mut c = Ctl::new(f.config());
     c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     assert_eq!(c.choice.as_ref().unwrap().serial, 4);

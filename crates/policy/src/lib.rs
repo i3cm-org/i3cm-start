@@ -23,6 +23,7 @@
 pub mod archive;
 pub mod commands;
 pub mod create;
+pub mod host;
 pub mod image;
 mod json;
 pub mod launch;

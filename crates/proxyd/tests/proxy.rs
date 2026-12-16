@@ -700,7 +700,7 @@ fn admin_socket_commands() {
     assert_eq!(send(&r.admin_socket, "POST", "/admin/unknown", b"").0, 403);
     let (s, state) = send(&r.admin_socket, "GET", "/admin/state", b"");
     assert_eq!(s, 200);
-    assert_eq!(state["mode"], json!(["solo"]));
+    assert_eq!(state["mode"], json!(["single"]));
     assert_eq!(state["port"], 8090);
     assert!(state.get("sha256").is_none());
     // reset-state empties the approvals.

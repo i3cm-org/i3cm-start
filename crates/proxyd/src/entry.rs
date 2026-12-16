@@ -75,6 +75,7 @@ pub fn run(path: &str) -> ! {
         boot_clock: Arc::new(crate::boot_seconds),
         gate_wait: crate::GATE_WAIT,
         gate_runtime_deadline: crate::GATE_RUNTIME_DEADLINE,
+        gate_refuse_max: crate::GATE_REFUSE_MAX,
         answer_timeout: crate::ANSWER_TIMEOUT,
         clock: Arc::new(|| {
             SystemTime::now()

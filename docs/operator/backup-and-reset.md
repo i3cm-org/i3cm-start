@@ -74,16 +74,27 @@ What happens:
 3. The command renames `ctl/` to `ctl.discarded-<UTC time>-<id>/`, as user 0.
 4. The controller ends. PID 1 creates a new `ctl/` and starts it again; it waits with
    `waiting reset.finishing`.
-5. The proxy checks the data volumes once more and closes the window. The controller begins
-   again at stage 0.
+5. The proxy checks data volumes and containers once more and closes the window. The
+   controller begins again at stage 0.
 
 Lists of your own and the versions of all lists stay with the proxy. The set-aside directory
 contains secrets (the database password, tokens, invitation links). Remove it yourself when you
 no longer need it.
 
-If the command is interrupted, run it again: it continues the same reset with the same id. If the
-proxy is busy with older calls for more than 30 s, the command ends with exit 5 `reset.busy` and
-nothing changes; run it again. If the controller does not end after the rename, the command ends
+If the command is interrupted, run it again: it continues the same reset with the same id.
+
+**The command may wait up to 10 minutes and 30 s.** The proxy lets step 2 (and the end of the
+window, or of an abort) wait at most 30 s for calls of the controller that are still under way.
+If they take longer, the proxy turns new changing calls away (`409 reset.busy`), and the command
+tries again by itself, with one line per minute, until the calls under way are done. It begins
+new tries for up to 10 minutes; each try waits up to 30 s. Before each try it renews the rest of
+the controller, so the controller does not begin its passes again meanwhile. After 10 minutes
+the command ends with exit 5 `reset.busy`, takes the rest of the controller back and nothing
+changes; run it again. The longest call that can hold this up is a `stop` with its grace of up to
+600 s. If you interrupt the command while it waits, the proxy keeps turning changing calls of the
+controller away until its 10 minutes are over (the controller tries again in its next pass;
+reading, `status` and the running containers are not affected). A second `reset-state` while the
+first one runs ends at once with exit 5, without trying again. If the controller does not end after the rename, the command ends
 with exit 1 `reset.controller_alive`; run it again or restart the container.
 
 ### `reset-state --abort`

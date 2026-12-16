@@ -268,7 +268,7 @@ fn check(state: &ProxyState, view: &RuntimeView, req: &Request<'_>) -> Check<For
             no_body()?;
             own_container(state, view, id)?;
             if let Some(t) = query.get("t") {
-                if !t.parse::<u64>().is_ok_and(|n| n <= MAX_STOP_GRACE) {
+                if !stop_grace(t).is_some_and(|n| n <= MAX_STOP_GRACE) {
                     return deny("query.invalid", "stop grace out of range");
                 }
             }
@@ -512,6 +512,16 @@ pub fn normalize_path(path: &str) -> Check<Vec<String>> {
         return deny("path.invalid", "path has no endpoint");
     }
     Ok(segs[1..].iter().map(|s| s.to_string()).collect())
+}
+
+/// The grace of a `stop` (`t`, decoded): one to four decimal digits, nothing else (no sign,
+/// no space). The proxy's window reads it with the same function.
+pub fn stop_grace(t: &str) -> Option<u64> {
+    if (1..=4).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit()) {
+        t.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// Parses the query: `key=value` pairs, percent and `+` decoded, no duplicate keys.

@@ -37,7 +37,7 @@ with exit 2 `terminal.missing`.
 | `start-all` | lifts `stop-all` and starts the base set in order (database, kernel, UI); finishes an open kernel restart first. Twice: 0 |
 | `repair [--confirm]` | shows, per container of the base set, how it differs from the choice (exit 0). With `--confirm` it replaces the containers that drifted; see below |
 | `backup` | a checked backup into a new volume `P-backup-<UTC time>`; see [backup-and-reset.md](backup-and-reset.md) |
-| A `reset-state --confirm` \| `reset-state --abort` | sets the controller's state aside and begins again, without data; or aborts a begun reset. Only in the cases that name it; see [backup-and-reset.md](backup-and-reset.md#reset-state) |
+| A `reset-state --confirm` \| `reset-state --abort` | sets the controller's state aside and begins again, without data; or aborts a begun reset. Only in the cases that name it, and only when no container and no data volume of the instance is left (exit 3 `reset.containers_present`, `reset.data_present`). It may wait up to 10 minutes and 30 s for calls under way, with one line per minute; see [backup-and-reset.md](backup-and-reset.md#reset-state) |
 | A `trust-reset --list <name> --confirm` | the proxy forgets the version of one list; the way out of `trust.stale`; see [backup-and-reset.md](backup-and-reset.md#trust-reset) |
 | A `add-cert --name <k> --url <u> --registry <p>… [--module-prefix <m>] [--module-key <hex>]… --expect-sha256 <hex>` | notes a list of your own; its `root.json` comes on stdin (at most 1 MiB) |
 | A T `confirm-cert --name <k>` | puts a noted list into force after you type its name again |
@@ -106,7 +106,7 @@ taken in this process, `repair` ends with exit 3 (`start.no_release` or `image.n
 | 0 | done, or nothing to do |
 | 1 | error without a class of its own (also `command.not_implemented`) |
 | 2 | wrong call: command, switch, form of a value; a command that needs a terminal without one |
-| 3 | a prerequisite is missing; nothing was changed |
+| 3 | a prerequisite is missing; nothing was changed (also `proxy.unavailable`, `runtime.root_socket`, `reset.containers_present`) |
 | 4 | halted: a named case is open and a person has to decide ([halts.md](halts.md)) |
 | 5 | busy: another operation runs, the start is not ready yet, or a reset is under way |
 | 6 | the kernel is not reachable for the moment |

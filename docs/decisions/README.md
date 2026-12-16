@@ -23,7 +23,7 @@ A record that settles its open questions later keeps its date and adds a line "U
 | [0007](0007-approvals-only-from-the-person.md) | Approvals come only from the person at the machine | accepted |
 | [0008](0008-reset-window.md) | A reset freezes the proxy for the controller | accepted |
 | [0009](0009-no-silent-fallback.md) | No silent fallback; every stop names the next step | accepted |
-| [0010](0010-podman-rootless-recommended-docker-with-drawbacks.md) | Podman rootless is recommended; Docker works with stated drawbacks | proposed |
+| [0010](0010-podman-rootless-recommended-docker-with-drawbacks.md) | Podman rootless is recommended; Docker only rootless, with stated drawbacks | proposed |
 | [0011](0011-one-build-two-profiles.md) | One build, two profiles: single seat and backend | proposed |
 | [0012](0012-images-signed-with-a-fixed-key.md) | Images are signed with a fixed key, without a transparency log | proposed |
 | [0013](0013-build-on-push-sign-on-tag.md) | Pushes build without secrets; the tag signs and publishes | accepted |

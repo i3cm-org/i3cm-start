@@ -24,9 +24,8 @@ The full table is in the [README](../../README.md#switches). Built in this relea
 - `up backend` with `--name`, `--operator`, `--behind-proxy`, `--http-port`, `--https-port` and
   `--tls-cert`: the switches are parsed, and the start halts with `start.profile_unavailable`.
 - `--replace` belongs to the starter; on the lasting container it halts with `call.invalid`.
-- `--restore <volume>` is parsed but not carried out by this build: the start runs as without
-  it and creates an empty instance, without a warning. This is a known defect; do not use the
-  switch yet.
+- `--restore <volume>` is not built yet: a start with it halts with
+  `start.restore_unavailable` and creates nothing. Start without it for an empty instance.
 
 The command takes no secret as an argument and asks no question. At the first start the
 switches are written to `ctl/start.yaml`. A later start with other switches halts with
@@ -41,7 +40,7 @@ One key per line, each value in JSON notation (valid YAML). It holds no secrets.
 | Key | Meaning |
 |---|---|
 | `format` | always 1 |
-| `instance`, `mode`, `development` | name, profile (`solo` or `backend`; the command and the messages call the single-seat profile `single`; *planned:* `single` here as well, without an alias), development instance |
+| `instance`, `mode`, `development` | name, profile (`single` or `backend`; any other value, such as `solo` from an earlier build, halts with `state.invalid`), development instance |
 | `listen`, `tls` | `loopback` or `public`; `none`, `acme`, `cert` or `external` |
 | `port`, `publicName`, `behindProxy`, `httpPort`, `httpsPort`, `tlsCert` | how the instance is reached |
 | `tenant`, `login`, `operator`, `operatorTenant` | the working tenant and the first person (no operator tenant in this build: `null`) |
@@ -91,7 +90,8 @@ None of these can be changed from the command line.
 | a caller taking an answer of the proxy | 60 s |
 | the reset gate | 30 s for a reset call to get it; 10 s for the runtime to list the data volumes; refusal of new calls for at most 10 minutes after a writer gave up |
 | stop of the container | 20 s for the controller (15 s of them to revoke start tokens), 5 s for the proxy: use `--stop-timeout 30` |
-| restart of a crashed process | 1 s doubling to 60 s; `child.crash_loop` after three ends in the first second or at a 60 s pause |
+| restart of a crashed process | 1 s doubling to 60 s; `child.crash_loop` after three ends in the first second, at a 60 s pause, or after more than twelve ends of the controller with exit 0 within 60 s |
+| `reset-state` waiting for calls under way | up to 10 minutes of new tries, each waiting up to 30 s at the proxy |
 | clock of the host | a lag of more than 24 hours behind the highest time seen halts with `clock.backwards` |
 
 ## Sizes

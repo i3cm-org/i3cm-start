@@ -71,7 +71,7 @@ pub fn did(s: &str) -> DeploymentId {
     DeploymentId::new(s).unwrap()
 }
 
-/// A development instance `i3cm` in `solo`, before "ready", on rootless Podman.
+/// A development instance `i3cm` in `single`, before "ready", on rootless Podman.
 pub fn solo_dev() -> ProxyState {
     named_state("i3cm")
 }
@@ -113,7 +113,7 @@ pub fn named_state(instance: &str) -> ProxyState {
     ProxyState {
         instance: InstanceName::new(instance).unwrap(),
         host_id: None,
-        modes: vec![Mode::Solo],
+        modes: vec![Mode::Single],
         development: true,
         ready: false,
         port: 8090,
@@ -195,6 +195,7 @@ pub fn named_state(instance: &str) -> ProxyState {
         features: Features::default(),
         now: NOW,
         highest_time: NOW,
+        manifest_facts: None,
     }
 }
 

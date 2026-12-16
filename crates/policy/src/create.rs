@@ -823,7 +823,7 @@ fn check_sysctls(role: Role, hc: &HostConfig) -> Check {
 /// Whether the role may publish the local UI port in at least one of the current modes.
 fn may_publish_local(state: &ProxyState, role: Role) -> bool {
     let local_mode =
-        state.has_mode(Mode::Solo) || (state.has_mode(Mode::Backend) && state.behind_proxy);
+        state.has_mode(Mode::Single) || (state.has_mode(Mode::Backend) && state.behind_proxy);
     match role {
         Role::Kernel => local_mode && state.features.kernel_serves_ui,
         Role::Ui => local_mode && !state.features.kernel_serves_ui,
@@ -970,7 +970,7 @@ fn check_env(
                     "I3CM_PUBLIC_URL" => check_public_url(state, value)?,
                     "I3CM_TRUSTED_PROXIES" => check_basis_subnet(state, view, key, value)?,
                     "I3CM_SOLO_PEERS" => {
-                        if !state.modes.contains(&crate::state::Mode::Solo) {
+                        if !state.modes.contains(&crate::state::Mode::Single) {
                             return deny(
                                 "env.solo_peers",
                                 "I3CM_SOLO_PEERS belongs to the profile single only",
@@ -1022,11 +1022,11 @@ fn check_database_url(state: &ProxyState, value: &str) -> Check {
     }
 }
 
-// `http://localhost:<port>` only while `solo` is one of the modes; `https://<publicName>`
+// `http://localhost:<port>` only while `single` is one of the modes; `https://<publicName>`
 // only when a public name is set (build rules of the specification).
 fn check_public_url(state: &ProxyState, value: &str) -> Check {
     let local = format!("http://localhost:{}", state.port);
-    if state.has_mode(Mode::Solo) && value == local {
+    if state.has_mode(Mode::Single) && value == local {
         return Ok(());
     }
     if let Some(public) = &state.public_name {

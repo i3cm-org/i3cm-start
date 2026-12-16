@@ -407,7 +407,7 @@ fn proxy_state(org_root: &[u8], acme_root: &[u8]) -> policy::ProxyState {
     ProxyState {
         instance: policy::names::InstanceName::new("i3cm").unwrap(),
         host_id: None,
-        modes: vec![Mode::Solo],
+        modes: vec![Mode::Single],
         development: false,
         ready: false,
         port: 8090,
@@ -446,6 +446,7 @@ fn proxy_state(org_root: &[u8], acme_root: &[u8]) -> policy::ProxyState {
         features: Features::default(),
         now: now(),
         highest_time: now(),
+        manifest_facts: None,
     }
 }
 
