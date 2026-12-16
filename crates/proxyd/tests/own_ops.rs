@@ -836,8 +836,85 @@ fn the_distribution_of_a_podman_machine_is_read_once_per_probe() {
         b"",
     );
     assert_eq!(s, 403);
-    assert_ne!(get(&r.admin_socket, "/i3cm/runtime-distribution").0, 200);
+    let (s, v) = get(&r.admin_socket, "/i3cm/runtime-distribution");
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (403, Some("endpoint.not_allowed")),
+        "{v}"
+    );
     assert_eq!(libpod_reads(&e).len(), 2);
+}
+
+#[test]
+fn a_fresh_info_drops_the_held_distribution() {
+    // The controller judges the class from `/info` and the distribution of the same moment:
+    // each `GET /info` it reads drops what the proxy held.
+    let f = recording("podman-machine-rootful-macos.json");
+    let e = distribution_env(
+        "distribution-info",
+        f["version"].clone(),
+        (200, serde_json::to_vec(&f["libpod_info"]).unwrap()),
+    );
+    let r = e.start();
+    let ok = |r: &proxyd::Running| {
+        let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution");
+        assert_eq!(s, 200, "{v}");
+    };
+    ok(&r);
+    ok(&r);
+    assert_eq!(libpod_reads(&e).len(), 1);
+    assert_eq!(get(&r.controller_socket, "/v1.44/info").0, 200);
+    ok(&r);
+    assert_eq!(libpod_reads(&e).len(), 2);
+    ok(&r);
+    assert_eq!(libpod_reads(&e).len(), 2);
+}
+
+#[test]
+fn docker_desktop_gets_no_tool_container() {
+    // The proxy's own probe of a recorded Docker Desktop: Docker, no UID block per
+    // deployment, so the role `tool` is refused before anything else about the container.
+    let f = recording("docker-desktop-macos.json");
+    let (version, info) = (f["version"].clone(), f["info"].clone());
+    let handler: Handler = std::sync::Arc::new(move |r: &Recorded| match r.path() {
+        "/v1.44/version" => Some((200, serde_json::to_vec(&version).unwrap())),
+        "/v1.44/info" => Some((200, serde_json::to_vec(&info).unwrap())),
+        _ => None,
+    });
+    let e = env_with("desktop-tool", Some(handler));
+    let mut cfg = e.config(true);
+    cfg.block_limit = None;
+    let r = proxyd::start(cfg).unwrap();
+    let body = json!({
+        "Image": format!("ghcr.io/i3cm-org/tool@sha256:{}", "3".repeat(64)),
+        "User": "10000:10000",
+        "Labels": {
+            "i3cm.instance": "i3cm", "i3cm.host": "", "i3cm.deployment": "d0000000001",
+            "i3cm.role": "tool", "i3cm.spec": "a".repeat(64), "i3cm.block": "2"
+        },
+        "HostConfig": {
+            "ReadonlyRootfs": true, "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"], "LogConfig": {"Type": "json-file"},
+            "Memory": 268435456, "MemorySwap": 268435456, "NanoCpus": 500000000,
+            "PidsLimit": 128, "Ulimits": [{"Name": "nofile", "Soft": 1024, "Hard": 1024}]
+        }
+    });
+    let (s, v) = send(
+        &r.controller_socket,
+        "POST",
+        "/v1.44/containers/create?name=i3cm-d0000000001-tool",
+        &serde_json::to_vec(&body).unwrap(),
+    );
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (403, Some("role.no_isolation")),
+        "{v}"
+    );
+    assert!(
+        e.runtime.all().iter().all(|r| r.method == "GET"),
+        "{:?}",
+        e.runtime.all()
+    );
 }
 
 #[test]

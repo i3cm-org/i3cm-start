@@ -322,10 +322,15 @@ impl Proxy {
 
     /// `GET /i3cm/runtime-distribution`: the distribution of a Podman in rootful mode, read by
     /// the proxy (the controller never calls below `/libpod/`). The outer error is no answer
-    /// at all; the inner one the code of the proxy (or of an answer that is not two strings),
-    /// which the rule counts as root on the host.
+    /// at all, or the proxy's word that the runtime itself gave none (`runtime.unavailable`:
+    /// the runtime dropped out, which says nothing about its distribution); the inner one the
+    /// code of the proxy (or of an answer that is not two strings), which the rule counts as
+    /// root on the host.
     pub fn runtime_distribution(&self) -> Result<Result<policy::host::Distribution, String>, Stop> {
         let r = self.call("GET", "/i3cm/runtime-distribution", &[])?;
+        if !r.ok() && r.code().as_deref() == Some("runtime.unavailable") {
+            return Err(Proxy::refused("GET /i3cm/runtime-distribution", &r));
+        }
         if !r.ok() {
             return Ok(Err(r
                 .code()

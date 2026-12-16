@@ -775,7 +775,7 @@ impl Shared {
                     Err(e) => {
                         missing = true;
                         items.push(json!({"id": "runtime.rootless", "state": "open",
-                            "next": format!("/info gave no answer ({})", e.detail())}));
+                            "next": format!("the runtime's answer could not be read ({})", e.detail())}));
                     }
                 }
             }

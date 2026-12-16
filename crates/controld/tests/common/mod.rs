@@ -333,6 +333,9 @@ pub struct World {
     pub libpod_info: (u16, Vec<u8>),
     /// Calls of `GET /i3cm/runtime-distribution` the fake proxy answered.
     pub distribution_calls: u32,
+    /// An answer of the fake proxy to `GET /i3cm/runtime-distribution` in place of its own
+    /// judgement (status and body).
+    pub distribution_answer: Option<(u16, Vec<u8>)>,
     /// The kernel answers `/health` only while its container runs.
     pub kernel_up: bool,
     /// `GET /v1/me` says `syncing` this many more times; `GET /v1/tokens` answers 503
@@ -945,6 +948,9 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
         ("GET", "/i3cm/runtime-distribution") => {
             // As the real proxy: only on Podman, read strictly from the libpod answer.
             w.distribution_calls += 1;
+            if let Some(a) = &w.distribution_answer {
+                return a.clone();
+            }
             let podman = w.version["Components"]
                 .as_array()
                 .into_iter()
@@ -1368,6 +1374,7 @@ impl Fakes {
             libpod_info: ok(json!({"host": {"distribution":
                 {"distribution": "debian", "version": "13"}}})),
             distribution_calls: 0,
+            distribution_answer: None,
             kernel_up: false,
             exit_by_cmd: BTreeMap::new(),
             foreign_names: BTreeSet::new(),

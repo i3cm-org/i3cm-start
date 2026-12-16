@@ -73,9 +73,10 @@ Check on the machine where the instance will run. `<rt>` is `podman` or `docker`
 | Podman, rootless (`podman info --format '{{.Host.Security.Rootless}}'` is `true`) | use it; it is the recommended runtime |
 | `podman machine`, rootless (macOS, Windows; its default) | use it; macOS and Windows are not tested yet |
 | `podman machine` in rootful mode, and `podman info --format '{{.Host.Distribution.Variant}}'` says `podman-machine-os` | use it; the start says `notice runtime.root_in_vm`. Tell the person that rootless is still the recommended mode of the machine; not tested yet |
-| Podman in rootful mode, and the variant says anything else (an older machine image, Podman in the person's own WSL distribution, or Podman on a Linux computer) | `i3cm-start` refuses it (`runtime.root_socket`). Ask the person before you change anything, and offer the way that fits: if this is a `podman machine`, `podman machine set --rootful=false` and a restart of the machine, or recreating the machine with a current image; if this is Podman in their own WSL distribution or on a Linux computer, Podman rootless under a normal user with that user's socket; or Docker Desktop |
+| Podman in rootful mode, and the variant says anything else (an older machine image, Podman in the person's own WSL distribution, or Podman on a Linux computer) | `i3cm-start` refuses it (`runtime.root_socket`). Ask the person before you change anything, and offer the way that fits: if this is a `podman machine`, `podman machine set --rootful=false` and a restart of the machine, or recreating the machine with a current image; if this is Podman in their own WSL distribution or on a Linux computer, Podman rootless under a normal user with that user's socket; or Docker Desktop. If a container `i3cm-start` already waits on this runtime, clear it first (below) |
 | Docker rootless (Linux; `docker info --format '{{.SecurityOptions}}'` names `rootless`) | use it, and tell the person the drawback below |
-| Docker Desktop (macOS, Windows, Linux; `docker info --format '{{.OperatingSystem}}'` says `Docker Desktop`) | use it, and tell the person the two drawbacks below; not tested yet |
+| Docker Desktop (macOS, Windows, Linux; `docker info --format '{{.OperatingSystem}}'` says exactly `Docker Desktop`, and `docker info --format '{{.OSType}}'` says `linux`) | use it, and tell the person the two drawbacks below; not tested yet |
+| Docker Desktop in Windows containers mode (`docker info --format '{{.OSType}}'` says `windows`) | `i3cm-start` refuses it (`runtime.root_socket`): i3cm needs Linux containers. Ask the person to switch Docker Desktop to Linux containers, then check again |
 | Colima, Lima, Rancher Desktop, OrbStack | use it only if it runs without root (`docker info --format '{{.SecurityOptions}}'` names `rootless`); otherwise stop: "i3cm-start does not recognise this runtime with root. Use Docker Desktop or Podman (`podman machine`), then start this prompt again." |
 | Docker with a root daemon on a Linux computer | stop: "i3cm-start runs only on a runtime without root, or with root only inside the VM of Docker Desktop or of a podman machine. Install Podman rootless, or switch Docker to rootless mode, then start this prompt again." |
 | only Apple's `container` or the container tool built into WSL | stop: "This runtime is not supported yet. Install Podman Desktop (recommended) or Docker Desktop, then start this prompt again." |
@@ -100,9 +101,26 @@ Desktop usually the home folder). The start says `notice runtime.root_in_vm`.
   socket, `~/.docker/desktop/docker.sock`; `/var/run/docker.sock` there belongs to a Docker
   Engine installed next to it, which runs as root on the computer and is refused.
 
-If a container `i3cm-start` or a volume `i3cm-start-state` exists, stop: there is an instance
-already. Tell the person what you found (`<rt> exec i3cm-start i3cm-start status`, if it
-runs). This prompt never reuses, adopts or replaces one, and sets up no second one.
+If a container `i3cm-start` or a volume `i3cm-start-state` exists, first check whether it is
+a start this runtime refused:
+
+- `<rt> exec i3cm-start i3cm-start status` ends with 3 and names `runtime.root_socket` (or
+  the last `waiting` line of `<rt> logs i3cm-start` is `i3cm-start: waiting
+  runtime.root_socket …`), and
+- `<rt> ps -a --filter label=i3cm.instance --format '{{.Names}}'` and
+  `<rt> volume ls --filter label=i3cm.instance --format '{{.Name}}'` both answer nothing.
+
+Then no instance exists: the start stopped before it created anything, and it does not go on
+by itself, because its socket was fixed when the container was created. The volume holds only
+the start arguments recorded at the first start and empty folders. Tell the person, and after
+their explicit yes remove both on this runtime, before anything about the runtime changes:
+`<rt> rm -f i3cm-start`, then `<rt> volume rm i3cm-start-state`. Then go on with the table
+above (this runtime is refused) and begin this prompt again from step 1 with the runtime the
+person moves to.
+
+In every other case stop: there is an instance already. Tell the person what you found
+(`<rt> exec i3cm-start i3cm-start status`, if it runs). This prompt never reuses, adopts or
+replaces one, and sets up no second one.
 
 ## Step 2: check the image
 
@@ -126,19 +144,20 @@ The image is `ghcr.io/i3cm-org/i3cm-start@sha256:<digest>`: always by digest, ne
    The digests it lists must contain the `<digest>` whose signature you checked; if not,
    stop. Keep the id for step 3. From here on the image is started only with
    `--pull=never`, so the runtime uses this local image and fetches nothing again.
-5. **Without `cosign`** do not install it. With Docker, or for a backend: stop and name the
-   two ways (the person installs `cosign`, or runs the check elsewhere and tells you the
-   result). With rootless Podman on a single seat: explain that the image would then start
+5. **Without `cosign`** do not install it. With Docker, with Podman in rootful mode, or for a
+   backend: stop and name the two ways (the person installs `cosign`, or runs the check
+   elsewhere and tells you the result). With rootless Podman on a single seat: explain that the image would then start
    unchecked, with the reach of the person's account, and go on only after an explicit yes.
 
 ## Step 3: start a single seat
 
 **Ask first.** The start mounts the socket of the container runtime into a container; with
-Docker that is equal to root on the machine. Before you start anything, tell the person in
-one message and wait for a yes:
+rootless Podman or Docker that is the reach of the person's account, with Docker Desktop or
+a `podman machine` in rootful mode it is root inside that VM. Before you start anything, tell
+the person in one message and wait for a yes:
 
-- runtime and socket path (with Docker: the drawbacks of step 1; without `cosign`: that the
-  image is unchecked);
+- runtime and socket path (with Docker and with a `podman machine` in rootful mode: the
+  drawbacks of step 1; without `cosign`: that the image is unchecked);
 - that a container `i3cm-start` and a volume `i3cm-start-state` are created, and that the
   instance listens at `127.0.0.1:<port>`;
 - "It is a development instance: sign-in without TLS on this machine, unsigned module
@@ -195,7 +214,8 @@ counts has the form `i3cm-start: <event> <id> <rest>`. Below, `S` is
 | `i3cm-start: stage <n>/10 …` | progress; wait as long as these lines keep coming, and stop if none comes for 30 minutes |
 | `i3cm-start: ready <address>` | cross-check (below), then go on |
 | `i3cm-start: halted <id> …`; `S status` ends with 4 | **stop.** Report the id and the next step as written. A halt needs the person |
-| `i3cm-start: waiting <id> …`; `S status` ends with 3 | **stop.** A prerequisite is missing; report id and next step. The container waits and goes on by itself once it is met |
+| `i3cm-start: waiting runtime.root_socket …` | **stop.** The runtime runs as root on the computer, or does not identify itself as Docker Desktop or a `podman machine`; report id and next step. This container does **not** go on by itself: every way out is another socket or another runtime, and its socket is fixed. Nothing was created. After the person's explicit yes, remove it and its volume on this runtime, before anything about the runtime changes (`<rt> rm -f i3cm-start`, `<rt> volume rm i3cm-start-state`); then help with the way out (step 1) and begin this prompt again from step 1 |
+| `i3cm-start: waiting <id> …` (any other id); `S status` ends with 3 | **stop.** A prerequisite is missing; report id and next step. The container waits and goes on by itself once it is met |
 | `i3cm-start: notice start.self_unlisted …` | **stop.** The running image is not in the signed list. Stop the container and report |
 | `i3cm-start: notice start.self_unverifiable …` | tell the person that the instance could not confirm its own image, and go on only after their yes |
 | any other `i3cm-start: notice <id> …` | keep it for the report |

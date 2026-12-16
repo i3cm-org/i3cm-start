@@ -266,6 +266,63 @@ fn unreadable_distributions_wait_with_the_ways_out_for_podman() {
 }
 
 #[test]
+fn a_runtime_that_drops_out_before_the_distribution_is_unreachable() {
+    // The proxy's own word that the runtime gave no answer is not a statement about the
+    // distribution: no refusal with the ways out for Podman, but `runtime.unreachable`.
+    let unavailable = (
+        502,
+        json!({"code": "runtime.unavailable", "message": "connection refused"})
+            .to_string()
+            .into_bytes(),
+    );
+    let f = Fakes::new("distribution-dropped");
+    use_recording(&f, &recording("podman-machine-rootful-macos.json"));
+    f.w().distribution_answer = Some(unavailable.clone());
+    let e = Ctl::new(f.config()).run().unwrap_err();
+    assert_eq!(e.code(), "runtime.unreachable", "{e}");
+    assert!(
+        e.detail().contains("/i3cm/runtime-distribution"),
+        "{}",
+        e.detail()
+    );
+    assert!(f.w().changes().is_empty(), "{:?}", f.w().changes());
+    assert!(!f.lines().iter().any(|l| l.contains("root_socket")));
+    // `check`: open, and the text names the call that failed, not `/info`.
+    let f = Fakes::new("distribution-dropped-check");
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    use_recording(&f, &recording("podman-machine-rootful-macos.json"));
+    f.w().distribution_answer = Some(unavailable);
+    let s = Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let a = s.handle(CommandRequest {
+        command: "check".into(),
+        ..Default::default()
+    });
+    assert_eq!(a.code, 3, "{a:?}");
+    let item = a.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "runtime.rootless")
+        .cloned()
+        .unwrap();
+    assert_eq!(item["state"], "open", "{item}");
+    let next = item["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("the runtime's answer could not be read")
+            && next.contains("/i3cm/runtime-distribution")
+            && !next.contains("/info gave"),
+        "{next}"
+    );
+    // Its own refusals stay what they were: 502 runtime.distribution_unreadable waits with
+    // runtime.root_socket (see unreadable_distributions_wait_with_the_ways_out_for_podman).
+}
+
+#[test]
 fn values_of_the_runtime_stay_one_short_clean_line() {
     let r = recording("docker-desktop-macos.json");
     for os in [

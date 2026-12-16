@@ -102,7 +102,12 @@ needs a kernel that offers a single seat without TLS.
 before it creates anything and starts only if the runtime runs rootless, or runs as root only
 inside the VM of Docker Desktop or of a `podman machine`. Root directly on a Linux computer
 (Docker with a root daemon, Podman in rootful mode) waits with `runtime.root_socket`, and
-nothing is created. There is no switch to allow it anyway.
+nothing is created. There is no switch to allow it anyway. The waiting container cannot move
+to another socket and does not go on by itself: before you change the runtime, remove it and
+its volume on the refused runtime (`docker rm -f i3cm-start`,
+`docker volume rm i3cm-start-state`, or the same with `podman`; the volume holds no instance,
+only the start arguments of the first start), then run the start command again with the
+socket of the runtime you move to. The line names the ways out.
 
 **Docker rootless works**, with a drawback: Docker cannot enforce image signatures, so the start
 says `notice runtime.no_signature_check`. Use the same commands with `docker`, without
@@ -130,9 +135,12 @@ What the VM does not separate, with Docker Desktop and with a rootful `podman ma
 holds the runtime's socket is root in that VM. It reaches the volumes of the instance, every
 other container you run in the same VM, and every folder of your computer shared with the VM
 (with Docker Desktop usually your home folder). The VM separates your computer's operating
-system, not these.
+system, not these. With a rootful `podman machine`, at most the base set and its fillers run;
+there are no deployments and no helper role `tool` until a test on a real machine shows where
+the UID blocks lie. Docker Desktop gets no role `tool` either.
 
-**Docker Desktop on Linux** runs in a VM as well and is accepted the same way. Mount its own
+**Docker Desktop on Linux** runs in a VM as well and is accepted the same way (not tested
+yet). Mount its own
 socket, `~/.docker/desktop/docker.sock`; `/var/run/docker.sock` there belongs to a Docker Engine
 installed next to it, which runs as root on the computer and is refused.
 

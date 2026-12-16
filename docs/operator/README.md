@@ -59,7 +59,7 @@ The line formats and the JSON form of answers are in
 | Docker, rootless | works, in both profiles, Linux only. Docker cannot enforce image signatures in the runtime: the start says `notice runtime.no_signature_check`, and `check` lists it |
 | Docker Desktop (macOS, Windows, Linux) | works, not tested yet. Its daemon runs as root, but only inside the VM of Docker Desktop, not on your computer. The start says `notice runtime.root_in_vm` and `notice runtime.no_signature_check`; `check` lists both. No helper role `tool` |
 | Podman in rootful mode inside a `podman machine` whose machine image says variant `podman-machine-os` | works, not tested yet. The start says `notice runtime.root_in_vm`; rootless stays the recommended mode of the machine. At most the base set and its fillers get a UID block; no deployments and no role `tool` until a test on a real machine shows where the blocks lie |
-| Docker with a root daemon on a Linux computer | refused: `waiting runtime.root_socket`, nothing is created. The socket would be equal to root on the computer |
+| Docker with a root daemon on a Linux computer | refused: `waiting runtime.root_socket`, nothing is created. The socket would be equal to root on the computer. The waiting container does not go on by itself: remove it and start again with another socket (below) |
 | Podman in rootful mode on a Linux computer, in a `podman machine` with an older machine image (no variant `podman-machine-os`), or in your own WSL distribution | refused, the same way. From outside these cases look alike, so the line names every way out |
 | Other runtimes in a VM with a root daemon (Colima, Lima, Rancher Desktop, OrbStack) | refused, the same way: they do not identify themselves as Docker Desktop or a `podman machine`. Without root they start like any rootless runtime (not tested) |
 | An answer of the runtime that is half, contradictory or unreadable | refused, the same way; the line names the field and its value |
@@ -102,6 +102,15 @@ The next step of the refusal names every way out for the kind of runtime it foun
   only without root.
 - **Docker with `OSType: "windows"`:** it runs Windows containers; i3cm needs Linux containers.
   If this is Docker Desktop, switch it to Linux containers.
+
+**Then start again.** Every way out is another socket or another runtime, and the waiting
+container cannot follow: its socket is fixed when it is created, so it does not go on by
+itself. Before anything about the runtime changes, remove it on the refused runtime
+(`<runtime> rm -f i3cm-start`), and its state volume as well
+(`<runtime> volume rm i3cm-start-state`): nothing was created, the volume holds only the start
+arguments recorded at the first start and empty folders, and it stays in the storage of the
+refused runtime. Then run the start command again with the new socket, on the runtime you
+moved to.
 
 macOS and Windows are not tested yet.
 

@@ -1653,6 +1653,11 @@ impl Proxy {
         } else {
             "application/json"
         };
+        // A fresh `/info` for the controller: the held distribution goes with it, so the
+        // class of the runtime is judged from answers of the same moment.
+        if method == "GET" && segs.as_slice() == ["info"] {
+            self.forget_distribution();
+        }
         // Answers the proxy filters or checks are held in memory (at most 8 MiB); all
         // others go on as a stream with a running limit.
         let buffered = filter_answer || is_checked_answer(&method, &path);

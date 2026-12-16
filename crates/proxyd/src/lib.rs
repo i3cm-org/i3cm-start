@@ -194,7 +194,9 @@ pub(crate) struct Inner {
     pub(crate) own_self: Option<Result<OwnSelf, ()>>,
     probe: Option<Probe>,
     /// The distribution of a Podman in rootful mode (`GET /v1.44/libpod/info`), held with the
-    /// time of the probe it was read under: it expires with that probe.
+    /// time of the probe it was read under: it expires with that probe, and with every
+    /// `GET /info` the controller reads, so that a class is never judged from a fresh `/info`
+    /// and an older distribution.
     distribution: Option<(Instant, policy::host::Distribution)>,
 }
 
@@ -815,10 +817,16 @@ impl Proxy {
         Ok(p)
     }
 
+    /// Drops the held distribution: the controller reads `/info` anew.
+    pub(crate) fn forget_distribution(&self) {
+        self.lock().distribution = None;
+    }
+
     /// `GET /i3cm/runtime-distribution`: `distribution` and `variant` of `host.distribution`
     /// in `GET /v1.44/libpod/info`, read by the proxy itself (the libpod API stays closed to
     /// the controller). Only on Podman: on Docker `409 runtime.not_podman` without asking the
-    /// runtime. Held as long as the probe it was read under; an unreadable answer is not held.
+    /// runtime. Held as long as the probe it was read under and until the controller reads
+    /// `/info` again; an unreadable answer is not held.
     pub(crate) fn runtime_distribution(&self) -> Answer {
         use policy::host::{
             distribution_from_libpod, DISTRIBUTION_UNREADABLE, LIBPOD_INFO, NOT_PODMAN,
