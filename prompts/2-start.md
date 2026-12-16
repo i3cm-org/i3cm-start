@@ -104,11 +104,12 @@ Desktop usually the home folder). The start says `notice runtime.root_in_vm`.
 If a container `i3cm-start` or a volume `i3cm-start-state` exists, first check whether it is
 a start this runtime refused:
 
-- `<rt> exec i3cm-start i3cm-start status` ends with 3 and names `runtime.root_socket` (or
-  the last `waiting` line of `<rt> logs i3cm-start` is `i3cm-start: waiting
-  runtime.root_socket …`), and
+- the last `waiting` line of `<rt> logs i3cm-start` is `i3cm-start: waiting
+  runtime.root_socket …` (while the start waits, `status` only ends with 10
+  `start.in_stage`; it does not name the reason), and
 - `<rt> ps -a --filter label=i3cm.instance --format '{{.Names}}'` and
-  `<rt> volume ls --filter label=i3cm.instance --format '{{.Name}}'` both answer nothing.
+  `<rt> volume ls --filter label=i3cm.instance --format '{{.Name}}'` both end with 0 and
+  answer nothing.
 
 Then no instance exists: the start stopped before it created anything, and it does not go on
 by itself, because its socket was fixed when the container was created. The volume holds only
@@ -215,7 +216,7 @@ counts has the form `i3cm-start: <event> <id> <rest>`. Below, `S` is
 | `i3cm-start: ready <address>` | cross-check (below), then go on |
 | `i3cm-start: halted <id> …`; `S status` ends with 4 | **stop.** Report the id and the next step as written. A halt needs the person |
 | `i3cm-start: waiting runtime.root_socket …` | **stop.** The runtime runs as root on the computer, or does not identify itself as Docker Desktop or a `podman machine`; report id and next step. This container does **not** go on by itself: every way out is another socket or another runtime, and its socket is fixed. Nothing was created. After the person's explicit yes, remove it and its volume on this runtime, before anything about the runtime changes (`<rt> rm -f i3cm-start`, `<rt> volume rm i3cm-start-state`); then help with the way out (step 1) and begin this prompt again from step 1 |
-| `i3cm-start: waiting <id> …` (any other id); `S status` ends with 3 | **stop.** A prerequisite is missing; report id and next step. The container waits and goes on by itself once it is met |
+| `i3cm-start: waiting <id> …` (any other id) | **stop.** A prerequisite is missing; report id and next step. The container waits and goes on by itself once it is met |
 | `i3cm-start: notice start.self_unlisted …` | **stop.** The running image is not in the signed list. Stop the container and report |
 | `i3cm-start: notice start.self_unverifiable …` | tell the person that the instance could not confirm its own image, and go on only after their yes |
 | any other `i3cm-start: notice <id> …` | keep it for the report |
