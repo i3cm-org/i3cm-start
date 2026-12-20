@@ -28,6 +28,9 @@ i3cm-start: <event> <code>[ <rest>]
 Lines from the controller carry only the next step after the code; the detail goes to stderr,
 prefixed with `controller:`. Lines from PID 1 have the form
 `i3cm-start: <event> <code> <detail>; next: <next step>`.
+One line of PID 1 has no code and goes to stderr: `pid1: signal <n> to <child> not delivered:
+<error>`, when PID 1 could not pass `SIGHUP`, `SIGUSR1` or `SIGUSR2` on to a child. It is a
+diagnostic line only; the children ignore these signals in this build.
 
 Codes you will meet most often:
 

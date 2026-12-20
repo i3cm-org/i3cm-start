@@ -240,6 +240,12 @@ pub fn check_created(rule: &DirRule, before: Option<&[Entry]>) -> std::io::Resul
             rule.mode
         )));
     }
+    compare_entries(rule, before)
+}
+
+/// The entries beside the new directory against `before` (taken before the parent was
+/// opened): nothing appeared, disappeared or was replaced. Without `before` nothing to do.
+fn compare_entries(rule: &DirRule, before: Option<&[Entry]>) -> std::io::Result<()> {
     let Some(before) = before else {
         return Ok(());
     };
@@ -278,6 +284,32 @@ pub(crate) fn close_after(
     before: Option<&[Entry]>,
 ) -> std::io::Result<()> {
     close_then(rule, parent_mode, before, check_created)
+}
+
+/// The end of the open moment when the helper failed: the parent back to `parent_mode`
+/// first, then the same comparison of the entries beside the new name. With `before` (the
+/// run directory) the new directory must not stand there either: the helper did not create
+/// it, so someone else did while the parent was open. A difference, a new directory, or a
+/// close that fails lasts until the container restarts; otherwise the helper's `failure`
+/// stands (checked again later).
+fn close_after_failed_helper(
+    rule: &DirRule,
+    parent_mode: u32,
+    before: Option<&[Entry]>,
+    failure: std::io::Error,
+) -> std::io::Result<()> {
+    close_then(rule, parent_mode, before, |r, b| {
+        if b.is_some() && fs::symlink_metadata(&r.path).is_ok() {
+            let parent = r.path.parent().unwrap_or(Path::new("/"));
+            return Err(std::io::Error::other(format!(
+                "{} appeared in {} while it was open, not created by PID 1 ({failure})",
+                r.path.file_name().unwrap_or_default().to_string_lossy(),
+                parent.display()
+            )));
+        }
+        compare_entries(r, b)
+    })?;
+    Err(failure)
 }
 
 fn close_then(
@@ -341,13 +373,12 @@ fn create_dir_as(rule: &DirRule, parent_mode: u32, exclusive: bool) -> std::io::
     let helper_ok =
         child > 0 && waited == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
     if !helper_ok {
-        fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode))?;
-        if child < 0 || waited != child {
-            return Err(std::io::Error::other("cannot start the helper process"));
-        }
-        return Err(std::io::Error::other(format!(
-            "creating it as user {uid} failed"
-        )));
+        let failure = if child < 0 || waited != child {
+            std::io::Error::other("cannot start the helper process")
+        } else {
+            std::io::Error::other(format!("creating it as user {uid} failed"))
+        };
+        return close_after_failed_helper(rule, parent_mode, before.as_deref(), failure);
     }
     // Closed again, then checked.
     close_after(rule, parent_mode, before.as_deref())
@@ -871,6 +902,48 @@ mod tests {
     }
 
     /// The parent is closed before the comparison runs, and a failed close is the error.
+    /// The helper failed because someone else created `ctl` in the window (as user 10001):
+    /// the parent is closed, compared, and the halt lasts; with nothing changed and no `ctl`
+    /// the helper's error stands and is checked again.
+    #[test]
+    fn a_failed_helper_is_compared_too() {
+        let base = temp_dir("helperfailed");
+        let parent = base.join("run");
+        fs::DirBuilder::new().mode(0o755).create(&parent).unwrap();
+        fs::write(parent.join("runtime.sock"), b"").unwrap();
+        let dir = parent.join("ctl");
+        let rule = rule_for(&dir);
+        let before = entries(&parent, std::ffi::OsStr::new("ctl")).unwrap();
+        let failed = || std::io::Error::other("creating it as user 10001 failed");
+        let open = || fs::set_permissions(&parent, fs::Permissions::from_mode(OPEN_MODE)).unwrap();
+        let mode = || fs::symlink_metadata(&parent).unwrap().mode() & 0o7777;
+        // Nothing changed, no `ctl`: the helper's error, not lasting.
+        open();
+        let e = close_after_failed_helper(&rule, 0o755, Some(&before), failed()).unwrap_err();
+        assert!(!is_lasting(&e), "{e}");
+        assert!(e.to_string().contains("as user 10001 failed"), "{e}");
+        assert_eq!(mode(), 0o755);
+        // `ctl` created by another hand in the window: lasting.
+        open();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let e = close_after_failed_helper(&rule, 0o755, Some(&before), failed()).unwrap_err();
+        assert!(is_lasting(&e), "{e}");
+        assert!(e.to_string().contains("ctl appeared in"), "{e}");
+        assert_eq!(mode(), 0o755);
+        // Another entry beside it: lasting as well.
+        fs::remove_dir(&dir).unwrap();
+        open();
+        fs::write(parent.join("intruder"), b"x").unwrap();
+        let e = close_after_failed_helper(&rule, 0o755, Some(&before), failed()).unwrap_err();
+        assert!(is_lasting(&e), "{e}");
+        assert!(e.to_string().contains("intruder appeared in"), "{e}");
+        assert_eq!(mode(), 0o755);
+        // On the volume (no `before`) it stays the helper's error.
+        let e = close_after_failed_helper(&rule, 0o755, None, failed()).unwrap_err();
+        assert!(!is_lasting(&e), "{e}");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn the_parent_is_closed_before_it_is_compared() {
         let base = temp_dir("closefirst");

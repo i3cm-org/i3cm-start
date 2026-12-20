@@ -354,10 +354,10 @@ fn without_a_start_token_the_controller_ends_within_2_s() {
 }
 
 /// With a start token and a kernel that does not answer the controller still ends with 0
-/// within 16 s (15 s for the revocation).
+/// within the budget of the revocation (`TERM_BUDGET`, 15 s) and 1 s for the end.
 #[test]
 fn with_a_start_token_and_a_silent_kernel_the_controller_ends_within_16_s() {
-    let (_, calls, dir) = end_in("e", Duration::from_secs(16));
+    let (_, calls, dir) = end_in("e", controld::term::TERM_BUDGET + Duration::from_secs(1));
     assert!(!calls.is_empty(), "the revocation was tried");
     clean(&dir);
 }
