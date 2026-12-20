@@ -223,12 +223,9 @@ pub struct Proxy {
     /// Writers waiting for the gate; changing calls that come meanwhile are refused at once
     /// (checked before the gate is taken, never while it is held).
     pub(crate) writers_waiting: AtomicUsize,
-    /// Calls holding or about to take the read side of the gate: raised before the gate is
-    /// taken, lowered after it is set free.
-    pub(crate) gate_holders: AtomicUsize,
     /// After a writer gave up (`reset.busy`): until when new changing calls are still turned
-    /// away. It ends only when a `reset-*` gets the gate or the time runs out, never when the
-    /// holders reach 0 (the repeated command must find the gate empty).
+    /// away. It ends only when a `reset-*` gets the gate or the time runs out (the repeated
+    /// command must find the gate empty).
     pub(crate) refusing_until: Mutex<Option<Instant>>,
     pub(crate) ctl_connections: AtomicUsize,
     pub(crate) admin_connections: AtomicUsize,
@@ -372,27 +369,13 @@ impl Answer {
     }
 }
 
-/// The read side of the gate, counted while held.
-pub(crate) struct GateRead<'a> {
-    guard: Option<std::sync::RwLockReadGuard<'a, ()>>,
-    holders: &'a AtomicUsize,
-}
-
-impl Drop for GateRead<'_> {
-    fn drop(&mut self) {
-        // Set the gate free first, then lower the count: the count is never 0 while the
-        // gate is still held.
-        drop(self.guard.take());
-        self.holders.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 impl Proxy {
     /// The read side of the gate for a changing call. In this order: the refusal is
     /// checked (a writer waits, or a writer gave up less than `gate_refuse_max` ago and no
-    /// `reset-*` got the gate since), then the count of holders is raised, then the gate is
-    /// taken. So the gate runs empty and the repeated command gets it.
-    pub(crate) fn read_gate(&self) -> Result<GateRead<'_>, Answer> {
+    /// `reset-*` got the gate since), then the read side is taken; the guard sets it free on
+    /// every exit, also when the call fails or its connection breaks. So the gate runs empty
+    /// and the repeated command gets it.
+    pub(crate) fn read_gate(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, Answer> {
         if self.writers_waiting.load(Ordering::SeqCst) > 0 {
             return Err(Answer::busy());
         }
@@ -408,13 +391,7 @@ impl Proxy {
                 *until = None;
             }
         }
-        self.gate_holders.fetch_add(1, Ordering::SeqCst);
-        let mut taken = GateRead {
-            guard: None,
-            holders: &self.gate_holders,
-        };
-        taken.guard = Some(self.gate.read().unwrap_or_else(|p| p.into_inner()));
-        Ok(taken)
+        Ok(self.gate.read().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// The write side of the gate, waited for at most `gate_wait`; otherwise
@@ -701,7 +678,6 @@ impl Proxy {
             backup_lock: Mutex::new(()),
             gate: std::sync::RwLock::new(()),
             writers_waiting: AtomicUsize::new(0),
-            gate_holders: AtomicUsize::new(0),
             refusing_until: Mutex::new(None),
             ctl_connections: AtomicUsize::new(0),
             admin_connections: AtomicUsize::new(0),
@@ -1235,5 +1211,94 @@ mod tests {
         let mut rootful = i.clone();
         rootful["SecurityOptions"] = json!(["name=seccomp,profile=default"]);
         assert_eq!(block_limit_from_info(&rootful), 1);
+    }
+
+    /// A proxy on a fresh state directory under `/tmp`, without any runtime behind it.
+    fn bare_proxy(tag: &str) -> (Arc<Proxy>, PathBuf) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use trustcheck::testing::{envelope, root_signed, TestKey};
+        let dir = PathBuf::from(format!("/tmp/i3cm-gate-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::set_permissions(dir.join("state"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let key = |n: u8| {
+            let mut seed = [0x5au8; 32];
+            seed[0] = n;
+            TestKey::from_seed(seed)
+        };
+        let (rk, tk) = (key(1), key(2));
+        let root = envelope(
+            &root_signed(1, "2030-01-01T00:00:00Z", &[&rk], &[&tk]),
+            &[&rk],
+        );
+        let cfg = Config {
+            state_dir: dir.join("state"),
+            run_dir: dir.join("run"),
+            runtime_socket: dir.join("runtime.sock"),
+            controller_gid: None,
+            controller_uid: uid,
+            admin_uid: uid,
+            owner_uid: uid,
+            builtin_org_root: root,
+            builtin_registries: vec!["ghcr.io/i3cm-org/".into()],
+            builtin_module_keys: vec![],
+            first_start: FirstStart {
+                instance: "i3cm".into(),
+                mode: vec!["single".into()],
+                development: false,
+                port: 8090,
+                http_port: 80,
+                https_port: 443,
+                public_name: None,
+                behind_proxy: false,
+            },
+            own_container: "own".into(),
+            socket_mount: "/run/i3cm/runtime.sock".into(),
+            avoid_subnets: vec![],
+            block_limit: Some(16),
+            clock: Arc::new(|| 1_796_493_600),
+            boot_clock: Arc::new(boot_seconds),
+            gate_wait: Duration::from_millis(200),
+            gate_runtime_deadline: GATE_RUNTIME_DEADLINE,
+            gate_refuse_max: GATE_REFUSE_MAX,
+            answer_timeout: ANSWER_TIMEOUT,
+            highest_time_interval: Duration::from_secs(3600),
+            probe_ttl: PROBE_TTL,
+            request_deadline: Duration::from_secs(5),
+            max_ctl_connections: 4,
+            max_admin_connections: 4,
+            log: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        };
+        (Proxy::open(cfg).unwrap(), dir)
+    }
+
+    /// The gate without a window: a thread ends in a panic while it holds the write side.
+    /// The poisoned gate still hands out both sides, and a refusal is not left behind.
+    #[test]
+    fn a_poisoned_gate_still_hands_out_both_sides() {
+        let (proxy, dir) = bare_proxy("poison");
+        let p = proxy.clone();
+        let ended = std::thread::spawn(move || {
+            let _w = p.write_gate().ok().unwrap();
+            panic!("ends while it holds the write side");
+        })
+        .join();
+        assert!(ended.is_err());
+        assert!(proxy.gate.is_poisoned());
+        {
+            let r = proxy.read_gate();
+            assert!(r.is_ok(), "the read side after the panic");
+        }
+        {
+            let w = proxy.write_gate();
+            assert!(w.is_ok(), "the write side after the panic");
+        }
+        let r = proxy.read_gate();
+        assert!(r.is_ok(), "the read side after a writer had it again");
+        drop(r);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

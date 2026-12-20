@@ -266,3 +266,42 @@ fn values_of_the_runtime_are_cut_and_cleaned_in_the_message() {
     });
     assert!(matches!(long, RuntimeClass::Root(Why::Podman { .. })));
 }
+
+/// The way back belongs to the controller, not to the next step itself: no text of
+/// `root_socket_next` names removing the container (the starter gives the same step and
+/// leaves no container); the controller's form ends with the sentence of the way back.
+#[test]
+fn the_way_back_is_appended_only_in_the_container() {
+    use policy::host::{root_socket_next_in_container, ROOT_SOCKET_WAY_BACK};
+    assert_eq!(
+        ROOT_SOCKET_WAY_BACK,
+        "First, before you change the runtime, remove this container on the runtime it runs \
+         on: it keeps the socket it was created with and does not go on by itself. Afterwards \
+         run the start command again with the new socket"
+    );
+    let whys = [
+        Why::Docker {
+            operating_system: "Ubuntu".into(),
+            name: "host".into(),
+        },
+        Why::DockerContradictory {
+            matching: ("OperatingSystem", "Docker Desktop".into()),
+            other: ("Name", "build-host".into()),
+            expected: "docker-desktop",
+        },
+        Why::WindowsContainers,
+        Why::Podman {
+            distribution: "fedora".into(),
+            variant: "".into(),
+        },
+        Why::PodmanUnreadable("runtime.unavailable".into()),
+    ];
+    for why in &whys {
+        let next = root_socket_next(why);
+        assert!(!next.contains("remove this container"), "{next}");
+        assert_eq!(
+            root_socket_next_in_container(why),
+            format!("{next}. {ROOT_SOCKET_WAY_BACK}")
+        );
+    }
+}

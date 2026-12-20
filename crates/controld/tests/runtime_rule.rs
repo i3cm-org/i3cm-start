@@ -116,6 +116,13 @@ fn waits_before_anything(f: &Fakes, what: &str, podman: bool) {
     for w in words {
         assert!(e.next().contains(w), "{what}: {w} in {}", e.next());
     }
+    // In the durable container the next step ends with the way back.
+    assert!(
+        e.next()
+            .ends_with(&format!(". {}", policy::host::ROOT_SOCKET_WAY_BACK)),
+        "{what}: {}",
+        e.next()
+    );
     assert!(!e.next().contains("6.0"), "{what}");
     assert!(f.w().changes().is_empty(), "{what}: {:?}", f.w().changes());
     assert!(!f.ctl("start.yaml").exists(), "{what}");
@@ -420,6 +427,103 @@ fn a_podman_machine_starts_through_the_real_proxy() {
     }
 }
 
+/// Docker Desktop (recording 1) through the real proxy: the start runs; exactly one notice
+/// `runtime.root_in_vm` naming Docker Desktop and one `runtime.no_signature_check`, also after
+/// a second pass of the same process; no call with `libpod` reaches the runtime; `check`
+/// gives the notice.
+#[test]
+fn docker_desktop_starts_through_the_real_proxy() {
+    let f = Fakes::with_real_proxy("docker-desktop-real");
+    use_recording(&f, &recording("docker-desktop-macos.json"));
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let lines = f.lines();
+    let in_vm: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("i3cm-start: notice runtime.root_in_vm "))
+        .collect();
+    assert_eq!(in_vm.len(), 1, "{lines:#?}");
+    assert!(in_vm[0].contains("Docker Desktop"), "{lines:#?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("i3cm-start: notice runtime.no_signature_check "))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    assert!(
+        !f.w()
+            .runtime_requests
+            .iter()
+            .any(|(_, t, _)| t.contains("libpod")),
+        "{:?}",
+        f.w().runtime_requests
+    );
+    let s = Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let a = s.handle(CommandRequest {
+        command: "check".into(),
+        ..Default::default()
+    });
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(a.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "runtime.rootless"
+            && i["state"] == "notice"
+            && i["code"] == "runtime.root_in_vm"));
+}
+
+/// The recording of Docker Desktop with one of its two marks changed, through the real proxy:
+/// `waiting runtime.root_socket`, no create at the runtime, start.yaml missing.
+#[test]
+fn an_ambiguous_docker_desktop_waits_through_the_real_proxy() {
+    for (n, (field, value)) in [
+        ("Name", "build-host"),
+        ("OperatingSystem", "Ubuntu 24.04.1 LTS"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = Fakes::with_real_proxy(&format!("docker-desktop-ambiguous-{n}"));
+        let mut r = recording("docker-desktop-macos.json");
+        r["info"][field] = json!(value);
+        use_recording(&f, &r);
+        let e = Ctl::new(f.config()).run().unwrap_err();
+        assert_eq!(e.code(), "runtime.root_socket", "{field}: {e}");
+        assert!(e.detail().contains(value), "{field}: {e}");
+        assert!(
+            e.next()
+                .ends_with(&format!(". {}", policy::host::ROOT_SOCKET_WAY_BACK)),
+            "{field}: {}",
+            e.next()
+        );
+        assert!(
+            matches!(e, controld::stop::Stop::Waiting { .. }),
+            "{field}: {e}"
+        );
+        assert!(
+            !f.w()
+                .runtime_requests
+                .iter()
+                .any(|(m, t, _)| m == "POST" && t.contains("/create")),
+            "{field}: {:?}",
+            f.w().runtime_requests
+        );
+        assert!(!f.ctl("start.yaml").exists(), "{field}");
+        assert!(
+            !f.lines().iter().any(|l| l.contains("runtime.root_in_vm")),
+            "{field}"
+        );
+    }
+}
+
 #[test]
 fn docker_rootless_starts_with_one_notice() {
     let f = Fakes::new("docker-rootless");
@@ -481,9 +585,21 @@ fn check_names_the_class_of_the_runtime() {
         (3, Some("check.missing")),
         "{a:?}"
     );
-    assert!(items(&a)
-        .iter()
-        .any(|i| i["id"] == "runtime.root_socket" && i["state"] == "missing"));
+    let item = items(&a)
+        .into_iter()
+        .find(|i| i["id"] == "runtime.root_socket" && i["state"] == "missing")
+        .unwrap();
+    // The next step ends with the way back, in --json and in the text.
+    let next = item["next"].as_str().unwrap();
+    assert!(
+        next.ends_with(&format!(". {}", policy::host::ROOT_SOCKET_WAY_BACK)),
+        "{next}"
+    );
+    assert!(
+        a.text.contains(policy::host::ROOT_SOCKET_WAY_BACK),
+        "{}",
+        a.text
+    );
     // A podman machine in rootful mode: a notice, the exit as without it.
     use_recording(&f, &recording("podman-machine-rootful-macos.json"));
     let a = check();
@@ -521,6 +637,10 @@ fn check_names_the_class_of_the_runtime() {
         .as_str()
         .unwrap()
         .contains("switch Docker Desktop to Linux containers"));
+    assert!(item["next"]
+        .as_str()
+        .unwrap()
+        .ends_with(policy::host::ROOT_SOCKET_WAY_BACK));
     // Docker rootless: a notice, not a missing prerequisite.
     {
         let mut w = f.w();

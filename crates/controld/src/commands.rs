@@ -770,7 +770,7 @@ impl Shared {
                         missing = true;
                         items.push(json!({"id": host::ROOT_SOCKET, "state": "missing",
                             "detail": host::root_socket_detail(&why),
-                            "next": host::root_socket_next(&why)}));
+                            "next": host::root_socket_next_in_container(&why)}));
                     }
                     Err(e) => {
                         missing = true;

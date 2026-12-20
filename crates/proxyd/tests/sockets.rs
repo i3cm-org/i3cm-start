@@ -1100,7 +1100,7 @@ fn the_wait_for_the_gate_ends_in_reset_busy_for_each_writer() {
         hold.let_go();
         holder.join().unwrap();
         // The last holder is done, and the refusal holds on: it ends only when a reset-*
-        // gets the gate or after gate_refuse_max, not when the holders reach 0.
+        // gets the gate or after gate_refuse_max.
         let (s, v) = send(&sock, "POST", "/v1.44/containers/abc/stop", b"");
         assert_eq!((s, v["code"].as_str()), (409, Some("reset.busy")), "{v}");
         // The refusal begins when the writer gives up (after gate_wait) and lasts
@@ -1111,6 +1111,76 @@ fn the_wait_for_the_gate_ends_in_reset_busy_for_each_writer() {
     }
     assert_eq!(send(&admin, "POST", "/admin/reset-abort", id).0, 200);
     assert!(r.proxy.latch().reset.is_none());
+}
+
+/// A changing call whose client goes away while the runtime still works holds the gate
+/// until the runtime has answered, and not a moment longer: then a reset-state gets the gate
+/// at once, the window turns changing calls away, and after reset-abort they pass again.
+#[test]
+fn a_holder_whose_connection_breaks_sets_the_gate_free_with_the_answer_of_the_runtime() {
+    let (hold, handler) = Hold::new();
+    let e = env_with("gate-broken", Some(handler));
+    let mut cfg = e.config(true);
+    cfg.gate_wait = Duration::from_secs(5);
+    let r = proxyd::start(cfg).unwrap();
+    let (sock, admin) = (r.controller_socket.clone(), r.admin_socket.clone());
+    let id = br#"{"id":"abcdef12abcdef12abcdef12abcdef12"}"#;
+    // The client sends a stop and closes its connection while the runtime holds.
+    let s1 = sock.clone();
+    let holder = hold.hold(move || {
+        let mut c = std::os::unix::net::UnixStream::connect(&s1).unwrap();
+        c.write_all(
+            b"POST /v1.44/containers/abc/stop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        c.flush().unwrap();
+        drop(c);
+    });
+    holder.join().unwrap();
+    // The reset waits: the stop still holds the gate while the runtime works.
+    let a1 = admin.clone();
+    let reset = std::thread::spawn(move || {
+        let (s, v) = send(&a1, "POST", "/admin/reset-state", id);
+        (s, v, Instant::now())
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !reset.is_finished(),
+        "the gate was free while the runtime still worked"
+    );
+    assert!(r.proxy.latch().reset.is_none());
+    let let_go = Instant::now();
+    hold.let_go();
+    let (s, v, at) = reset.join().unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert!(
+        at.duration_since(let_go) < Duration::from_secs(1),
+        "the reset got the gate only {:?} after the runtime answered",
+        at.duration_since(let_go)
+    );
+    // In the window a changing call is turned away (not reset.busy) ...
+    let create = || {
+        send(
+            &sock,
+            "POST",
+            "/v1.44/containers/create?name=i3cm-basis-kernel",
+            br#"{"Image":"x"}"#,
+        )
+    };
+    let (s, v) = create();
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (409, Some("reset.in_progress")),
+        "{v}"
+    );
+    // ... and after reset-abort it passes the gate again.
+    assert_eq!(send(&admin, "POST", "/admin/reset-abort", id).0, 200);
+    assert!(r.proxy.latch().reset.is_none());
+    let (s, v) = create();
+    assert!(
+        !matches!(v["code"].as_str(), Some("reset.busy" | "reset.in_progress")),
+        "{s} {v}"
+    );
 }
 
 #[test]

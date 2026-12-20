@@ -1020,3 +1020,79 @@ fn podman_rootful_in_a_vm_gets_at_most_one_block() {
         assert!(proxyd::block_limit_from_info(&info) <= 1, "{n}");
     }
 }
+
+/// Before ready, the rule that fixes the choice reads the runtime under the gate within its
+/// deadline. A runtime that does not answer the lists of containers gives `502
+/// runtime.unavailable` in time, never `release.fixed`, and the choice stays as it was. With
+/// an empty choice the runtime is not asked at all: the first choice is taken.
+#[test]
+fn a_silent_runtime_gives_runtime_unavailable_and_never_release_fixed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let silent = std::sync::Arc::new(AtomicBool::new(false));
+    let s2 = silent.clone();
+    let handler: Handler = std::sync::Arc::new(move |r: &Recorded| {
+        if r.method == "GET" && r.path() == "/v1.44/containers/json" && s2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        None
+    });
+    let e = env_with("release-silent", Some(handler));
+    let mut cfg = e.config(true);
+    let deadline = Duration::from_millis(300);
+    cfg.gate_runtime_deadline = deadline;
+    let r = proxyd::start(cfg).unwrap();
+    let choose = |body: &str| {
+        send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/release",
+            body.as_bytes(),
+        )
+    };
+    let update = |n: u64, serial: u64| {
+        let mut files = org_files_for_releases();
+        files.insert(
+            "releases/2026.10.json".into(),
+            release_file("2026.10", serial, &[], false),
+        );
+        let (s, b) = send(
+            &r.controller_socket,
+            "POST",
+            "/i3cm/trust-update",
+            &org_update(n, &files),
+        );
+        assert_eq!(s, 200, "{b}");
+    };
+    update(1, 4);
+    silent.store(true, Ordering::SeqCst);
+    // Empty choice: taken without asking the runtime.
+    let t = Instant::now();
+    let (s, b) = choose(r#"{"set":"2026.10"}"#);
+    assert_eq!(s, 200, "{b}");
+    assert!(t.elapsed() < Duration::from_millis(1000));
+    let (_, trust) = get(&r.controller_socket, "/i3cm/trust");
+    assert_eq!(trust["release"]["serial"], json!(4), "{trust}");
+    assert!(trust["previousRelease"].is_null(), "{trust}");
+    // A higher serial before ready needs the view: the runtime stays silent.
+    update(2, 6);
+    let t = Instant::now();
+    let (s, b) = choose(r#"{"set":"2026.10"}"#);
+    let took = t.elapsed();
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (502, Some("runtime.unavailable")),
+        "{b}"
+    );
+    assert!(took < deadline + Duration::from_millis(700), "{took:?}");
+    let (_, trust) = get(&r.controller_socket, "/i3cm/trust");
+    assert_eq!(trust["release"]["serial"], json!(4), "{trust}");
+    assert!(trust["previousRelease"].is_null(), "{trust}");
+    // Repeatable: with an answering runtime and nothing created, the higher serial is taken.
+    silent.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1600));
+    let (s, b) = choose(r#"{"set":"2026.10"}"#);
+    assert_eq!(s, 200, "{b}");
+    let (_, trust) = get(&r.controller_socket, "/i3cm/trust");
+    assert_eq!(trust["release"]["serial"], json!(6), "{trust}");
+}

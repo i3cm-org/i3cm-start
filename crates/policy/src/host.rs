@@ -325,6 +325,22 @@ pub fn root_socket_next(why: &Why) -> String {
     }
 }
 
+/// The way back, appended by the controller (never by the starter, which leaves no container)
+/// to every next step of `runtime.root_socket` it gives: in S0 and in the point
+/// `runtime.rootless` of `check`, as `root_socket_next(why)`, `. `, this sentence. The
+/// waiting container keeps the socket it was created with and cannot follow the person to
+/// another runtime; after `podman machine set --rootful=false` it is out of reach, so it goes
+/// first.
+pub const ROOT_SOCKET_WAY_BACK: &str = "First, before you change the runtime, remove this \
+    container on the runtime it runs on: it keeps the socket it was created with and does not \
+    go on by itself. Afterwards run the start command again with the new socket";
+
+/// The next step of `runtime.root_socket` as the controller gives it: the step of
+/// [`root_socket_next`] and the way back ([`ROOT_SOCKET_WAY_BACK`]).
+pub fn root_socket_next_in_container(why: &Why) -> String {
+    format!("{}. {ROOT_SOCKET_WAY_BACK}", root_socket_next(why))
+}
+
 /// The text of the notice `runtime.root_in_vm`.
 pub fn root_in_vm_text(vm: Vm) -> String {
     match vm {

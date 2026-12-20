@@ -1718,6 +1718,116 @@ fn before_ready_what_is_created_fixes_the_choice_and_a_foreign_image_never_becom
     assert_eq!(kernel_image_of(&f).as_deref(), Some(new.as_str()));
 }
 
+/// Before ready, with an empty choice and a created kernel container (as an earlier build or
+/// a reset could leave it), S1 of the controller asks the proxy for the release while the
+/// runtime does not answer the lists of containers within the deadline of the gate: the
+/// proxy takes the first choice without asking the runtime, and no line names
+/// `release.gone`.
+#[test]
+fn an_empty_choice_is_taken_through_s1_without_release_gone() {
+    let mut f = Fakes::with_real_proxy("choice-empty-silent");
+    f.w().kernel_start_fails = true;
+    let mut c = Ctl::new(f.config());
+    assert!(c.run().is_err());
+    drop(c);
+    f.w().kernel_start_fails = false;
+    let dir = f.dir.join("state/proxy");
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&dir).unwrap().uid()
+    };
+    let mut l: proxyd::store::Latch = proxyd::store::read(&dir, proxyd::store::LATCH, uid)
+        .unwrap()
+        .unwrap();
+    l.release = proxyd::store::ReleaseDoc::default();
+    l.previous_release = None;
+    proxyd::store::write(&dir, proxyd::store::LATCH, &l).unwrap();
+    f.proxy_cfg.as_mut().unwrap().gate_runtime_deadline = std::time::Duration::from_millis(100);
+    f.restart_proxy();
+    f.w().lists_hang = Some(std::time::Duration::from_millis(300));
+    let r = Ctl::new(f.config()).run();
+    f.w().lists_hang = None;
+    if let Err(e) = &r {
+        assert_ne!(e.code(), "release.gone", "{e}");
+        assert_ne!(e.code(), "release.fixed", "{e}");
+    }
+    assert!(
+        !f.lines().iter().any(|l| l.contains("release.gone")),
+        "{:#?}",
+        f.lines()
+    );
+    let l = f.proxyd.as_ref().unwrap().proxy.latch();
+    assert_eq!(l.release.serial, 3);
+    assert!(l.previous_release.is_none());
+}
+
+/// A start with a profile on a ready proxy without `ctl/` and without data volumes: the halt
+/// `state.ready_without_data` writes no file of the state (neither start.yaml nor stage.json
+/// nor clock.json).
+#[test]
+fn a_ready_proxy_without_data_halts_before_start_yaml() {
+    let f = Fakes::with_real_proxy("ready-without-data-real");
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    std::fs::remove_dir_all(f.dir.join("state/ctl")).unwrap();
+    f.w()
+        .view
+        .volumes
+        .retain(|v| !["i3cm_pgdata", "i3cm_modules", "i3cm_data"].contains(&v.name.as_str()));
+    let creates = runtime_changes(&f).len();
+    let e = Ctl::new(f.config()).run().unwrap_err();
+    assert_eq!(e.code(), "state.ready_without_data", "{e}");
+    for name in ["start.yaml", "stage.json", "clock.json"] {
+        assert!(!f.ctl(name).exists(), "{name} was written");
+    }
+    let after = runtime_changes(&f);
+    assert!(
+        !after[creates..]
+            .iter()
+            .any(|(m, t)| m == "POST" && t.contains("/volumes/create")),
+        "{:?}",
+        &after[creates..]
+    );
+}
+
+/// stage.json caught up in a pass that halts later in S0 (the clock lags more than 24 hours
+/// behind clock.json): S0 stays `ok`, `recovered` keeps the time of the first pass, and over
+/// both passes there is exactly one line `notice start.recovered`.
+#[test]
+fn a_caught_up_stage_json_keeps_s0_ok_when_s0_halts_later() {
+    let f = Fakes::with_real_proxy("catch-up-clock");
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    std::fs::remove_file(f.ctl("stage.json")).unwrap();
+    let ahead = now() + 25 * 3600;
+    std::fs::write(f.ctl("clock.json"), tuf::clock::render(ahead)).unwrap();
+    let e = Ctl::new(f.config()).run().unwrap_err();
+    assert_eq!(e.code(), "clock.backwards", "{e}");
+    let log = StageLog::read(&f.ctl("stage.json")).unwrap();
+    assert!(log.ready);
+    let at = log.recovered.clone().expect("recovered is set");
+    let s0 = log.stages.iter().find(|s| s.id == "S0").unwrap();
+    assert_eq!(s0.result.as_deref(), Some("ok"));
+    for id in controld::run::STAGES {
+        assert!(log.done(id), "{id}");
+    }
+    // The second pass with a clock in order (clock.json replaced).
+    std::fs::write(f.ctl("clock.json"), tuf::clock::render(now())).unwrap();
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let log = StageLog::read(&f.ctl("stage.json")).unwrap();
+    assert_eq!(log.recovered, Some(at));
+    let recovered = f
+        .lines()
+        .iter()
+        .filter(|l| l.starts_with("i3cm-start: notice start.recovered"))
+        .count();
+    assert_eq!(recovered, 1, "{:#?}", f.lines());
+}
+
 #[test]
 fn a_container_with_the_image_of_the_previous_choice_is_kept_replaced_and_cleaned_up_last() {
     let mut f = Fakes::with_real_proxy("previous-choice");

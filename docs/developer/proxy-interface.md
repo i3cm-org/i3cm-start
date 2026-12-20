@@ -189,9 +189,10 @@ close the window.
 - While a writer waits, new changing calls get `409 reset.busy` at once. After a writer gave up,
   this refusal goes on until a `reset-*` call gets the gate, or until `gate_refuse_max` (10
   minutes from the first writer that gave up; a later one does not lengthen it) is over. It
-  does not end when the holders reach 0: so the repeated command finds the gate empty.
-- Order of a changing call: check the refusal, count itself as a holder, take the read side;
-  at the end set it free, then stop counting.
+  does not end when the last holder is done: so the repeated command finds the gate empty.
+- Order of a changing call: check the refusal, take the read side, set it free at the end on
+  every exit (also when the call fails or its connection breaks). A call whose client went
+  away holds the gate until the runtime has answered it, and not longer.
 - Lock order: gate, then the backup lock, then the state. The check of the data volumes under
   the gate has a deadline of 10 s (`502` if the runtime does not answer).
 

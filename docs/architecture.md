@@ -150,7 +150,7 @@ from its postcondition. Progress appears as `i3cm-start: stage <n>/10 <name>`.
 
 | Stage | Name | What happens |
 |---|---|---|
-| 0 | Checks | permissions, lock, runtime reachable through the proxy and recent enough, `start.yaml` created or compared, inventory of the instance, named cases (see [operator/halts.md](operator/halts.md)) |
+| 0 | Checks | permissions, lock, runtime reachable through the proxy and recent enough, `start.yaml` created or compared (on a ready instance only after the data volumes are checked, so a halt there writes no state file), inventory of the instance, named cases (see [operator/halts.md](operator/halts.md)) |
 | 1 | List | fetch and verify the signed list; choose the release at the proxy and read the choice back |
 | 2 | Images | each image of the choice: found in the list by name and digest, present locally, or pulled by `name@digest`; image signatures checked with cosign where the list names a key |
 | 3 | Database password | generated once, kept in `ctl/secrets/` |

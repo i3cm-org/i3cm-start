@@ -272,6 +272,25 @@ pub fn unsupervised() -> String {
         .into()
 }
 
+/// The end of PID 1 on `SIGTERM`, `SIGINT` or `SIGQUIT`, before it exits with 0: the line
+/// `notice start.ending`; then, with children under supervision, the controller ends before
+/// the proxy (each within its grace), and the last line is `notice start.unsupervised`. The
+/// containers of the instance are not touched. Lines go to `out`, without the prefix.
+pub fn shut_down(
+    sup: Option<&mut Supervisor>,
+    last_halt: Option<&Halt>,
+    out: &mut dyn FnMut(String),
+) {
+    match last_halt {
+        Some(h) => out(format!("notice start.ending while halted ({})", h.code)),
+        None => out("notice start.ending".into()),
+    }
+    if let Some(s) = sup {
+        s.shutdown(&[("controld", CONTROLLER_GRACE), ("proxyd", PROXY_GRACE)]);
+        out(unsupervised());
+    }
+}
+
 /// Stays as PID 1 without starting anything, repeating `h` every ten minutes, until
 /// `SIGTERM`. Ending would make `--restart always` loop.
 pub fn halt_forever(h: Halt) -> ! {
@@ -437,14 +456,7 @@ impl State {
         let signal = sys::wait_signal(SIGNALS, Duration::from_secs(1));
         match signal.map(action) {
             Some(Action::Shutdown) => {
-                match &self.last_halt {
-                    Some(h) => say(&format!("notice start.ending while halted ({})", h.code)),
-                    None => say("notice start.ending"),
-                }
-                if let Some(s) = self.sup.as_mut() {
-                    s.shutdown(&[("controld", CONTROLLER_GRACE), ("proxyd", PROXY_GRACE)]);
-                    say(&unsupervised());
-                }
+                shut_down(self.sup.as_mut(), self.last_halt.as_ref(), &mut |l| say(&l));
                 std::process::exit(0);
             }
             Some(Action::Forward(sig)) => {

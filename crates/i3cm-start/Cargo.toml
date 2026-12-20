@@ -24,3 +24,9 @@ policy = { path = "../policy" }
 proxyd = { path = "../proxyd" }
 serde_json = "1"
 sha2 = "0.10"
+
+# Its own main: PID 1 takes SIGTERM itself, so the signal must be blocked in every thread of
+# the process before any is started (the test harness starts threads of its own).
+[[test]]
+name = "pid1_term"
+harness = false

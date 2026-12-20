@@ -353,6 +353,9 @@ pub struct World {
     pub race_create: BTreeSet<String>,
     /// Repo digests of the own image, as the runtime behind the real proxy reports them.
     pub own_repo_digests: Vec<String>,
+    /// The runtime behind the real proxy answers the lists of containers only after this
+    /// long (a runtime that does not answer within the deadline of the gate).
+    pub lists_hang: Option<Duration>,
     next: u32,
 }
 
@@ -1121,6 +1124,14 @@ fn serve_runtime(world: Shared, sock: &Path) {
             std::thread::spawn(move || {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let Some(req) = read_req(&mut r) else { return };
+                let hang = world.lock().unwrap().lists_hang;
+                if let Some(d) = hang {
+                    if req.method == "GET"
+                        && req.target.split('?').next() == Some("/v1.44/containers/json")
+                    {
+                        std::thread::sleep(d);
+                    }
+                }
                 let (status, body) = {
                     let mut w = world.lock().unwrap();
                     raw_runtime(&mut w, &req.method, &req.target, &req.body)
@@ -1380,6 +1391,7 @@ impl Fakes {
             foreign_names: BTreeSet::new(),
             race_create: BTreeSet::new(),
             own_repo_digests: vec![],
+            lists_hang: None,
             next: 0,
         }));
         let proxyd = if real {

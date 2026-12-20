@@ -543,10 +543,21 @@ impl Ctl {
                     Stop::Halt { .. } => "halted",
                     _ => "failed",
                 };
-                // A stage that ended `ok` before keeps that entry; the failure is in the line.
+                // A stage that ended `ok` before, or became `ok` inside in this pass (S0
+                // catches stage.json up), keeps that entry; the failure is in the line.
                 // Without the lock (a second controller) nothing is written, and on
                 // `state.ready_without_data` stage.json stays as it is.
-                if !was_done && self.lock.is_some() && e.code() != "state.ready_without_data" {
+                // Nor on a halt of the check of the data volumes on a ready instance (S0):
+                // that halt writes no file of the state.
+                let data_halt_on_ready = n == 0
+                    && self.proxy_ready
+                    && matches!(e.code(), "state.state_without_data" | "state.partial_data");
+                if !was_done
+                    && !self.log.done(&id)
+                    && self.lock.is_some()
+                    && e.code() != "state.ready_without_data"
+                    && !data_halt_on_ready
+                {
                     self.log.begin(&id, &started);
                     self.log
                         .end(&id, &now_text(&self.cfg), result, Some(e.code()));
@@ -874,7 +885,7 @@ impl Ctl {
                 return Err(Stop::waiting(
                     host::ROOT_SOCKET,
                     host::root_socket_detail(&why),
-                    host::root_socket_next(&why),
+                    host::root_socket_next_in_container(&why),
                 ))
             }
             RuntimeClass::RootInVm(vm) => Some(vm),
@@ -956,6 +967,12 @@ impl Ctl {
                 .iter()
                 .any(|v| v.name == format!("{prefix}{suffix}"))
         };
+        // The data volumes. On a ready instance they are checked always, whatever stage.json
+        // says (there a data volume never comes into being again), and before start.yaml is
+        // written: a halt from this check leaves start.yaml, stage.json and clock.json as
+        // they are. Only the comparison with an existing start.yaml and
+        // `state.data_without_state` come before it.
+        let missing = DATA_VOLUMES.iter().filter(|s| !has(s)).count();
         let yaml_path = paths.ctl_file("start.yaml");
         let yaml = match StartYaml::read(&yaml_path)? {
             Some(y) => {
@@ -967,6 +984,9 @@ impl Ctl {
                         "start with the arguments of the first start, or change the profile with `mode`",
                     ));
                 }
+                if self.proxy_ready {
+                    self.data_case(missing)?;
+                }
                 y
             }
             None => {
@@ -976,6 +996,9 @@ impl Ctl {
                         format!("the volume {prefix}_pgdata exists, but ctl/start.yaml is missing"),
                         "restore the state volume, or start beside it with --instance <other name>",
                     ));
+                }
+                if self.proxy_ready {
+                    self.data_case(missing)?;
                 }
                 let Some(y) = StartYaml::from_args(&args) else {
                     return Err(Stop::halt(
@@ -997,11 +1020,10 @@ impl Ctl {
                 "use `up single --development`",
             ));
         }
-        // The data volumes, checked before anything is created. On a ready instance always,
-        // whatever stage.json says: there a data volume never comes into being again.
-        let missing = DATA_VOLUMES.iter().filter(|s| !has(s)).count();
+        // On a ready instance with all data volumes (checked above), stage.json is caught up
+        // after start.yaml and before the clock. Otherwise the data volumes are checked
+        // before anything is created.
         if self.proxy_ready {
-            self.data_case(missing)?;
             if missing == 0 {
                 self.catch_up_log()?;
             }
