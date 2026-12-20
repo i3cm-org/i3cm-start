@@ -91,6 +91,57 @@ jobs:
           [ "$(grep -Ec '^-..x' "$RUNNER_TEMP/fs.txt")" -eq 1 ]
           if podman run --rm --entrypoint /bin/sh "$img" -c true; then exit 1; fi
           podman run --rm --network none "$img" version
+      # The start as the README documents it: the runtime socket mounted at
+      # /run/i3cm/runtime.sock beside a tmpfs at /run. PID 1 must accept what stood there
+      # before it opened the directory, start the proxy and the controller, and the controller
+      # must say something. How far the start gets on this runner is not checked. If the
+      # rootless service of the runtime does not start, the step fails.
+      - name: The documented start with the socket at /run/i3cm/runtime.sock
+        run: |
+          set -eu
+          sock="$RUNNER_TEMP/podman-api.sock"
+          podman system service --time=0 "unix://$sock" > "$RUNNER_TEMP/service.log" 2>&1 &
+          for _ in $(seq 1 100); do [ -S "$sock" ] && break; sleep 0.2; done
+          if [ ! -S "$sock" ]; then
+            cat "$RUNNER_TEMP/service.log" >&2
+            echo "the rootless service of the runtime did not start" >&2
+            exit 1
+          fi
+          podman run -d --name i3cm-start-citest --stop-timeout 30 \
+            --label i3cm.start=citest \
+            --network podman \
+            --read-only --tmpfs /run --tmpfs /tmp \
+            --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges --security-opt label=disable \
+            -v "$sock:/run/i3cm/runtime.sock" \
+            -v i3cm-start-citest-state:/var/lib/i3cm-start \
+            localhost/i3cm-start:test1 \
+            up single --development --instance citest --tenant dev --login admin --port 8090
+          ok=no
+          for _ in $(seq 1 30); do
+            podman logs i3cm-start-citest > "$RUNNER_TEMP/start.log" 2>&1 || true
+            if grep -q '^i3cm-start: halted state\.' "$RUNNER_TEMP/start.log"; then break; fi
+            if grep -q '^i3cm-start: notice start.version ' "$RUNNER_TEMP/start.log" &&
+               grep -Eq '^i3cm-start: (stage [0-9]+/10|waiting |ready )' "$RUNNER_TEMP/start.log"; then
+              ok=yes
+              break
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/start.log"
+          if grep -q '^i3cm-start: halted state\.' "$RUNNER_TEMP/start.log"; then
+            echo "PID 1 halted on the documented start" >&2
+            exit 1
+          fi
+          [ "$ok" = yes ] || { echo "no line of the controller within 30 s" >&2; exit 1; }
+      - name: Clean up the documented start
+        if: always()
+        run: |
+          podman rm -f -t 5 i3cm-start-citest || true
+          podman volume rm -f i3cm-start-citest-state || true
+          podman ps -aq --filter label=i3cm.instance=citest | xargs -r podman rm -f || true
+          podman volume ls -q --filter label=i3cm.instance=citest | xargs -r podman volume rm -f || true
+          podman network ls -q --filter label=i3cm.instance=citest | xargs -r podman network rm -f || true
       - name: Two builds give the same image
         run: |
           set -eu

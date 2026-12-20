@@ -1,8 +1,8 @@
-//! The launcher: the template `self` of the durable container and the list `launch` of the
+//! The launcher: the template `self` of the lasting container and the list `launch` of the
 //! runtime calls the launcher may make.
 //!
 //! A container started without the state volume does not manage the instance. It creates
-//! the durable container from the fixed template `self`, hands over, and only reads its
+//! the lasting container from the fixed template `self`, hands over, and only reads its
 //! output afterwards. Until the hand-over it talks to the runtime socket directly, but only
 //! with the calls of [`check_launch`]; everything else is denied before it reaches the
 //! socket.
@@ -14,13 +14,13 @@ use crate::request::{normalize_path, parse_query};
 use crate::{deny, Check, Verdict};
 use serde_json::{json, Value};
 
-/// Label on the durable container and its volume: the instance name.
+/// Label on the lasting container and its volume: the instance name.
 pub const LABEL_START: &str = "i3cm.start";
-/// Mount point of the runtime socket in the durable container.
+/// Mount point of the runtime socket in the lasting container.
 pub const SELF_SOCKET: &str = "/run/i3cm/runtime.sock";
 /// Mount point of the state volume.
 pub const SELF_STATE: &str = "/var/lib/i3cm-start";
-/// Stop timeout of the durable container, in seconds.
+/// Stop timeout of the lasting container, in seconds.
 pub const SELF_STOP_TIMEOUT: u64 = 30;
 
 /// The runtime behind the socket, as far as the template depends on it.
@@ -39,7 +39,7 @@ pub struct SelfValues {
     pub instance: String,
     /// Id of the launcher's own image, `sha256:<64 hex>` (never a tag).
     pub image_id: String,
-    /// Arguments of the durable container (`up <profile> …`, without `--replace`).
+    /// Arguments of the lasting container (`up <profile> …`, without `--replace`).
     pub args: Vec<String>,
     /// Source of the runtime socket on the host (read from the launcher's own mount).
     pub socket_source: String,
@@ -49,7 +49,7 @@ pub struct SelfValues {
     pub runtime: RuntimeKind,
 }
 
-/// Name of the durable container: `i3cm-start` or `i3cm-start-<instance>`.
+/// Name of the lasting container: `i3cm-start` or `i3cm-start-<instance>`.
 pub fn container_name(instance: &str) -> String {
     if instance == "i3cm" {
         "i3cm-start".into()
@@ -72,7 +72,7 @@ fn is_container_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Renders the body of `POST /containers/create` for the durable container.
+/// Renders the body of `POST /containers/create` for the lasting container.
 pub fn render_self(v: &SelfValues) -> Check<Value> {
     if crate::names::InstanceName::new(&v.instance).is_err() {
         return deny("launch.instance", "invalid instance name");
@@ -87,7 +87,7 @@ pub fn render_self(v: &SelfValues) -> Check<Value> {
         .iter()
         .any(|a| a == "--replace" || a.starts_with("--replace="))
     {
-        return deny("launch.args", "the durable container never gets --replace");
+        return deny("launch.args", "the lasting container never gets --replace");
     }
     if v.args.iter().any(|a| a.chars().any(char::is_control)) {
         return deny("launch.args", "control character in an argument");
@@ -102,7 +102,7 @@ pub fn render_self(v: &SelfValues) -> Check<Value> {
     if v.selinux {
         security.push(json!("label=disable"));
     }
-    // ASSUMPTION: under Podman the durable container joins the network `podman`, under Docker
+    // ASSUMPTION: under Podman the lasting container joins the network `podman`, under Docker
     // the default `bridge`; both are bridge networks the proxy can later connect to `P-ctl`.
     let network = match v.runtime {
         RuntimeKind::Podman => "podman",
@@ -139,7 +139,7 @@ pub struct LaunchState {
     pub own_container: String,
     /// Id of the launcher's own image.
     pub own_image: Option<String>,
-    /// Id of the durable container found in L3.
+    /// Id of the lasting container found in L3.
     pub found: Option<String>,
     /// Id of the container the launcher's own `create` returned (L5).
     pub created: Option<String>,

@@ -305,3 +305,32 @@ fn the_way_back_is_appended_only_in_the_container() {
         );
     }
 }
+
+/// The captured answer of Podman rootless: `Labels: null` and a `host.distribution` without
+/// `variant` are taken; the class comes from `name=rootless`, and the distribution is not
+/// asked for. Read on its own, the distribution is not a podman machine and not unreadable.
+#[test]
+fn the_captured_podman_rootless_answer_is_taken_as_it_is() {
+    let f = fixture("podman-rootless-linux.json");
+    assert!(f["info"]["Labels"].is_null());
+    assert!(f["libpod_info"]["host"]["distribution"]
+        .get("variant")
+        .is_none());
+    let (class, asked) = judge(&f);
+    assert_eq!(class, RuntimeClass::Rootless);
+    assert!(!asked);
+    let d = distribution_from_libpod(&f["libpod_info"]).unwrap();
+    assert_eq!(
+        (d.distribution.as_str(), d.variant.as_str()),
+        ("debian", "")
+    );
+    // Without `name=rootless` the same answer is Podman with root, not a podman machine.
+    let mut rootful = f.clone();
+    rootful["info"]["SecurityOptions"] = json!(["name=seccomp,profile=default"]);
+    let (class, asked) = judge(&rootful);
+    assert!(asked);
+    assert!(
+        matches!(class, RuntimeClass::Root(Why::Podman { .. })),
+        "{class:?}"
+    );
+}

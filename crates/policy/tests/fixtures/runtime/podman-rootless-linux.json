@@ -1,36 +1,383 @@
 {
-  "source": "reconstructed for the common case on a Linux host; to be replaced by a capture of the JSON answer",
+  "source": "captured from Podman 5.4.2 rootless on Debian 13; host-specific values replaced",
   "platform": "Linux",
   "version": {
-    "Version": "5.4.2",
-    "ApiVersion": "1.41",
+    "Platform": {
+      "Name": "linux/amd64/debian-13"
+    },
     "Components": [
       {
         "Name": "Podman Engine",
-        "Version": "5.4.2"
+        "Version": "5.4.2",
+        "Details": {
+          "APIVersion": "5.4.2",
+          "Arch": "amd64",
+          "BuildTime": "2025-12-21T16:42:01Z",
+          "Experimental": "false",
+          "GitCommit": "",
+          "GoVersion": "go1.24.4",
+          "KernelVersion": "6.12.48+deb13-amd64",
+          "MinAPIVersion": "4.0.0",
+          "Os": "linux"
+        }
+      },
+      {
+        "Name": "Conmon",
+        "Version": "conmon version 2.1.12, commit: unknown",
+        "Details": {
+          "Package": "conmon_2.1.12-4_amd64"
+        }
+      },
+      {
+        "Name": "OCI Runtime (crun)",
+        "Version": "crun version 1.21\ncommit: 10269840aa07fb7e6b7e1acff6198692d8ff5c88\nrundir: /run/user/1000/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +CRIU +WASM:wasmedge +YAJL",
+        "Details": {
+          "Package": "crun_1.21-1_amd64"
+        }
       }
-    ]
+    ],
+    "Version": "5.4.2",
+    "ApiVersion": "1.41",
+    "MinAPIVersion": "1.24",
+    "GitCommit": "",
+    "GoVersion": "go1.24.4",
+    "Os": "linux",
+    "Arch": "amd64",
+    "KernelVersion": "6.12.48+deb13-amd64",
+    "BuildTime": "2025-12-21T16:42:01Z"
   },
   "info": {
-    "ID": "0",
-    "Name": "host",
-    "OperatingSystem": "debian",
-    "OSType": "linux",
+    "ID": "00000000-0000-0000-0000-000000000000",
+    "Containers": 0,
+    "ContainersRunning": 0,
+    "ContainersPaused": 0,
+    "ContainersStopped": 0,
+    "Images": 0,
+    "Driver": "overlay",
+    "DriverStatus": [
+      [
+        "Supports shifting",
+        "false"
+      ],
+      [
+        "Supports volatile",
+        "true"
+      ],
+      [
+        "Backing Filesystem",
+        "extfs"
+      ],
+      [
+        "Supports d_type",
+        "true"
+      ],
+      [
+        "Native Overlay Diff",
+        "true"
+      ],
+      [
+        "Using metacopy",
+        "false"
+      ]
+    ],
+    "Plugins": {
+      "Volume": [
+        "local"
+      ],
+      "Network": [
+        "bridge",
+        "macvlan",
+        "ipvlan"
+      ],
+      "Authorization": null,
+      "Log": [
+        "k8s-file",
+        "none",
+        "passthrough",
+        "journald"
+      ]
+    },
+    "MemoryLimit": true,
+    "SwapLimit": false,
+    "CpuCfsPeriod": false,
+    "CpuCfsQuota": false,
+    "CPUShares": false,
+    "CPUSet": true,
+    "PidsLimit": true,
+    "IPv4Forwarding": true,
+    "BridgeNfIptables": true,
+    "BridgeNfIp6tables": true,
+    "Debug": false,
+    "NFd": 11,
+    "OomKillDisable": false,
+    "NGoroutines": 14,
+    "SystemTime": "2026-12-20T00:00:00Z",
+    "LoggingDriver": "",
+    "CgroupDriver": "systemd",
+    "NEventsListener": 0,
     "KernelVersion": "6.12.48+deb13-amd64",
+    "OperatingSystem": "debian",
+    "OSVersion": "13",
+    "OSType": "linux",
+    "Architecture": "amd64",
+    "IndexServerAddress": "",
+    "RegistryConfig": {
+      "AllowNondistributableArtifactsCIDRs": [],
+      "AllowNondistributableArtifactsHostnames": [],
+      "InsecureRegistryCIDRs": [],
+      "IndexConfigs": {},
+      "Mirrors": []
+    },
+    "NCPU": 8,
+    "MemTotal": 8589934592,
+    "GenericResources": null,
+    "DockerRootDir": "/home/user/.local/share/containers/storage",
+    "HttpProxy": "",
+    "HttpsProxy": "",
+    "NoProxy": "",
+    "Name": "host",
+    "Labels": null,
+    "ExperimentalBuild": true,
+    "ServerVersion": "5.4.2",
+    "Runtimes": {
+      "crun": {
+        "path": "/usr/bin/crun"
+      },
+      "crun-vm": {
+        "path": "/usr/bin/crun-vm"
+      },
+      "crun-wasm": {
+        "path": "/usr/bin/crun-wasm"
+      },
+      "kata": {
+        "path": "/usr/bin/kata-runtime"
+      },
+      "krun": {
+        "path": "/usr/bin/krun"
+      },
+      "ocijail": {
+        "path": "/usr/local/bin/ocijail"
+      },
+      "runc": {
+        "path": "/usr/bin/runc"
+      },
+      "runj": {
+        "path": "/usr/local/bin/runj"
+      },
+      "runsc": {
+        "path": "/usr/bin/runsc"
+      },
+      "youki": {
+        "path": "/usr/local/bin/youki"
+      }
+    },
+    "DefaultRuntime": "crun",
+    "Swarm": {
+      "NodeID": "",
+      "NodeAddr": "",
+      "LocalNodeState": "inactive",
+      "ControlAvailable": false,
+      "Error": "",
+      "RemoteManagers": null
+    },
+    "LiveRestoreEnabled": false,
+    "Isolation": "",
+    "InitBinary": "",
+    "ContainerdCommit": {
+      "ID": "",
+      "Expected": ""
+    },
+    "RuncCommit": {
+      "ID": "",
+      "Expected": ""
+    },
+    "InitCommit": {
+      "ID": "",
+      "Expected": ""
+    },
     "SecurityOptions": [
       "name=seccomp,profile=default",
       "name=rootless"
     ],
-    "Labels": [],
+    "ProductLicense": "Apache-2.0",
+    "CDISpecDirs": null,
+    "Warnings": [],
+    "BuildahVersion": "1.39.3",
+    "CPURealtimePeriod": false,
+    "CPURealtimeRuntime": false,
+    "CgroupVersion": "2",
     "Rootless": true,
-    "Driver": "overlay"
+    "SwapFree": 1073741824,
+    "SwapTotal": 2147483648,
+    "Uptime": "1h 0m 0.00s (Approximately 0.04 days)"
   },
   "libpod_info": {
     "host": {
+      "arch": "amd64",
+      "buildahVersion": "1.39.3",
+      "cgroupManager": "systemd",
+      "cgroupVersion": "v2",
+      "cgroupControllers": [
+        "cpu",
+        "memory",
+        "pids"
+      ],
+      "conmon": {
+        "package": "conmon_2.1.12-4_amd64",
+        "path": "/usr/bin/conmon",
+        "version": "conmon version 2.1.12, commit: unknown"
+      },
+      "cpus": 8,
+      "cpuUtilization": {
+        "userPercent": 0.06,
+        "systemPercent": 0.07,
+        "idlePercent": 99.87
+      },
+      "databaseBackend": "sqlite",
       "distribution": {
         "distribution": "debian",
-        "version": "13"
-      }
+        "version": "13",
+        "codename": "trixie"
+      },
+      "eventLogger": "journald",
+      "freeLocks": 2015,
+      "hostname": "host",
+      "idMappings": {
+        "gidmap": [
+          {
+            "container_id": 0,
+            "host_id": 1000,
+            "size": 1
+          },
+          {
+            "container_id": 1,
+            "host_id": 10000,
+            "size": 55000
+          }
+        ],
+        "uidmap": [
+          {
+            "container_id": 0,
+            "host_id": 1000,
+            "size": 1
+          },
+          {
+            "container_id": 1,
+            "host_id": 10000,
+            "size": 55000
+          }
+        ]
+      },
+      "kernel": "6.12.48+deb13-amd64",
+      "logDriver": "journald",
+      "memFree": 4294967296,
+      "memTotal": 8589934592,
+      "networkBackend": "netavark",
+      "networkBackendInfo": {
+        "backend": "netavark",
+        "version": "netavark 1.14.0",
+        "package": "netavark_1.14.0-2_amd64",
+        "path": "/usr/lib/podman/netavark",
+        "dns": {
+          "version": "aardvark-dns 1.14.0",
+          "package": "aardvark-dns_1.14.0-3_amd64",
+          "path": "/usr/lib/podman/aardvark-dns"
+        }
+      },
+      "ociRuntime": {
+        "name": "crun",
+        "package": "crun_1.21-1_amd64",
+        "path": "/usr/bin/crun",
+        "version": "crun version 1.21\ncommit: 10269840aa07fb7e6b7e1acff6198692d8ff5c88\nrundir: /run/user/1000/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +CRIU +WASM:wasmedge +YAJL"
+      },
+      "os": "linux",
+      "remoteSocket": {
+        "path": "unix:///run/user/1000/podman/podman.sock",
+        "exists": true
+      },
+      "rootlessNetworkCmd": "pasta",
+      "serviceIsRemote": false,
+      "security": {
+        "apparmorEnabled": false,
+        "capabilities": "CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT",
+        "rootless": true,
+        "seccompEnabled": true,
+        "seccompProfilePath": "/usr/share/containers/seccomp.json",
+        "selinuxEnabled": false
+      },
+      "slirp4netns": {
+        "executable": "/usr/bin/slirp4netns",
+        "package": "slirp4netns_1.2.1-1.1_amd64",
+        "version": "slirp4netns version 1.2.1\ncommit: 09e31e92fa3d2a1d3ca261adaeb012c8d75a8194\nlibslirp: 4.8.0\nSLIRP_CONFIG_VERSION_MAX: 5\nlibseccomp: 2.6.0"
+      },
+      "pasta": {
+        "executable": "/usr/bin/pasta",
+        "package": "passt_0.0~git20250503.587980c-2+deb13u1_amd64",
+        "version": ""
+      },
+      "swapFree": 1073741824,
+      "swapTotal": 2147483648,
+      "uptime": "1h 0m 0.00s (Approximately 0.04 days)",
+      "variant": "",
+      "linkmode": "dynamic"
+    },
+    "store": {
+      "configFile": "/home/user/.config/containers/storage.conf",
+      "containerStore": {
+        "number": 0,
+        "paused": 0,
+        "running": 0,
+        "stopped": 0
+      },
+      "graphDriverName": "overlay",
+      "graphOptions": {},
+      "graphRoot": "/home/user/.local/share/containers/storage",
+      "graphRootAllocated": 68719476736,
+      "graphRootUsed": 1073741824,
+      "graphStatus": {
+        "Backing Filesystem": "extfs",
+        "Native Overlay Diff": "true",
+        "Supports d_type": "true",
+        "Supports shifting": "false",
+        "Supports volatile": "true",
+        "Using metacopy": "false"
+      },
+      "imageCopyTmpDir": "/var/tmp",
+      "imageStore": {
+        "number": 0
+      },
+      "runRoot": "/run/user/1000/containers",
+      "volumePath": "/home/user/.local/share/containers/storage/volumes",
+      "transientStore": false
+    },
+    "registries": {},
+    "plugins": {
+      "volume": [
+        "local"
+      ],
+      "network": [
+        "bridge",
+        "macvlan",
+        "ipvlan"
+      ],
+      "log": [
+        "k8s-file",
+        "none",
+        "passthrough",
+        "journald"
+      ],
+      "authorization": null
+    },
+    "version": {
+      "APIVersion": "5.4.2",
+      "Version": "5.4.2",
+      "GoVersion": "go1.24.4",
+      "GitCommit": "",
+      "BuiltTime": "Sun Dec 21 16:42:01 2025",
+      "Built": 1766335321,
+      "BuildOrigin": "Debian",
+      "OsArch": "linux/amd64",
+      "Os": "linux"
     }
   },
   "expect": "rootless"

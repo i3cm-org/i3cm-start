@@ -163,9 +163,46 @@ fn create_dir(rule: &DirRule, euid: u32, parent_mode: u32, exclusive: bool) -> s
     create_dir_as(rule, parent_mode, exclusive)
 }
 
+/// One entry of a directory as `lstat` sees it (links are not followed): its name, its kind
+/// (the type bits of the mode), device and inode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Name.
+    pub name: std::ffi::OsString,
+    /// Kind: `st_mode & S_IFMT`.
+    pub kind: u32,
+    /// Device.
+    pub dev: u64,
+    /// Inode.
+    pub ino: u64,
+}
+
+/// The entries of `dir` without the one named `except`, sorted by name.
+pub fn entries(dir: &Path, except: &std::ffi::OsStr) -> std::io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        if name == except {
+            continue;
+        }
+        let m = fs::symlink_metadata(dir.join(&name))?;
+        out.push(Entry {
+            name,
+            kind: m.mode() & libc::S_IFMT,
+            dev: m.dev(),
+            ino: m.ino(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 /// What a parent left open for a moment must hold before it gets its fixed mode back: the
-/// new directory (no link) with its owner and mode, and with `exclusive` nothing else.
-pub fn check_created(rule: &DirRule, exclusive: bool) -> std::io::Result<()> {
+/// new directory (no link) with its owner and mode, and with `before` (the entries of the
+/// parent taken before it was opened, without the new name) exactly the same entries beside
+/// it, unchanged. A pure comparison: it takes the second listing itself and changes nothing.
+pub fn check_created(rule: &DirRule, before: Option<&[Entry]>) -> std::io::Result<()> {
     let m = fs::symlink_metadata(&rule.path)?;
     if !m.file_type().is_dir() || m.uid() != rule.uid || m.mode() & 0o7777 != rule.mode {
         return Err(std::io::Error::other(format!(
@@ -175,20 +212,48 @@ pub fn check_created(rule: &DirRule, exclusive: bool) -> std::io::Result<()> {
             rule.mode
         )));
     }
-    if exclusive {
-        let parent = rule.path.parent().unwrap_or(Path::new("/"));
-        for e in fs::read_dir(parent)? {
-            let e = e?;
-            if Some(e.file_name().as_os_str()) != rule.path.file_name() {
-                return Err(std::io::Error::other(format!(
-                    "{} appeared in {} while it was open",
-                    e.file_name().to_string_lossy(),
-                    parent.display()
-                )));
-            }
+    let Some(before) = before else {
+        return Ok(());
+    };
+    let parent = rule.path.parent().unwrap_or(Path::new("/"));
+    let name = rule.path.file_name().unwrap_or_default();
+    let after = entries(parent, name)?;
+    let fail = |e: &Entry, what: &str| {
+        Err(std::io::Error::other(format!(
+            "{} {what} {} while it was open",
+            e.name.to_string_lossy(),
+            parent.display()
+        )))
+    };
+    for a in &after {
+        match before.iter().find(|b| b.name == a.name) {
+            None => return fail(a, "appeared in"),
+            Some(b) if b != a => return fail(a, "was replaced in"),
+            Some(_) => {}
+        }
+    }
+    for b in before {
+        if !after.iter().any(|a| a.name == b.name) {
+            return fail(b, "disappeared from");
         }
     }
     Ok(())
+}
+
+/// The end of the open moment of a parent: the check of what was created, then the parent
+/// back to `parent_mode`, on every exit (also when the check fails).
+pub(crate) fn close_after(
+    rule: &DirRule,
+    parent_mode: u32,
+    before: Option<&[Entry]>,
+) -> std::io::Result<()> {
+    let parent = rule
+        .path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent"))?;
+    let checked = check_created(rule, before);
+    fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode))?;
+    checked
 }
 
 /// Creates a directory owned by another user without `CAP_CHOWN` (the container has only
@@ -196,7 +261,9 @@ pub fn check_created(rule: &DirRule, exclusive: bool) -> std::io::Result<()> {
 /// volume (a bind mount instead of a named volume): the parent is opened for a moment
 /// (mode 1733), a child process takes the user and creates the directory, then the parent
 /// gets its fixed mode `parent_mode` back. Nothing else runs in the container at this point;
-/// a parent left at 1733 by a crash is recognised and repaired by the next start.
+/// a parent left at 1733 by a crash is recognised and repaired by the next start. With
+/// `exclusive` the entries of the parent are taken before it is opened, and nothing beside
+/// the new directory may change while it is open (what stood there before stays).
 fn create_dir_as(rule: &DirRule, parent_mode: u32, exclusive: bool) -> std::io::Result<()> {
     let parent = rule
         .path
@@ -205,6 +272,11 @@ fn create_dir_as(rule: &DirRule, parent_mode: u32, exclusive: bool) -> std::io::
     let path = std::ffi::CString::new(rule.path.as_os_str().as_encoded_bytes())
         .map_err(std::io::Error::other)?;
     let (uid, gid, mode) = (rule.uid, rule.gid, rule.mode as libc::mode_t);
+    let before = if exclusive {
+        Some(entries(parent, rule.path.file_name().unwrap_or_default())?)
+    } else {
+        None
+    };
     fs::set_permissions(parent, fs::Permissions::from_mode(OPEN_MODE))?;
     // SAFETY: the child runs only async-signal-safe calls on data prepared before the fork,
     // then `_exit`.
@@ -226,23 +298,35 @@ fn create_dir_as(rule: &DirRule, parent_mode: u32, exclusive: bool) -> std::io::
     };
     let helper_ok =
         child > 0 && waited == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-    // Checked before the parent is closed again.
-    let checked = if helper_ok {
-        check_created(rule, exclusive)
-    } else {
-        Ok(())
-    };
-    let restore = fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode));
-    if child < 0 || waited != child {
-        return Err(std::io::Error::other("cannot start the helper process"));
-    }
-    restore?;
     if !helper_ok {
+        fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode))?;
+        if child < 0 || waited != child {
+            return Err(std::io::Error::other("cannot start the helper process"));
+        }
         return Err(std::io::Error::other(format!(
             "creating it as user {uid} failed"
         )));
     }
-    checked
+    // Checked before the parent is closed again; closed on every exit.
+    close_after(rule, parent_mode, before.as_deref())
+}
+
+/// The names PID 1 and the proxy write below the run directory themselves. None of them may
+/// stand there when `ctl/` has to be created: a hand-over would land on something PID 1 did
+/// not create.
+pub fn reserved_names(l: &Layout) -> Vec<std::ffi::OsString> {
+    let settings = l
+        .settings
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    vec![
+        settings,
+        crate::handover::START_ARGS.into(),
+        crate::pidstate::STATE_FILE.into(),
+        proxyd::PROXY_SOCKET.into(),
+        proxyd::ADMIN_SOCKET.into(),
+    ]
 }
 
 /// Creates missing directories and checks all of them. Returns notes for the log.
@@ -294,9 +378,27 @@ pub fn prepare_dirs(
             ));
         }
         if !check_dir(rule)? {
-            // Below the run directory nothing but the new directory may stand when its parent
-            // was open: every hand-over of PID 1 is written there afterwards.
+            // Below the run directory nothing may change beside the new directory while its
+            // parent is open: every hand-over of PID 1 is written there afterwards. What a
+            // person mounted there before (the runtime socket) stays; an entry with a name
+            // PID 1 or the proxy writes itself halts before anything is opened.
             let exclusive = rule.path.parent() == Some(l.run_dir.as_path());
+            if exclusive {
+                for name in reserved_names(l) {
+                    if fs::symlink_metadata(l.run_dir.join(&name)).is_ok() {
+                        return halt(
+                            "state.bad_permissions",
+                            format!(
+                                "{} stands in {} before the start",
+                                name.to_string_lossy(),
+                                l.run_dir.display()
+                            ),
+                            "mount nothing below /run/i3cm except the runtime socket at \
+                             /run/i3cm/runtime.sock",
+                        );
+                    }
+                }
+            }
             if let Err(e) = create_dir(rule, crate::sys::euid(), parent_mode, exclusive) {
                 return halt(
                     "state.bad_permissions",
@@ -574,27 +676,143 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
-    #[test]
-    fn a_created_directory_is_checked_before_its_parent_closes() {
-        let base = temp_dir("created");
-        let dir = base.join("ctl");
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let rule = DirRule {
-            path: dir.clone(),
+    fn rule_for(dir: &Path) -> DirRule {
+        DirRule {
+            path: dir.to_path_buf(),
             uid: me().0,
             gid: me().1,
             mode: 0o700,
-        };
-        check_created(&rule, true).unwrap();
-        // Something else appeared beside it.
-        fs::write(base.join("start-args.json"), b"{}").unwrap();
-        assert!(check_created(&rule, true).is_err());
-        check_created(&rule, false).unwrap();
-        fs::remove_file(base.join("start-args.json")).unwrap();
-        // A link in its place.
+        }
+    }
+
+    fn err_text(r: std::io::Result<()>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    /// (a) A socket and a file stood before; `ctl/` created: accepted, both unchanged.
+    #[test]
+    fn what_stood_before_the_opening_stays_and_is_accepted() {
+        let base = temp_dir("created-a");
+        let sock = base.join("runtime.sock");
+        let _l = UnixListener::bind(&sock).unwrap();
+        fs::write(base.join("note"), b"x").unwrap();
+        let dir = base.join("ctl");
+        let before = entries(&base, dir.file_name().unwrap()).unwrap();
+        assert_eq!(before.len(), 2);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let rule = rule_for(&dir);
+        check_created(&rule, Some(&before)).unwrap();
+        check_created(&rule, None).unwrap();
+        assert!(fs::symlink_metadata(&sock).unwrap().file_type().is_socket());
+        assert_eq!(fs::read(base.join("note")).unwrap(), b"x");
+        // A link in the place of the directory.
         fs::remove_dir(&dir).unwrap();
         std::os::unix::fs::symlink(&base, &dir).unwrap();
-        assert!(check_created(&rule, true).is_err());
+        assert!(check_created(&rule, Some(&before)).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// (b) to (d) on the pure comparison, with a first listing built by hand.
+    #[test]
+    fn the_comparison_names_what_appeared_disappeared_or_was_replaced() {
+        let base = temp_dir("created-bd");
+        let dir = base.join("ctl");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let rule = rule_for(&dir);
+        let name = dir.file_name().unwrap();
+        // (b) The first listing does not name an entry that stands there.
+        fs::write(base.join("start-args.json"), b"{}").unwrap();
+        let t = err_text(check_created(&rule, Some(&[])));
+        assert!(
+            t.contains("start-args.json appeared in") && t.contains("while it was open"),
+            "{t}"
+        );
+        fs::remove_file(base.join("start-args.json")).unwrap();
+        // (c) The first listing names an entry that is gone.
+        fs::write(base.join("gone"), b"x").unwrap();
+        let before = entries(&base, name).unwrap();
+        fs::remove_file(base.join("gone")).unwrap();
+        let t = err_text(check_created(&rule, Some(&before)));
+        assert!(t.contains("gone disappeared from"), "{t}");
+        // (d) Replaced: the old file is held open until after the second listing, so its
+        // inode cannot be given out again.
+        let p = base.join("swapped");
+        fs::write(&p, b"old").unwrap();
+        let before = entries(&base, name).unwrap();
+        let held = fs::File::open(&p).unwrap();
+        fs::remove_file(&p).unwrap();
+        fs::write(&p, b"new").unwrap();
+        let t = err_text(check_created(&rule, Some(&before)));
+        assert!(t.contains("swapped was replaced in"), "{t}");
+        drop(held);
+        // (d) The kind changes: a file against a directory of the same name.
+        fs::remove_file(&p).unwrap();
+        fs::write(&p, b"x").unwrap();
+        let before = entries(&base, name).unwrap();
+        let held = fs::File::open(&p).unwrap();
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+        let t = err_text(check_created(&rule, Some(&before)));
+        assert!(t.contains("swapped was replaced in"), "{t}");
+        drop(held);
+        // Without a first listing nothing beside it is compared.
+        check_created(&rule, None).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// (e) Reserved names halt before the opening, and only when `ctl/` has to be created.
+    #[test]
+    fn a_reserved_name_halts_only_when_ctl_is_created() {
+        let base = temp_dir("reserved");
+        let l = Layout::below(&base);
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.state_root)
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&l.run_dir)
+            .unwrap();
+        // The runtime socket mounted beside: no halt.
+        let _s = UnixListener::bind(l.run_dir.join("runtime.sock")).unwrap();
+        fs::write(&l.settings, b"{}").unwrap();
+        let h = prepare_dirs(&l, me().0, me()).unwrap_err();
+        assert_eq!(h.code, "state.bad_permissions");
+        assert!(
+            h.detail.contains("proxyd.json stands in") && h.detail.contains("before the start"),
+            "{h:?}"
+        );
+        assert_eq!(
+            h.next,
+            "mount nothing below /run/i3cm except the runtime socket at /run/i3cm/runtime.sock"
+        );
+        assert!(!l.run_ctl.exists(), "nothing was opened or created");
+        // `ctl/` stands right: the files of an earlier run do not halt.
+        fs::remove_file(&l.settings).unwrap();
+        prepare_dirs(&l, me().0, me()).unwrap();
+        fs::write(&l.settings, b"{}").unwrap();
+        fs::write(l.run_dir.join("state.json"), b"{}").unwrap();
+        prepare_dirs(&l, me().0, me()).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// (f) After a failed comparison the parent stands at its fixed mode again.
+    #[test]
+    fn the_parent_is_closed_again_after_a_failed_comparison() {
+        let base = temp_dir("close");
+        let parent = base.join("run");
+        fs::DirBuilder::new().mode(0o755).create(&parent).unwrap();
+        let dir = parent.join("ctl");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        fs::write(parent.join("intruder"), b"x").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(OPEN_MODE)).unwrap();
+        let rule = rule_for(&dir);
+        let t = err_text(close_after(&rule, 0o755, Some(&[])));
+        assert!(t.contains("intruder appeared in"), "{t}");
+        assert_eq!(
+            fs::symlink_metadata(&parent).unwrap().mode() & 0o7777,
+            0o755
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 

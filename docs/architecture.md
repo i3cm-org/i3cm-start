@@ -96,7 +96,7 @@ runtime stops the containers itself. To stop everything, run `stop-all` first
 | `/var/lib/i3cm-start` (root of the state volume) | 0, 0755 | the controller cannot create or rename anything here |
 | `/var/lib/i3cm-start/ctl/` | 10001, 0700 | the controller's state: `start.yaml`, `stage.json`, `op.json`, secrets, lists |
 | `/var/lib/i3cm-start/proxy/` | 0, 0700 | the proxy's state: `latch.json`, `trust.json` |
-| `/run/i3cm/` (tmpfs) | 0, 0755 | the controller cannot create, replace or rename anything here |
+| `/run/i3cm/` (tmpfs) | 0, 0755 | the controller cannot create, replace or rename anything here. What is mounted here before the start (the runtime socket) stays as it is. PID 1 opens the directory for a moment to create `ctl/`; it halts if anything else changes meanwhile, or if an entry already carries one of the names PID 1 or the proxy writes here itself |
 | `/run/i3cm/runtime.sock` | as mounted | the runtime socket; only the proxy opens it |
 | `/run/i3cm/proxy.sock` | 0, group 10001, 0660 | calls of the controller to the proxy |
 | `/run/i3cm/proxy-admin.sock` | 0, 0600 | calls that change what the proxy trusts or allows; only the exec side of a command reaches it |
