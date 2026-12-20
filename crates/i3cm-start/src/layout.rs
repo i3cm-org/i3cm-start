@@ -288,8 +288,9 @@ pub(crate) fn close_after(
 
 /// The end of the open moment when the helper failed: the parent back to `parent_mode`
 /// first, then the same comparison of the entries beside the new name. With `before` (the
-/// run directory) the new directory must not stand there either: the helper did not create
-/// it, so someone else did while the parent was open. A difference, a new directory, or a
+/// run directory) the new directory must not stand there either: the helper did not finish
+/// creating it (someone else created it while the parent was open, or the helper stopped
+/// half way). A difference, a new directory, or a
 /// close that fails lasts until the container restarts; otherwise the helper's `failure`
 /// stands (checked again later).
 fn close_after_failed_helper(
@@ -302,7 +303,7 @@ fn close_after_failed_helper(
         if b.is_some() && fs::symlink_metadata(&r.path).is_ok() {
             let parent = r.path.parent().unwrap_or(Path::new("/"));
             return Err(std::io::Error::other(format!(
-                "{} appeared in {} while it was open, not created by PID 1 ({failure})",
+                "{} stands in {}, but the helper of PID 1 did not finish creating it ({failure})",
                 r.path.file_name().unwrap_or_default().to_string_lossy(),
                 parent.display()
             )));
@@ -901,7 +902,6 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
-    /// The parent is closed before the comparison runs, and a failed close is the error.
     /// The helper failed because someone else created `ctl` in the window (as user 10001):
     /// the parent is closed, compared, and the halt lasts; with nothing changed and no `ctl`
     /// the helper's error stands and is checked again.
@@ -928,7 +928,14 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let e = close_after_failed_helper(&rule, 0o755, Some(&before), failed()).unwrap_err();
         assert!(is_lasting(&e), "{e}");
-        assert!(e.to_string().contains("ctl appeared in"), "{e}");
+        assert!(
+            e.to_string().contains(&format!(
+                "ctl stands in {}, but the helper of PID 1 did not finish creating it \
+                 (creating it as user 10001 failed)",
+                parent.display()
+            )),
+            "{e}"
+        );
         assert_eq!(mode(), 0o755);
         // Another entry beside it: lasting as well.
         fs::remove_dir(&dir).unwrap();
@@ -944,6 +951,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// The parent is closed before the comparison runs, and a failed close is the error.
     #[test]
     fn the_parent_is_closed_before_it_is_compared() {
         let base = temp_dir("closefirst");

@@ -106,7 +106,9 @@ const HELPER_NO_IDENTITY: i32 = 125;
 /// user and group `uid`, `gid` first: without `CAP_KILL` a process may signal only one of
 /// the same real or saved user. The helper is waited for by its own process id, and its
 /// result is the result: `Ok` when the signal was delivered, otherwise the error of `kill`
-/// (or of taking the identity).
+/// (or of taking the identity). The helper runs for a moment as `uid`: a process of that
+/// user (the controller) can end it, and the signal then counts as not delivered, but it
+/// cannot trace it (after the change of user the helper is not dumpable).
 pub fn send_as(pid: i32, signal: i32, uid: u32, gid: u32) -> io::Result<()> {
     if pid <= 0 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));

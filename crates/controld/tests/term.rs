@@ -180,6 +180,7 @@ fn controller_child() {
             );
             Fakes::with_files("termb", files)
         }
+        "f" => Fakes::with_real_proxy("termf"),
         _ => Fakes::new(&format!("term{case}")),
     };
     let mut cfg = f.config();
@@ -215,6 +216,30 @@ fn controller_child() {
                 }
             });
         }
+        // Ready with a start token; the next run hangs in stage 0 at a runtime that does not
+        // answer its lists, holding the lock of the run.
+        "f" => {
+            Ctl::new(f.config())
+                .run()
+                .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+            let t = f.w().issue("dev", &admin_account("dev"));
+            std::fs::write(f.ctl("secrets/bootstrap-dev.token"), &t.token).unwrap();
+            Issued {
+                format: 1,
+                tokens: vec![mark("dev", "bootstrap-dev.token")],
+            }
+            .write(&issued_path)
+            .unwrap();
+            std::fs::write(dir.join("token"), t.token.as_bytes()).unwrap();
+            std::fs::copy(f.ctl("stage.json"), dir.join("stage-before")).unwrap();
+            std::fs::write(
+                dir.join("stage"),
+                f.ctl("stage.json").to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("lock"), f.ctl("lock").to_string_lossy().as_bytes()).unwrap();
+            f.w().lists_hang = Some(Duration::from_secs(3600));
+        }
         _ => {}
     }
     f.w().kernel_log = Some(dir.join("kernel"));
@@ -231,6 +256,7 @@ fn controller_child() {
             let reached = match case2.as_str() {
                 "b" => seen("i3cm-start: waiting start.no_release"),
                 "d" | "e" => seen("i3cm-start: ready"),
+                "f" => seen("i3cm-start: stage 0/10"),
                 _ => true,
             };
             if reached || Instant::now() > until {
@@ -293,6 +319,14 @@ fn end_in(case: &str, within: Duration) -> (Duration, Vec<String>, std::path::Pa
             panic!("case {case}: the controller did not reach its state");
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Ok(lock) = std::fs::read_to_string(dir.join("lock")) {
+        // The run holds its lock while the signal comes.
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(&lock).unwrap();
+        // SAFETY: flock on a file descriptor this function owns.
+        let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(r, 0, "case {case}: the lock of the run is not held");
     }
     {
         use std::io::Write as _;
@@ -359,5 +393,31 @@ fn without_a_start_token_the_controller_ends_within_2_s() {
 fn with_a_start_token_and_a_silent_kernel_the_controller_ends_within_16_s() {
     let (_, calls, dir) = end_in("e", controld::term::TERM_BUDGET + Duration::from_secs(1));
     assert!(!calls.is_empty(), "the revocation was tried");
+    clean(&dir);
+}
+
+/// With a start token, while a stage runs and holds the lock of the run, and with a kernel
+/// that answers: the token is revoked, the controller ends with 0 within the budget, and the
+/// interrupted stage is not written to `stage.json`.
+#[test]
+fn a_running_stage_does_not_keep_the_controller_from_revoking_and_ending() {
+    let (_, calls, dir) = end_in("f", controld::term::TERM_BUDGET + Duration::from_secs(1));
+    let token = std::fs::read_to_string(dir.join("token")).unwrap();
+    assert!(
+        calls.iter().any(|c| c.starts_with("DELETE /v1/tokens/")),
+        "the token was revoked: {calls:?}"
+    );
+    let issued = std::fs::read_to_string(dir.join("issued")).unwrap();
+    assert!(Issued::read(std::path::Path::new(&issued))
+        .unwrap()
+        .tokens
+        .is_empty());
+    assert!(!token.is_empty());
+    let stage = std::fs::read_to_string(dir.join("stage")).unwrap();
+    assert_eq!(
+        std::fs::read(&stage).unwrap(),
+        std::fs::read(dir.join("stage-before")).unwrap(),
+        "stage.json is as before the interrupted run"
+    );
     clean(&dir);
 }

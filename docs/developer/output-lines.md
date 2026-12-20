@@ -39,7 +39,7 @@ Codes you will meet most often:
 | `runtime.socket_missing` | PID 1 | `waiting`: no runtime socket at `/run/i3cm/runtime.sock`, `/run/podman.sock` or `/run/docker.sock` |
 | `state.bad_permissions` | PID 1 or controller | `halted` |
 | `child.crash_loop` | PID 1 | `notice`: a child ended three times in its first second, or its pause reached 60 s, or the controller ended with exit 0 more than twelve times within 60 s; tried again every 60 s |
-| `child.killed` | PID 1 | `notice`, when the container stops: a child did not end within its time after `SIGTERM` and is killed. If the signal could not be delivered, the line adds why: `(SIGTERM not delivered: <error>)` |
+| `child.killed` | PID 1 | `notice`, when the container stops: a child did not end within its time after `SIGTERM` and is killed. If the signal could not be delivered, PID 1 does not wait: the line says `did not end at once` and adds why, `(SIGTERM not delivered: <error>)` |
 | `child.left` | PID 1 | `notice`, when the container stops: a child did not end within 1 s after `SIGKILL`; PID 1 stops waiting for it. With `(SIGKILL not delivered: <error>)` when the signal could not be delivered |
 | `start.unsupervised` | PID 1 | `notice`, the last line when the container ends: the containers of the instance run on without supervision; `stop-all` stops them in order |
 | `child.stopped` | PID 1 | `halted`: a child ended with exit 4; the line names its last code |

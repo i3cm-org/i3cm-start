@@ -136,8 +136,8 @@ README has the notes for them.
   missing. Drift (a container with another template or image) is reported; it is replaced only
   with `repair --confirm`.
 - **Stopping:** `podman stop i3cm-start` (or `docker stop`) sends `SIGTERM`. The controller
-  revokes its start tokens and ends (within 2 s when there is no start token to revoke, otherwise
-  within 15 s); the containers of the instance keep running, now without
+  has 15 s to revoke its start tokens and ends right after; without a token to revoke it ends
+  within 2 s. The containers of the instance keep running, now without
   supervision: no proxy, no reconcile, no restarts of the base set. The last line of the
   container says so: `notice start.unsupervised`. The next start of `i3cm-start` takes the
   running containers up again by label and hash. To stop the whole instance,

@@ -92,10 +92,14 @@ pub const EXIT_STOPPED: i32 = crate::exit::STOPPED;
 /// How long PID 1 waits for a child after `SIGKILL`.
 pub const KILL_WAIT: Duration = Duration::from_secs(1);
 
+/// How a signal is sent to a child: its description, its process id, the signal.
+pub type SendSignal = Box<dyn Fn(&ChildSpec, i32, i32) -> std::io::Result<()>>;
+
 /// The children of PID 1.
 pub struct Supervisor {
     slots: Vec<Slot>,
     log: Box<dyn FnMut(String)>,
+    send: SendSignal,
 }
 
 impl Supervisor {
@@ -118,7 +122,14 @@ impl Supervisor {
                 })
                 .collect(),
             log,
+            send: Box::new(Supervisor::signal),
         }
+    }
+
+    /// Replaces how signals are sent to the children (a test of a signal that cannot be
+    /// delivered).
+    pub fn set_send(&mut self, send: SendSignal) {
+        self.send = send;
     }
 
     /// The process id of a running child.
@@ -319,7 +330,7 @@ impl Supervisor {
     pub fn forward(&self, signal: i32) {
         for s in &self.slots {
             if let Some(pid) = s.pid {
-                if let Err(e) = Supervisor::signal(&s.spec, pid, signal) {
+                if let Err(e) = (self.send)(&s.spec, pid, signal) {
                     eprintln!(
                         "pid1: signal {signal} to {} not delivered: {e}",
                         s.spec.name
@@ -355,19 +366,28 @@ impl Supervisor {
                 Ok(()) => String::new(),
                 Err(e) => format!(" ({what} not delivered: {e})"),
             };
-            let term = Supervisor::signal(&self.slots[i].spec, pid, libc::SIGTERM);
-            let until = Instant::now() + grace;
-            while self.slots[i].pid.is_some() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
+            let term = (self.send)(&self.slots[i].spec, pid, libc::SIGTERM);
+            // The grace is time for a child that got the signal: without it, SIGKILL at once.
+            if term.is_ok() {
+                let until = Instant::now() + grace;
+                while self.slots[i].pid.is_some() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                    self.reap_quietly();
+                }
+            } else {
                 self.reap_quietly();
             }
             if self.slots[i].pid.is_some() {
+                let within = if term.is_ok() {
+                    format!("within {} s", grace.as_secs())
+                } else {
+                    "at once".to_string()
+                };
                 (self.log)(format!(
-                    "notice child.killed {name} did not end within {} s{}",
-                    grace.as_secs(),
+                    "notice child.killed {name} did not end {within}{}",
                     not_delivered("SIGTERM", &term)
                 ));
-                let kill = Supervisor::signal(&self.slots[i].spec, pid, libc::SIGKILL);
+                let kill = (self.send)(&self.slots[i].spec, pid, libc::SIGKILL);
                 let until = Instant::now() + KILL_WAIT;
                 while self.slots[i].pid.is_some() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(20));

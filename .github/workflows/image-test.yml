@@ -139,7 +139,12 @@ jobs:
           fi
           [ "$ok" = yes ] || { echo "no line of the controller within 30 s" >&2; exit 1; }
           # The real way of PID 1 with two users: the controller runs as another user than
-          # PID 1, which has no CAP_KILL. A stop must reach it.
+          # PID 1, which has no CAP_KILL. A stop must reach it, so it must run.
+          podman logs i3cm-start-citest > "$RUNNER_TEMP/start.log" 2>&1 || true
+          if grep -Eq '^i3cm-start: (notice|halted) child\.crash_loop controld' "$RUNNER_TEMP/start.log"; then
+            echo "the controller does not run; the stop would prove nothing" >&2
+            exit 1
+          fi
           t0=$(date +%s)
           podman stop -t 30 i3cm-start-citest
           took=$(( $(date +%s) - t0 ))
