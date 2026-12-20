@@ -54,6 +54,22 @@ pub struct Settings {
     /// The trust anchors in the image (`/i3cm/trust/`): `root.json`, `wasm-keys`,
     /// `registries`.
     pub trust_dir: PathBuf,
+    /// What PID 1 read about itself before it limited itself; missing when it could not.
+    #[serde(default)]
+    pub container: Option<ContainerSelf>,
+}
+
+/// What PID 1 read in its own `/proc/self/status` before it limited itself: the effect of
+/// the start command, whatever its spelling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ContainerSelf {
+    /// `NoNewPrivs` was 1.
+    #[serde(default)]
+    pub no_new_privs: Option<bool>,
+    /// `CapBnd`, hex as in the status file.
+    #[serde(default)]
+    pub cap_bnd: Option<String>,
 }
 
 fn bad(detail: String) -> StoreError {

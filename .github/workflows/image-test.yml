@@ -120,22 +120,41 @@ jobs:
             localhost/i3cm-start:test1 \
             up single --development --instance citest --tenant dev --login admin --port 8090
           ok=no
+          bad='^i3cm-start: (halted state\.|waiting runtime\.socket_missing)'
           for _ in $(seq 1 30); do
             podman logs i3cm-start-citest > "$RUNNER_TEMP/start.log" 2>&1 || true
-            if grep -q '^i3cm-start: halted state\.' "$RUNNER_TEMP/start.log"; then break; fi
+            if grep -Eq "$bad" "$RUNNER_TEMP/start.log"; then break; fi
+            # A line of PID 1 is no line of the controller: only `controller: ` or a stage.
             if grep -q '^i3cm-start: notice start.version ' "$RUNNER_TEMP/start.log" &&
-               grep -Eq '^(i3cm-start: (stage [0-9]+/10|waiting |ready )|controller: )' "$RUNNER_TEMP/start.log"; then
+               grep -Eq '^(i3cm-start: stage [0-9]+/10 |controller: )' "$RUNNER_TEMP/start.log"; then
               ok=yes
               break
             fi
             sleep 1
           done
           cat "$RUNNER_TEMP/start.log"
-          if grep -q '^i3cm-start: halted state\.' "$RUNNER_TEMP/start.log"; then
-            echo "PID 1 halted on the documented start" >&2
+          if grep -Eq "$bad" "$RUNNER_TEMP/start.log"; then
+            echo "PID 1 halted or did not find the runtime socket on the documented start" >&2
             exit 1
           fi
           [ "$ok" = yes ] || { echo "no line of the controller within 30 s" >&2; exit 1; }
+          # The real way of PID 1 with two users: the controller runs as another user than
+          # PID 1, which has no CAP_KILL. A stop must reach it.
+          t0=$(date +%s)
+          podman stop -t 30 i3cm-start-citest
+          took=$(( $(date +%s) - t0 ))
+          podman logs i3cm-start-citest > "$RUNNER_TEMP/stop.log" 2>&1 || true
+          code=$(podman inspect --format '{{.State.ExitCode}}' i3cm-start-citest)
+          echo "--- after podman stop (${took} s, exit $code)"
+          cat "$RUNNER_TEMP/stop.log"
+          if grep -Eq '^i3cm-start: notice child\.(killed|left) ' "$RUNNER_TEMP/stop.log"; then
+            echo "a child did not end on SIGTERM" >&2
+            exit 1
+          fi
+          [ "$took" -lt 10 ] || { echo "the stop took ${took} s" >&2; exit 1; }
+          tail -n 1 "$RUNNER_TEMP/stop.log" | grep -q '^i3cm-start: notice start\.unsupervised ' ||
+            { echo "the last line is not start.unsupervised" >&2; exit 1; }
+          [ "$code" = 0 ] || { echo "the container ended with $code" >&2; exit 1; }
       - name: Clean up the documented start
         if: always()
         run: |

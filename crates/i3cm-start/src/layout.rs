@@ -81,10 +81,38 @@ pub struct Halt {
     pub detail: String,
     /// The next step for a person.
     pub next: &'static str,
+    /// Lasts until the container restarts: PID 1 does not check again (the comparison of
+    /// the run directory after it was open, or putting its mode back, failed).
+    pub lasting: bool,
+}
+
+/// The next step after the run directory changed while it was open for a moment.
+pub const NEXT_AFTER_OPEN_RUN_DIR: &str =
+    "find out what ran in the container before the start, then restart the container";
+
+/// Marks an error of [`close_after`] that lasts until the container restarts.
+#[derive(Debug)]
+struct Lasting(std::io::Error);
+
+impl std::fmt::Display for Lasting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Lasting {}
+
+fn is_lasting(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Lasting>())
 }
 
 fn halt<T>(code: &'static str, detail: String, next: &'static str) -> Result<T, Halt> {
-    Err(Halt { code, detail, next })
+    Err(Halt {
+        code,
+        detail,
+        next,
+        lasting: false,
+    })
 }
 
 /// Owner and mode a directory must have.
@@ -240,20 +268,34 @@ pub fn check_created(rule: &DirRule, before: Option<&[Entry]>) -> std::io::Resul
     Ok(())
 }
 
-/// The end of the open moment of a parent: the check of what was created, then the parent
-/// back to `parent_mode`, on every exit (also when the check fails).
+/// The end of the open moment of a parent: the parent back to `parent_mode` first, then
+/// the check of what was created (so nothing can change between the check and the close).
+/// When the close fails, its error. With `before` (the run directory) a failure of either
+/// lasts until the container restarts.
 pub(crate) fn close_after(
     rule: &DirRule,
     parent_mode: u32,
     before: Option<&[Entry]>,
 ) -> std::io::Result<()> {
+    close_then(rule, parent_mode, before, check_created)
+}
+
+fn close_then(
+    rule: &DirRule,
+    parent_mode: u32,
+    before: Option<&[Entry]>,
+    compare: impl FnOnce(&DirRule, Option<&[Entry]>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let parent = rule
         .path
         .parent()
         .ok_or_else(|| std::io::Error::other("no parent"))?;
-    let checked = check_created(rule, before);
-    fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode))?;
-    checked
+    let r = fs::set_permissions(parent, fs::Permissions::from_mode(parent_mode))
+        .and_then(|()| compare(rule, before));
+    match (r, before) {
+        (Err(e), Some(_)) => Err(std::io::Error::other(Lasting(e))),
+        (r, _) => r,
+    }
 }
 
 /// Creates a directory owned by another user without `CAP_CHOWN` (the container has only
@@ -307,7 +349,7 @@ fn create_dir_as(rule: &DirRule, parent_mode: u32, exclusive: bool) -> std::io::
             "creating it as user {uid} failed"
         )));
     }
-    // Checked before the parent is closed again; closed on every exit.
+    // Closed again, then checked.
     close_after(rule, parent_mode, before.as_deref())
 }
 
@@ -348,6 +390,7 @@ pub fn prepare_dirs(
         if m.is_dir() && m.uid() == root_uid && m.mode() & 0o7777 == OPEN_MODE {
             fs::set_permissions(&l.state_root, fs::Permissions::from_mode(root_mode)).map_err(
                 |e| Halt {
+                    lasting: false,
                     code: "state.bad_permissions",
                     detail: format!("{}: {e}", l.state_root.display()),
                     next: "restore owner and mode as documented",
@@ -400,6 +443,14 @@ pub fn prepare_dirs(
                 }
             }
             if let Err(e) = create_dir(rule, crate::sys::euid(), parent_mode, exclusive) {
+                if is_lasting(&e) {
+                    return Err(Halt {
+                        code: "state.bad_permissions",
+                        detail: format!("{}: {e}", rule.path.display()),
+                        next: NEXT_AFTER_OPEN_RUN_DIR,
+                        lasting: true,
+                    });
+                }
                 return halt(
                     "state.bad_permissions",
                     format!("cannot create {}: {e}", rule.path.display()),
@@ -813,6 +864,48 @@ mod tests {
             fs::symlink_metadata(&parent).unwrap().mode() & 0o7777,
             0o755
         );
+        assert!(is_lasting(
+            &close_after(&rule, 0o755, Some(&[])).unwrap_err()
+        ));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The parent is closed before the comparison runs, and a failed close is the error.
+    #[test]
+    fn the_parent_is_closed_before_it_is_compared() {
+        let base = temp_dir("closefirst");
+        let parent = base.join("run");
+        fs::DirBuilder::new().mode(0o755).create(&parent).unwrap();
+        let dir = parent.join("ctl");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(OPEN_MODE)).unwrap();
+        let rule = rule_for(&dir);
+        let mut seen = None;
+        let e = close_then(&rule, 0o755, Some(&[]), |r, _| {
+            seen = Some(
+                fs::symlink_metadata(r.path.parent().unwrap())
+                    .unwrap()
+                    .mode()
+                    & 0o7777,
+            );
+            Err(std::io::Error::other("compared"))
+        })
+        .unwrap_err();
+        assert_eq!(seen, Some(0o755));
+        assert!(is_lasting(&e), "{e}");
+        // Without `before` (the volume) a failure is not lasting.
+        let e = close_then(&rule, 0o755, None, |_, _| Err(std::io::Error::other("x"))).unwrap_err();
+        assert!(!is_lasting(&e));
+        // A close that fails is the error; the comparison does not run.
+        let gone = rule_for(&base.join("missing").join("ctl"));
+        let mut ran = false;
+        let e = close_then(&gone, 0o755, Some(&[]), |_, _| {
+            ran = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!ran);
+        assert!(is_lasting(&e), "{e}");
         fs::remove_dir_all(&base).unwrap();
     }
 

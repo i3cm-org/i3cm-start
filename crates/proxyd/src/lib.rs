@@ -127,6 +127,9 @@ pub struct Config {
     pub builtin_module_keys: Vec<String>,
     /// Settings of the first start.
     pub first_start: FirstStart,
+    /// What PID 1 read about itself before it limited itself (`container` in the settings
+    /// file); `None` when it is not there.
+    pub container: Option<settings::ContainerSelf>,
     /// `--avoid-subnet`, read at every start.
     pub avoid_subnets: Vec<Ipv4Net>,
     /// Id or name of the proxy's own container (from `/etc/hostname`).
@@ -1255,6 +1258,7 @@ mod tests {
                 public_name: None,
                 behind_proxy: false,
             },
+            container: None,
             own_container: "own".into(),
             socket_mount: "/run/i3cm/runtime.sock".into(),
             avoid_subnets: vec![],

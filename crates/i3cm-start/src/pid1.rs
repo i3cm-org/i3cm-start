@@ -194,6 +194,7 @@ pub fn check_own_capabilities(status: &str) -> Result<(), Halt> {
     };
     match (bnd, eff) {
         (Some(b), _) if b & !sys::SETID_CAPS != 0 => Err(Halt {
+            lasting: false,
             code: "runtime.caps_too_wide",
             detail: format!(
                 "the container holds more capabilities than SETUID and SETGID (CapBnd {})",
@@ -203,6 +204,7 @@ pub fn check_own_capabilities(status: &str) -> Result<(), Halt> {
         }),
         (Some(_), Some(e)) if e & sys::SETID_CAPS == sys::SETID_CAPS => Ok(()),
         _ => Err(Halt {
+            lasting: false,
             code: "runtime.caps_missing",
             detail: format!(
                 "PID 1 needs the capabilities SETUID and SETGID (CapEff {})",
@@ -226,6 +228,7 @@ pub fn check_read_only_root(mountinfo: &str) -> Result<(), Halt> {
         Ok(())
     } else {
         Err(Halt {
+            lasting: false,
             code: "runtime.not_read_only",
             detail: "the root file system of the container is writable".into(),
             next: "start the container with --read-only --tmpfs /run --tmpfs /tmp",
@@ -234,10 +237,15 @@ pub fn check_read_only_root(mountinfo: &str) -> Result<(), Halt> {
 }
 
 /// Everything before the children start; returns notes for the log.
-pub fn prepare(start: &StartArgs, l: &Layout) -> Result<Vec<String>, Halt> {
+/// `container`: what PID 1 read about itself before it limited itself, for the proxy.
+pub fn prepare(
+    start: &StartArgs,
+    l: &Layout,
+    container: Option<&serde_json::Value>,
+) -> Result<Vec<String>, Halt> {
     let notes = layout::prepare_dirs(l, 0, (CONTROLLER_UID, CONTROLLER_GID))?;
     let socket = layout::find_runtime_socket(&l.runtime_sockets)?;
-    crate::handover::write_settings(start, l, &socket, CONTROLLER_GID)?;
+    crate::handover::write_settings(start, l, &socket, CONTROLLER_GID, container)?;
     crate::handover::write_start_args(start, l, CONTROLLER_GID)?;
     Ok(notes)
 }
@@ -246,12 +254,14 @@ pub fn prepare(start: &StartArgs, l: &Layout) -> Result<Vec<String>, Halt> {
 /// `start-args.json`), and only `SETUID` and `SETGID` left.
 pub fn limit_self() -> Result<(), Halt> {
     let fail = |what: &str, e: std::io::Error| Halt {
+        lasting: false,
         code: "runtime.caps_missing",
         detail: format!("PID 1 cannot {what}: {e}"),
         next: START_COMMAND,
     };
     sys::set_no_new_privs().map_err(|e| fail("set no_new_privs", e))?;
     sys::set_identity(0, 0, &[CONTROLLER_GID]).map_err(|e| Halt {
+        lasting: false,
         code: "runtime.ids_unmapped",
         detail: format!("PID 1 cannot join the group {CONTROLLER_GID}: {e}"),
         next: "make sure user and group 10001 exist in the user namespace of the container \
@@ -346,6 +356,18 @@ pub fn children_state(
     s
 }
 
+/// The next check of the prerequisites: `prepare` runs again unless the last halt lasts
+/// until the container restarts, which then stands as it is.
+fn check_again<T>(
+    last: Option<&Halt>,
+    prepare: impl FnOnce() -> Result<T, Halt>,
+) -> Result<T, Halt> {
+    match last {
+        Some(h) if h.lasting => Err(h.clone()),
+        _ => prepare(),
+    }
+}
+
 /// The state of PID 1 between rounds of its loop.
 struct State {
     start: StartArgs,
@@ -356,6 +378,8 @@ struct State {
     next_check: Instant,
     reasons: Reasons,
     written: Option<crate::pidstate::Pid1State>,
+    /// What PID 1 read about itself before it limited itself.
+    container: Option<serde_json::Value>,
 }
 
 impl State {
@@ -385,7 +409,10 @@ impl State {
     fn round(&mut self) {
         let now = Instant::now();
         if self.sup.is_none() && now >= self.next_check {
-            match prepare(&self.start, &self.layout) {
+            let (start, layout, container) = (&self.start, &self.layout, self.container.as_ref());
+            match check_again(self.last_halt.as_ref(), || {
+                prepare(start, layout, container)
+            }) {
                 Ok(notes) => {
                     for n in notes {
                         say(&format!("notice state.prepared {n}"));
@@ -405,6 +432,7 @@ impl State {
                                 }),
                                 // The proxy knows no intended end with 0.
                                 intended_exit: None,
+                                identity: None,
                             },
                             ChildSpec {
                                 name: "controld",
@@ -428,6 +456,8 @@ impl State {
                                 }),
                                 // The controller never ends on purpose within its first 2 s.
                                 intended_exit: Some(controld::MIN_RUN),
+                                // Without CAP_KILL PID 1 reaches it only as its own user.
+                                identity: Some((CONTROLLER_UID, CONTROLLER_GID)),
                             },
                         ],
                         Box::new(|line| say(&line)),
@@ -481,6 +511,7 @@ impl State {
 /// The halt of a start with `--restore` while `restore` is not built.
 pub fn restore_unavailable() -> Halt {
     Halt {
+        lasting: false,
         code: "start.restore_unavailable",
         detail:
             "this build of i3cm-start cannot start from a backup (--restore); nothing was created"
@@ -496,6 +527,7 @@ pub fn run(start: StartArgs) -> ! {
     sys::set_umask(0o022);
     if let Err(e) = sys::block(SIGNALS) {
         report(&Halt {
+            lasting: false,
             code: "runtime.signals",
             detail: format!("cannot block signals: {e}"),
             next: "report this as a bug",
@@ -517,6 +549,7 @@ pub fn run(start: StartArgs) -> ! {
     if start.replace {
         let _ = limit_self();
         halt_forever(Halt {
+            lasting: false,
             code: crate::output::CALL_INVALID,
             detail: "--replace is only for the launcher (a container without the state volume)"
                 .into(),
@@ -529,7 +562,10 @@ pub fn run(start: StartArgs) -> ! {
         let _ = limit_self();
         halt_forever(restore_unavailable());
     }
+    // Read once before `limit_self`: the capabilities for the check and, with
+    // `no_new_privs` as the start command set it, for the proxy's `hardened`.
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let container = crate::handover::container_self(&status);
     if let Err(h) = check_own_capabilities(&status)
         .and_then(|_| limit_self())
         .and_then(|_| check_read_only_root(&layout::read_mountinfo()))
@@ -546,6 +582,7 @@ pub fn run(start: StartArgs) -> ! {
         next_check: now,
         reasons: Default::default(),
         written: None,
+        container,
     });
     loop {
         let r =
@@ -560,6 +597,31 @@ pub fn run(start: StartArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed comparison of the run directory holds on the next round, even when `ctl/`
+    /// stands right by then; any other halt is checked again.
+    #[test]
+    fn a_failed_comparison_holds_until_the_restart() {
+        let lasting = Halt {
+            code: "state.bad_permissions",
+            detail: "/run/i3cm/ctl: x appeared in /run/i3cm while it was open".into(),
+            next: layout::NEXT_AFTER_OPEN_RUN_DIR,
+            lasting: true,
+        };
+        let mut ran = false;
+        let r = check_again(Some(&lasting), || {
+            ran = true;
+            Ok(())
+        });
+        assert!(!ran);
+        assert_eq!(r.unwrap_err(), lasting);
+        let other = Halt {
+            lasting: false,
+            ..lasting.clone()
+        };
+        assert!(check_again(Some(&other), || Ok(())).is_ok());
+        assert!(check_again(None, || Ok(())).is_ok());
+    }
 
     #[test]
     fn the_last_line_says_the_instance_runs_unsupervised() {
@@ -604,6 +666,7 @@ mod tests {
     #[test]
     fn state_for_commands() {
         let h = Halt {
+            lasting: false,
             code: "runtime.socket_missing",
             detail: "d".into(),
             next: "n",
@@ -613,6 +676,7 @@ mod tests {
             Some("runtime.socket_missing")
         );
         let h = Halt {
+            lasting: false,
             code: "state.no_volume",
             detail: "d".into(),
             next: "n",
@@ -634,6 +698,7 @@ mod tests {
     #[test]
     fn halt_lines_have_the_fixed_format() {
         let h = |code| Halt {
+            lasting: false,
             code,
             detail: "d".into(),
             next: "n",

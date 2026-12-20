@@ -14,6 +14,7 @@ fn main() {
         Err(e) if pid1 && cli::is_start_call(&args) => {
             let _ = i3cm_start::pid1::limit_self();
             i3cm_start::pid1::halt_forever(i3cm_start::layout::Halt {
+                lasting: false,
                 code: output::CALL_INVALID,
                 detail: e.0,
                 next: "fix the start command; see the documented command and i3cm-start help",

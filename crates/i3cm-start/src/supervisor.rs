@@ -41,6 +41,9 @@ pub struct ChildSpec {
     /// From which run time on an end with 0 is an intended end (started again at once);
     /// `None`: the child knows no intended end, an end with 0 counts as a crash.
     pub intended_exit: Option<Duration>,
+    /// User and group the child runs as, when they differ from PID 1's: signals to it go
+    /// through a helper of that identity ([`sys::send_as`]). `None`: the same user.
+    pub identity: Option<(u32, u32)>,
 }
 
 struct Slot {
@@ -302,11 +305,26 @@ impl Supervisor {
         }
     }
 
-    /// Passes a signal on to every running child.
+    /// Sends `signal` to a child: directly, or through a helper of its identity when it runs
+    /// as another user.
+    fn signal(spec: &ChildSpec, pid: i32, signal: i32) -> std::io::Result<()> {
+        match spec.identity {
+            Some((uid, gid)) if uid != sys::euid() => sys::send_as(pid, signal, uid, gid),
+            _ => sys::send(pid, signal),
+        }
+    }
+
+    /// Passes a signal on to every running child; a signal that could not be delivered is
+    /// reported on standard error (a diagnostic line, no code), never dropped silently.
     pub fn forward(&self, signal: i32) {
         for s in &self.slots {
             if let Some(pid) = s.pid {
-                let _ = sys::send(pid, signal);
+                if let Err(e) = Supervisor::signal(&s.spec, pid, signal) {
+                    eprintln!(
+                        "pid1: signal {signal} to {} not delivered: {e}",
+                        s.spec.name
+                    );
+                }
             }
         }
     }
@@ -333,7 +351,11 @@ impl Supervisor {
                 continue;
             };
             let name = self.slots[i].spec.name;
-            let _ = sys::send(pid, libc::SIGTERM);
+            let not_delivered = |what: &str, r: &std::io::Result<()>| match r {
+                Ok(()) => String::new(),
+                Err(e) => format!(" ({what} not delivered: {e})"),
+            };
+            let term = Supervisor::signal(&self.slots[i].spec, pid, libc::SIGTERM);
             let until = Instant::now() + grace;
             while self.slots[i].pid.is_some() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
@@ -341,10 +363,11 @@ impl Supervisor {
             }
             if self.slots[i].pid.is_some() {
                 (self.log)(format!(
-                    "notice child.killed {name} did not end within {} s",
-                    grace.as_secs()
+                    "notice child.killed {name} did not end within {} s{}",
+                    grace.as_secs(),
+                    not_delivered("SIGTERM", &term)
                 ));
-                let _ = sys::send(pid, libc::SIGKILL);
+                let kill = Supervisor::signal(&self.slots[i].spec, pid, libc::SIGKILL);
                 let until = Instant::now() + KILL_WAIT;
                 while self.slots[i].pid.is_some() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(20));
@@ -352,7 +375,8 @@ impl Supervisor {
                 }
                 if self.slots[i].pid.is_some() {
                     (self.log)(format!(
-                        "notice child.left {name} did not end after SIGKILL"
+                        "notice child.left {name} did not end after SIGKILL{}",
+                        not_delivered("SIGKILL", &kill)
                     ));
                     self.slots[i].pid = None;
                 }

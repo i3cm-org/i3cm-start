@@ -587,6 +587,20 @@ fn settings_file_is_read_strictly() {
     bad["avoidSubnets"] = json!(["10.0.0.0/33"]);
     write(&bad, 0o600);
     assert!(Settings::read(&path, uid()).is_err());
+    // What PID 1 read about itself: known, optional, strict inside.
+    assert!(s.container.is_none());
+    let mut with = doc.clone();
+    with["container"] = json!({"noNewPrivs": true, "capBnd": "00000000000000c0"});
+    write(&with, 0o600);
+    let c = Settings::read(&path, uid()).unwrap().container.unwrap();
+    assert_eq!(c.no_new_privs, Some(true));
+    assert_eq!(c.cap_bnd.as_deref(), Some("00000000000000c0"));
+    with["container"]["capEff"] = json!("0");
+    write(&with, 0o600);
+    assert_eq!(
+        Settings::read(&path, uid()).err().unwrap().code,
+        "settings.invalid"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

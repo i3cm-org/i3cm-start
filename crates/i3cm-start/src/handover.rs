@@ -13,8 +13,9 @@ pub fn settings(
     l: &Layout,
     runtime_socket: &Path,
     controller_gid: u32,
+    container: Option<&Value>,
 ) -> Value {
-    json!({
+    let mut v = json!({
         "format": 1,
         "instance": start.instance,
         "mode": start.mode.map(|m| vec![m.as_str()]).unwrap_or_default(),
@@ -30,7 +31,37 @@ pub fn settings(
         "runDir": l.run_dir,
         "runtimeSocket": runtime_socket,
         "trustDir": l.trust_dir,
-    })
+    });
+    if let Some(c) = container {
+        v["container"] = c.clone();
+    }
+    v
+}
+
+/// What PID 1 read about itself before it limited itself, for the proxy's `hardened`:
+/// `noNewPrivs` and `capBnd` (hex, as in the status file) from the text of
+/// `/proc/self/status`. A value that cannot be read is left out; `None` when neither can.
+pub fn container_self(status: &str) -> Option<Value> {
+    let field = |n: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(n)?.strip_prefix(':'))
+            .map(str::trim)
+    };
+    let mut c = serde_json::Map::new();
+    match field("NoNewPrivs") {
+        Some("1") => {
+            c.insert("noNewPrivs".into(), Value::Bool(true));
+        }
+        Some("0") => {
+            c.insert("noNewPrivs".into(), Value::Bool(false));
+        }
+        _ => {}
+    }
+    if let Some(b) = field("CapBnd").filter(|b| crate::sys::parse_caps(b).is_some()) {
+        c.insert("capBnd".into(), Value::String(b.to_string()));
+    }
+    (!c.is_empty()).then_some(Value::Object(c))
 }
 
 /// Writes the settings file. A start without a mode is valid only when the proxy already
@@ -43,23 +74,27 @@ pub fn write_settings(
     l: &Layout,
     runtime_socket: &Path,
     controller_gid: u32,
+    container: Option<&Value>,
 ) -> Result<(), Halt> {
     let latch = l.proxy.join("latch.json");
     let saved = latch.try_exists().map_err(|e| Halt {
+        lasting: false,
         code: "state.bad_permissions",
         detail: format!("{}: {e}", latch.display()),
         next: "restore owner and mode as documented",
     })?;
     if start.mode.is_none() && !saved {
         return Err(Halt {
+            lasting: false,
             code: "start.no_mode",
             detail: "no mode given and no saved state".into(),
             next:
                 "start the container with up single … or up backend … (see the documented command)",
         });
     }
-    let v = settings(start, l, runtime_socket, controller_gid);
+    let v = settings(start, l, runtime_socket, controller_gid, container);
     write_private(&l.settings, v.to_string().as_bytes()).map_err(|e| Halt {
+        lasting: false,
         code: "state.bad_permissions",
         detail: format!("{}: {e}", l.settings.display()),
         next: "mount a tmpfs at /run",
@@ -101,6 +136,7 @@ pub fn write_start_args(start: &StartArgs, l: &Layout, controller_gid: u32) -> R
     use std::os::unix::fs::PermissionsExt;
     let path = l.run_dir.join(START_ARGS);
     let bad = |e: std::io::Error| Halt {
+        lasting: false,
         code: "state.bad_permissions",
         detail: format!("{}: {e}", path.display()),
         next: "mount a tmpfs at /run",
@@ -122,6 +158,42 @@ mod tests {
     }
 
     #[test]
+    fn what_pid1_read_about_itself_goes_into_the_hand_over() {
+        let st = |nnp: &str| format!("Name:\tx\n{nnp}CapBnd:\t00000000000000c0\n");
+        assert_eq!(
+            container_self(&st("NoNewPrivs:\t1\n")),
+            Some(json!({"noNewPrivs": true, "capBnd": "00000000000000c0"}))
+        );
+        assert_eq!(
+            container_self(&st("NoNewPrivs:\t0\n")),
+            Some(json!({"noNewPrivs": false, "capBnd": "00000000000000c0"}))
+        );
+        assert_eq!(
+            container_self(&st("")),
+            Some(json!({"capBnd": "00000000000000c0"}))
+        );
+        assert_eq!(container_self("Name:\tx\n"), None);
+        let base = temp_dir("handover-self");
+        let l = Layout::below(&base);
+        std::fs::create_dir_all(&l.run_dir).unwrap();
+        std::fs::create_dir_all(&l.proxy).unwrap();
+        let c = container_self(&st("NoNewPrivs:\t1\n"));
+        write_settings(
+            &start("up single --development"),
+            &l,
+            &l.runtime_sockets[0],
+            10001,
+            c.as_ref(),
+        )
+        .unwrap();
+        let read = proxyd::settings::Settings::read(&l.settings, crate::sys::euid()).unwrap();
+        let c = read.container.unwrap();
+        assert_eq!(c.no_new_privs, Some(true));
+        assert_eq!(c.cap_bnd.as_deref(), Some("00000000000000c0"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn the_proxy_reads_what_pid1_writes() {
         let base = temp_dir("handover");
         let l = Layout::below(&base);
@@ -130,7 +202,7 @@ mod tests {
         let s = start(
             "up backend --name i3cm.example.org --operator ops --avoid-subnet 192.168.178.0/24",
         );
-        write_settings(&s, &l, &l.runtime_sockets[0], 10001).unwrap();
+        write_settings(&s, &l, &l.runtime_sockets[0], 10001, None).unwrap();
         let read = proxyd::settings::Settings::read(&l.settings, crate::sys::euid()).unwrap();
         assert_eq!(read.mode, ["backend"]);
         assert_eq!(read.public_name.as_deref(), Some("i3cm.example.org"));
@@ -139,10 +211,10 @@ mod tests {
         assert_eq!(read.trust_dir, l.trust_dir);
         // No mode: only with a saved state of the proxy.
         let none = start("");
-        let h = write_settings(&none, &l, &l.runtime_sockets[0], 10001).unwrap_err();
+        let h = write_settings(&none, &l, &l.runtime_sockets[0], 10001, None).unwrap_err();
         assert_eq!(h.code, "start.no_mode");
         std::fs::write(l.proxy.join("latch.json"), b"{}").unwrap();
-        write_settings(&none, &l, &l.runtime_sockets[0], 10001).unwrap();
+        write_settings(&none, &l, &l.runtime_sockets[0], 10001, None).unwrap();
         let read = proxyd::settings::Settings::read(&l.settings, crate::sys::euid()).unwrap();
         assert!(read.mode.is_empty());
         std::fs::remove_dir_all(&base).unwrap();

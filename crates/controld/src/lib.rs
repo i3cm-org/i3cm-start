@@ -61,11 +61,37 @@ pub const MIN_RUN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What the controller does on `SIGTERM` before it ends: the start tokens are revoked with
 /// a controller of its own (the running one may hold its lock for a whole stage), within
-/// `until`. Nothing else: no container is stopped, killed or removed.
+/// `until`. Nothing else: no container is stopped, killed or removed. Without `issued.json`
+/// or without `start.yaml` there is nothing to revoke: it returns at once, without a call to
+/// the kernel. It takes no lock of the run.
 pub fn on_term(cfg: &Config, until: std::time::Instant) {
+    if !cfg.paths.secret("issued.json").exists() || !cfg.paths.ctl_file("start.yaml").exists() {
+        return;
+    }
     let mut c = run::Ctl::new(cfg.clone());
     if c.load_for_term().is_ok() {
         c.revoke_on_term(until);
+    }
+}
+
+/// Waits until `path` is a socket, checking every `every`; `waiting` is called once if it
+/// is not there at first.
+pub fn wait_for_socket(
+    path: &std::path::Path,
+    every: std::time::Duration,
+    mut waiting: impl FnMut(),
+) {
+    use std::os::unix::fs::FileTypeExt;
+    let mut told = false;
+    loop {
+        if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            return;
+        }
+        if !told {
+            waiting();
+            told = true;
+        }
+        std::thread::sleep(every);
     }
 }
 
@@ -76,8 +102,13 @@ pub fn on_term(cfg: &Config, until: std::time::Instant) {
 pub fn main(cfg: Config) -> i32 {
     // On SIGTERM the start tokens are revoked with a controller of its own (the running one
     // may hold its lock for a whole stage); S7 issues no new token once the end is asked for.
+    // The handler stands before the controller waits for anything, also for the proxy.
     let term_cfg = cfg.clone();
     term::install(move |until| on_term(&term_cfg, until));
+    let sock = cfg.paths.proxy_socket();
+    wait_for_socket(&sock, std::time::Duration::from_secs(1), || {
+        println!("controller: waiting for {}", sock.display());
+    });
     // After `reset-state` the process ends with 0 (once the answer is out); PID 1 starts the
     // controller anew. It never ends on purpose within its first 2 s, so an intended end
     // never counts toward `child.crash_loop` (PID 1 counts ends within the first second).

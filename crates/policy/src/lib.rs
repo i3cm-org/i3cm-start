@@ -37,6 +37,10 @@ pub mod state;
 pub mod template;
 pub mod trust;
 
+/// `CAP_SETGID` and `CAP_SETUID`: the only capabilities the container of i3cm-start keeps
+/// (bits of a capability set as `/proc/<pid>/status` shows it).
+pub const SETID_CAPS: u64 = (1 << 6) | (1 << 7);
+
 pub use create::check_container_spec;
 pub use request::{authorize, check_request, Forward, OwnOperation, Request};
 pub use role::Role;

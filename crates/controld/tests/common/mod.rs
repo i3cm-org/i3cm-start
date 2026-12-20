@@ -356,6 +356,11 @@ pub struct World {
     /// The runtime behind the real proxy answers the lists of containers only after this
     /// long (a runtime that does not answer within the deadline of the gate).
     pub lists_hang: Option<Duration>,
+    /// Every request to the kernel is appended to this file at once (for a controller in a
+    /// child process, whose world ends with it).
+    pub kernel_log: Option<PathBuf>,
+    /// The kernel takes requests and never answers.
+    pub kernel_silent: bool,
     next: u32,
 }
 
@@ -1188,6 +1193,24 @@ fn serve_kernel(world: Shared) -> String {
             std::thread::spawn(move || {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let Some(req) = read_req(&mut r) else { return };
+                let (log, silent) = {
+                    let w = world.lock().unwrap();
+                    (w.kernel_log.clone(), w.kernel_silent)
+                };
+                if let Some(p) = log {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(p)
+                    {
+                        let _ = writeln!(f, "{} {}", req.method, req.target);
+                    }
+                }
+                if silent {
+                    std::thread::sleep(Duration::from_secs(3600));
+                    return;
+                }
                 let mut w = world.lock().unwrap();
                 let bearer = req
                     .headers
@@ -1392,6 +1415,8 @@ impl Fakes {
             race_create: BTreeSet::new(),
             own_repo_digests: vec![],
             lists_hang: None,
+            kernel_log: None,
+            kernel_silent: false,
             next: 0,
         }));
         let proxyd = if real {
@@ -1433,6 +1458,7 @@ impl Fakes {
                     public_name: None,
                     behind_proxy: false,
                 },
+                container: None,
                 own_container: OWN_ID.into(),
                 socket_mount: "/run/i3cm/runtime.sock".into(),
                 avoid_subnets: vec![],

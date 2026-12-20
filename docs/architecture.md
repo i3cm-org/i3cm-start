@@ -81,7 +81,11 @@ bounded, not trusted: it does not reset the pause, and more than twelve of them 
 until the container restarts. The controller ends with exit 0 on purpose only after a run of at
 least 2 s (for example at the end of a `reset-state`); an exit 0 of the proxy always counts as a
 crash. On `SIGTERM` PID 1 gives the controller 20 s (of which it uses 15 s to revoke its start
-tokens) and the proxy 5 s, which is why the container needs `--stop-timeout 30`. The containers of
+tokens) and the proxy 5 s, which is why the container needs `--stop-timeout 30`. Without a start
+token to revoke the controller ends within 2 s, in every state, also while it waits. The
+controller runs as another user than PID 1, and PID 1 holds no capability to signal other users:
+it signals the controller through a short-lived helper process that takes the controller's user,
+and a signal that could not be delivered is named in the log line, never dropped. The containers of
 the instance are not stopped: they keep running without supervision (no proxy, no reconcile)
 until the container starts again, and PID 1 says so in its last line, `notice
 start.unsupervised`. This is on purpose: replacing `i3cm-start` must not take kernel and database
@@ -102,7 +106,7 @@ runtime stops the containers itself. To stop everything, run `stop-all` first
 | `/run/i3cm/proxy-admin.sock` | 0, 0600 | calls that change what the proxy trusts or allows; only the exec side of a command reaches it |
 | `/run/i3cm/ctl/` | 10001, 0700 | the one directory below `/run/i3cm/` where the controller may create things; PID 1 creates it before every start of the controller |
 | `/run/i3cm/ctl/ctl.sock` | 10001, 0600 | commands to the controller |
-| `/run/i3cm/proxyd.json` | 0, 0600 | settings PID 1 hands to the proxy |
+| `/run/i3cm/proxyd.json` | 0, 0600 | settings PID 1 hands to the proxy; with `container`, what PID 1 read about itself before it limited itself (`noNewPrivs`, `capBnd`), for `hardened` |
 | `/run/i3cm/start-args.json` | 0, group 10001, 0640 | the start arguments PID 1 hands to the controller |
 | `/run/i3cm/state.json` | 0, 0644 | the state of PID 1 (halted, waiting, children); commands read it when the controller does not answer |
 

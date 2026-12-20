@@ -1,0 +1,33 @@
+{
+  "source": "captured: Podman 5.4.2 rootless, Debian 13, the documented start command without --restart; inspect of the own container (HostConfig, these fields only) and container from the hand-over of PID 1",
+  "inspect": {
+    "HostConfig": {
+      "CapAdd": [],
+      "CapDrop": [
+        "CAP_CHOWN",
+        "CAP_DAC_OVERRIDE",
+        "CAP_FOWNER",
+        "CAP_FSETID",
+        "CAP_KILL",
+        "CAP_NET_BIND_SERVICE",
+        "CAP_SETFCAP",
+        "CAP_SETPCAP",
+        "CAP_SYS_CHROOT"
+      ],
+      "SecurityOpt": [
+        "no-new-privileges",
+        "label=disable"
+      ],
+      "ReadonlyRootfs": true,
+      "Privileged": false,
+      "RestartPolicy": {
+        "Name": "no",
+        "MaximumRetryCount": 0
+      }
+    }
+  },
+  "container": {
+    "capBnd": "00000000000000c0",
+    "noNewPrivs": true
+  }
+}

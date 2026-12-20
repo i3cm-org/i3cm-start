@@ -68,6 +68,7 @@ pub fn run(path: &str) -> ! {
         builtin_registries: list_file(&text(&anchor(BUILTIN_REGISTRIES))),
         builtin_module_keys: list_file(&text(&anchor(BUILTIN_MODULE_KEYS))),
         first_start: s.first_start(),
+        container: s.container.clone(),
         avoid_subnets: avoid,
         own_container: own,
         socket_mount: s.runtime_socket.to_string_lossy().into_owned(),

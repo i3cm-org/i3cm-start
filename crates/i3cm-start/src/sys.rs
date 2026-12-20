@@ -99,6 +99,67 @@ pub fn send(pid: i32, signal: i32) -> io::Result<()> {
     check(unsafe { libc::kill(pid, signal) })
 }
 
+/// Exit code of the helper of [`send_as`] when it could not take the identity.
+const HELPER_NO_IDENTITY: i32 = 125;
+
+/// Sends `signal` to `pid` from a helper process that takes the real, effective and saved
+/// user and group `uid`, `gid` first: without `CAP_KILL` a process may signal only one of
+/// the same real or saved user. The helper is waited for by its own process id, and its
+/// result is the result: `Ok` when the signal was delivered, otherwise the error of `kill`
+/// (or of taking the identity).
+pub fn send_as(pid: i32, signal: i32, uid: u32, gid: u32) -> io::Result<()> {
+    if pid <= 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: the child runs only async-signal-safe calls, then `_exit`.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        unsafe {
+            // Supplementary groups play no part in `kill`; real, effective and saved user
+            // and group do.
+            if libc::setresgid(gid, gid, gid) != 0 || libc::setresuid(uid, uid, uid) != 0 {
+                libc::_exit(HELPER_NO_IDENTITY);
+            }
+            if libc::kill(pid, signal) != 0 {
+                let e = *libc::__errno_location();
+                libc::_exit(if (1..HELPER_NO_IDENTITY).contains(&e) {
+                    e
+                } else {
+                    124
+                });
+            }
+            libc::_exit(0);
+        }
+    }
+    if child < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut status = 0;
+    loop {
+        // SAFETY: waits for exactly this child.
+        let r = unsafe { libc::waitpid(child, &mut status, 0) };
+        if r == child {
+            break;
+        }
+        let e = io::Error::last_os_error();
+        if r == -1 && e.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(io::Error::other(format!("the signal helper was lost: {e}")));
+    }
+    if !libc::WIFEXITED(status) {
+        return Err(io::Error::other("the signal helper did not end normally"));
+    }
+    match libc::WEXITSTATUS(status) {
+        0 => Ok(()),
+        HELPER_NO_IDENTITY => Err(io::Error::other(format!(
+            "the signal helper could not take user {uid}"
+        ))),
+        124 => Err(io::Error::other("kill failed")),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
+}
+
 /// Makes this process the reaper of orphaned descendants (what PID 1 is anyway).
 pub fn become_subreaper() -> io::Result<()> {
     // SAFETY: plain prctl.
@@ -181,7 +242,7 @@ pub fn status_field(name: &str) -> Option<String> {
 }
 
 /// `CAP_SETGID` and `CAP_SETUID`: the only capabilities the container keeps.
-pub const SETID_CAPS: u64 = (1 << 6) | (1 << 7);
+pub const SETID_CAPS: u64 = policy::SETID_CAPS;
 
 /// A capability set field of `/proc/<pid>/status` (hex).
 pub fn parse_caps(v: &str) -> Option<u64> {
@@ -323,6 +384,26 @@ pub fn set_umask(mask: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The helper takes the identity, sends, and its result comes back: delivered to a
+    /// child of the same user, `ESRCH` for a process that is gone.
+    #[test]
+    fn a_signal_through_the_helper_is_delivered_or_its_error_named() {
+        // SAFETY: plain system calls.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        send_as(pid, libc::SIGTERM, uid, gid).unwrap();
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        let e = send_as(pid, libc::SIGTERM, uid, gid).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ESRCH), "{e}");
+        assert!(send_as(0, libc::SIGTERM, uid, gid).is_err());
+    }
 
     /// Runs `cat /proc/self/status` as user 0 of a new user namespace, where the process
     /// holds every capability, after `prepare` ran between fork and exec.

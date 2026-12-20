@@ -1,0 +1,27 @@
+{
+  "source": "reconstructed: Docker Engine, the documented start command",
+  "inspect": {
+    "HostConfig": {
+      "CapAdd": [
+        "SETGID",
+        "SETUID"
+      ],
+      "CapDrop": [
+        "ALL"
+      ],
+      "SecurityOpt": [
+        "no-new-privileges"
+      ],
+      "ReadonlyRootfs": true,
+      "Privileged": false,
+      "RestartPolicy": {
+        "Name": "always",
+        "MaximumRetryCount": 0
+      }
+    }
+  },
+  "container": {
+    "noNewPrivs": true,
+    "capBnd": "00000000000000c0"
+  }
+}

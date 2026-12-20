@@ -289,34 +289,26 @@ pub(crate) fn durable(me: &Value) -> bool {
             .is_some_and(|u| !u.is_empty())
 }
 
-/// Whether the own container runs with the hardening of the documented command: read-only
-/// root, every capability dropped but `SETUID` and `SETGID`, `no-new-privileges`, not
-/// privileged.
-pub(crate) fn hardened(me: &Value) -> bool {
+/// Whether the own container runs with the hardening of the documented command, judged by
+/// its effect: no capability in the bounding set beyond `SETUID` and `SETGID` and
+/// `no-new-privileges` set, both as PID 1 read them about itself before it limited itself
+/// (`container`), and from `inspect` of the own container (`me`) a read-only root and not
+/// privileged. How the command spelled it (`CapDrop`, `CapAdd`, `SecurityOpt`) is not read.
+/// A missing value is `false`.
+pub fn hardened(me: &Value, container: Option<&crate::settings::ContainerSelf>) -> bool {
     let hc = &me["HostConfig"];
-    let strings = |v: &Value| -> Vec<String> {
-        v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str())
-            .map(|x| x.trim_start_matches("CAP_").to_ascii_uppercase())
-            .collect()
+    let Some(c) = container else {
+        return false;
     };
-    let dropped_all = strings(&hc["CapDrop"]).iter().any(|c| c == "ALL");
-    let added_ok = strings(&hc["CapAdd"])
-        .iter()
-        .all(|c| c == "SETUID" || c == "SETGID");
-    let nnp = hc["SecurityOpt"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x.as_str())
-        .any(|o| {
-            o == "no-new-privileges"
-                || o == "no-new-privileges:true"
-                || o == "no-new-privileges=true"
-        });
-    hc["ReadonlyRootfs"] == true && hc["Privileged"] != true && dropped_all && added_ok && nnp
+    let caps_ok = c
+        .cap_bnd
+        .as_deref()
+        .and_then(|b| u64::from_str_radix(b.trim(), 16).ok())
+        .is_some_and(|b| b & !policy::SETID_CAPS == 0);
+    caps_ok
+        && c.no_new_privs == Some(true)
+        && hc["ReadonlyRootfs"] == true
+        && hc["Privileged"] != true
 }
 
 fn digest_in(text: &str) -> Option<String> {
@@ -737,7 +729,7 @@ impl Proxy {
             image_id: image_id.to_string(),
             repo_digests,
             durable: durable(&me),
-            hardened: hardened(&me),
+            hardened: hardened(&me, self.cfg.container.as_ref()),
         }))
     }
 
@@ -2360,30 +2352,17 @@ mod self_tests {
     use super::*;
 
     #[test]
-    fn durable_and_hardened_from_the_own_container() {
+    fn durable_from_the_own_container() {
         let good = json!({
-            "HostConfig": {"RestartPolicy": {"Name": "always"}, "ReadonlyRootfs": true,
-                "CapDrop": ["ALL"], "CapAdd": ["CAP_SETUID", "CAP_SETGID"],
-                "SecurityOpt": ["no-new-privileges", "label=disable"], "Privileged": false},
+            "HostConfig": {"RestartPolicy": {"Name": "always"}, "ReadonlyRootfs": true},
             "Config": {"Labels": {}}
         });
-        assert!(durable(&good) && hardened(&good));
+        assert!(durable(&good));
         let mut v = good.clone();
         v["HostConfig"]["RestartPolicy"]["Name"] = json!("no");
         assert!(!durable(&v));
         v["Config"]["Labels"]["PODMAN_SYSTEMD_UNIT"] = json!("i3cm-start.service");
         assert!(durable(&v));
-        for (k, bad) in [
-            ("ReadonlyRootfs", json!(false)),
-            ("CapDrop", json!([])),
-            ("CapAdd", json!(["SETUID", "NET_ADMIN"])),
-            ("SecurityOpt", json!(["label=disable"])),
-            ("Privileged", json!(true)),
-        ] {
-            let mut v = good.clone();
-            v["HostConfig"][k] = bad;
-            assert!(!hardened(&v), "{k}");
-        }
     }
 
     #[test]

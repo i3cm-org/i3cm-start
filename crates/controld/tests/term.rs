@@ -158,3 +158,206 @@ fn the_signal_path_revokes_and_ends_with_0() {
         );
     }
 }
+
+/// The child side of the cases below: the real program of the controller
+/// (`controld::main`, as PID 1 runs it) in a state chosen by `I3CM_CTL_CASE`. `armed` is
+/// written once the state is reached. Does nothing in a normal run.
+#[test]
+fn controller_child() {
+    let (Ok(case), Ok(dir)) = (
+        std::env::var("I3CM_CTL_CASE"),
+        std::env::var("I3CM_CTL_DIR"),
+    ) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let f = match case.as_str() {
+        "b" => {
+            let mut files = org_files();
+            files.insert(
+                "releases/2026.12.json".into(),
+                release_file("2026.12", 3, &[], true),
+            );
+            Fakes::with_files("termb", files)
+        }
+        _ => Fakes::new(&format!("term{case}")),
+    };
+    let mut cfg = f.config();
+    cfg.out = controld::out::Out::stdout();
+    cfg.times.retry = Duration::from_secs(60);
+    cfg.times.reconcile = Duration::from_secs(3600);
+    let issued_path = f.ctl("secrets/issued.json");
+    std::fs::write(dir.join("issued"), issued_path.to_string_lossy().as_bytes()).unwrap();
+    std::fs::write(dir.join("fakes"), f.dir.to_string_lossy().as_bytes()).unwrap();
+    match case.as_str() {
+        // While it waits for the proxy socket.
+        "a" => {
+            let run = f.dir.join("run-without-proxy");
+            std::fs::create_dir_all(&run).unwrap();
+            cfg.paths.run = run;
+        }
+        // Before the first start token: the proxy takes the connection and does not answer,
+        // the run waits in S0 and start.yaml is not written.
+        "c" => {
+            use std::os::unix::fs::DirBuilderExt;
+            let run = f.dir.join("run-silent");
+            std::fs::create_dir_all(&run).unwrap();
+            cfg.paths.run = run;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(cfg.paths.ctl_socket_dir())
+                .unwrap();
+            let l = std::os::unix::net::UnixListener::bind(cfg.paths.proxy_socket()).unwrap();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for s in l.incoming() {
+                    held.push(s);
+                }
+            });
+        }
+        _ => {}
+    }
+    f.w().kernel_log = Some(dir.join("kernel"));
+    let out = cfg.out.clone();
+    let world = f.world.clone();
+    let start_yaml = f.ctl("start.yaml");
+    let token_path = f.ctl("secrets/bootstrap-dev.token");
+    let armed = dir.join("armed");
+    let case2 = case.clone();
+    std::thread::spawn(move || {
+        let seen = |p: &str| out.lines().iter().any(|l| l.starts_with(p));
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reached = match case2.as_str() {
+                "b" => seen("i3cm-start: waiting start.no_release"),
+                "d" | "e" => seen("i3cm-start: ready"),
+                _ => true,
+            };
+            if reached || Instant::now() > until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        match case2.as_str() {
+            "c" => assert!(!start_yaml.exists(), "start.yaml was written"),
+            // A mark whose token file is not written yet.
+            "d" => Issued {
+                format: 1,
+                tokens: vec![mark("dev2", "bootstrap-dev2.token")],
+            }
+            .write(&issued_path)
+            .unwrap(),
+            // Ready, with a start token and a kernel that does not answer any more.
+            "e" => {
+                let mut w = world.lock().unwrap();
+                let t = w.issue("dev", &admin_account("dev"));
+                std::fs::write(&token_path, &t.token).unwrap();
+                Issued {
+                    format: 1,
+                    tokens: vec![mark("dev", "bootstrap-dev.token")],
+                }
+                .write(&issued_path)
+                .unwrap();
+                w.kernel_silent = true;
+            }
+            _ => {}
+        }
+        std::fs::write(&armed, b"x").unwrap();
+    });
+    std::process::exit(controld::main(cfg));
+}
+
+/// Runs the controller in a child process in `case`, sends `SIGTERM` once the state is
+/// reached and returns the time to its end and the kernel requests after the signal.
+fn end_in(case: &str, within: Duration) -> (Duration, Vec<String>, std::path::PathBuf) {
+    let dir = temp_dir(&format!("term-ctl-{case}"));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "controller_child",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env("I3CM_CTL_CASE", case)
+        .env("I3CM_CTL_DIR", &dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(90);
+    while !dir.join("armed").exists() {
+        if Instant::now() > until || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("case {case}: the controller did not reach its state");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        use std::io::Write as _;
+        let mut k = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("kernel"))
+            .unwrap();
+        writeln!(k, "SIGTERM").unwrap();
+    }
+    let sent = Instant::now();
+    // SAFETY: kill on the pid of our own child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if sent.elapsed() > within + Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("case {case}: the controller did not end on SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let took = sent.elapsed();
+    assert_eq!(status.code(), Some(0), "case {case}");
+    assert!(took < within, "case {case}: {took:?}");
+    let log = std::fs::read_to_string(dir.join("kernel")).unwrap_or_default();
+    let after: Vec<String> = log
+        .lines()
+        .skip_while(|l| *l != "SIGTERM")
+        .skip(1)
+        .map(str::to_string)
+        .collect();
+    (took, after, dir)
+}
+
+fn clean(dir: &std::path::Path) {
+    if let Ok(f) = std::fs::read_to_string(dir.join("fakes")) {
+        let _ = std::fs::remove_dir_all(f);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Without a start token to revoke the controller ends on `SIGTERM` within 2 s in every
+/// state, also while it waits, with exit 0 and without a call to the kernel.
+#[test]
+fn without_a_start_token_the_controller_ends_within_2_s() {
+    for case in ["a", "b", "c", "d"] {
+        let (_, calls, dir) = end_in(case, Duration::from_secs(2));
+        assert!(calls.is_empty(), "case {case}: {calls:?}");
+        if case == "d" {
+            // The mark without its file stays for the next start.
+            let p = std::fs::read_to_string(dir.join("issued")).unwrap();
+            let left = Issued::read(std::path::Path::new(&p)).unwrap();
+            assert_eq!(left.tokens, vec![mark("dev2", "bootstrap-dev2.token")]);
+        }
+        clean(&dir);
+    }
+}
+
+/// With a start token and a kernel that does not answer the controller still ends with 0
+/// within 16 s (15 s for the revocation).
+#[test]
+fn with_a_start_token_and_a_silent_kernel_the_controller_ends_within_16_s() {
+    let (_, calls, dir) = end_in("e", Duration::from_secs(16));
+    assert!(!calls.is_empty(), "the revocation was tried");
+    clean(&dir);
+}

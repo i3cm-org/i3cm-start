@@ -89,7 +89,7 @@ None of these can be changed from the command line.
 | request at the proxy, head and body | 60 s; 30 s per read |
 | a caller taking an answer of the proxy | 60 s |
 | the reset gate | 30 s for a reset call to get it; 10 s for the runtime to list the data volumes; refusal of new calls for at most 10 minutes after a writer gave up |
-| stop of the container | 20 s for the controller (15 s of them to revoke start tokens), 5 s for the proxy: use `--stop-timeout 30` |
+| stop of the container | 20 s for the controller (15 s of them to revoke start tokens; without a start token to revoke it ends within 2 s, in every state, also while it waits), 5 s for the proxy: use `--stop-timeout 30` |
 | restart of a crashed process | 1 s doubling to 60 s; `child.crash_loop` after three ends in the first second, at a 60 s pause, or after more than twelve ends of the controller with exit 0 within 60 s |
 | `reset-state` waiting for calls under way | up to 10 minutes of new tries, each waiting up to 30 s at the proxy |
 | clock of the host | a lag of more than 24 hours behind the highest time seen halts with `clock.backwards` |

@@ -49,11 +49,13 @@ fn child(dir: PathBuf) -> ! {
                 name: "proxyd",
                 spawn: spawn("proxyd", &dir),
                 intended_exit: None,
+                identity: None,
             },
             ChildSpec {
                 name: "controld",
                 spawn: spawn("controld", &dir),
                 intended_exit: None,
+                identity: None,
             },
         ],
         Box::new(|line| say(&line)),

@@ -1096,3 +1096,55 @@ fn a_silent_runtime_gives_runtime_unavailable_and_never_release_fixed() {
     let (_, trust) = get(&r.controller_socket, "/i3cm/trust");
     assert_eq!(trust["release"]["serial"], json!(6), "{trust}");
 }
+
+/// `hardened` is judged by the effect: the recordings of the own container under Podman
+/// (`CapDrop` written out, `CapAdd` empty) and Docker (`CapDrop: ["ALL"]`) are both
+/// hardened; each missing part of the hardening is not.
+#[test]
+fn hardened_is_judged_by_the_effect_not_by_the_spelling() {
+    use proxyd::ctl::hardened;
+    use proxyd::settings::ContainerSelf;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/self");
+    for file in ["podman-self.json", "docker-self.json"] {
+        let rec: Value = serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+        assert!(rec["source"].is_string(), "{file}");
+        let me = &rec["inspect"];
+        let c: ContainerSelf = serde_json::from_value(rec["container"].clone()).unwrap();
+        assert!(hardened(me, Some(&c)), "{file}");
+        let mut v = me.clone();
+        v["HostConfig"]["ReadonlyRootfs"] = json!(false);
+        assert!(!hardened(&v, Some(&c)), "{file}: ReadonlyRootfs false");
+        let mut v = me.clone();
+        v["HostConfig"]["Privileged"] = json!(true);
+        assert!(!hardened(&v, Some(&c)), "{file}: Privileged");
+        let off = ContainerSelf {
+            no_new_privs: Some(false),
+            ..c.clone()
+        };
+        assert!(!hardened(me, Some(&off)), "{file}: noNewPrivs false");
+        let wide = ContainerSelf {
+            cap_bnd: Some("00000000000000e0".into()),
+            ..c.clone()
+        };
+        assert!(!hardened(me, Some(&wide)), "{file}: one more capability");
+        for part in [
+            ContainerSelf {
+                no_new_privs: None,
+                ..c.clone()
+            },
+            ContainerSelf {
+                cap_bnd: None,
+                ..c.clone()
+            },
+        ] {
+            assert!(!hardened(me, Some(&part)), "{file}: {part:?}");
+        }
+        assert!(!hardened(me, None), "{file}: no container");
+        // The spelling of the command plays no part.
+        let mut v = me.clone();
+        v["HostConfig"]["CapDrop"] = json!([]);
+        v["HostConfig"]["CapAdd"] = json!(["NET_ADMIN"]);
+        v["HostConfig"]["SecurityOpt"] = json!([]);
+        assert!(hardened(&v, Some(&c)), "{file}: spelling");
+    }
+}

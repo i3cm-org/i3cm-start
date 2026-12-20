@@ -386,6 +386,7 @@ impl Env {
                 public_name: None,
                 behind_proxy: false,
             },
+            container: None,
             own_container: OWN_ID.into(),
             socket_mount: SOCKET_MOUNT.into(),
             avoid_subnets: vec![],

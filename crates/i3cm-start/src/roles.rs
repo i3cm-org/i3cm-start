@@ -2,8 +2,6 @@
 //! `no_new_privs` is set before they do anything else.
 
 use crate::sys;
-use std::path::Path;
-use std::time::Duration;
 
 /// Refuses a role not started by PID 1.
 // ASSUMPTION: the roles run only as children of PID 1; called through `exec` they would
@@ -87,21 +85,7 @@ pub fn drop_privileges(want: &Identity) -> Result<(), String> {
     check_identity(want, sys::res_uid(), sys::res_gid(), &groups).map_err(|e| format!("{id}: {e}"))
 }
 
-/// Waits until `path` is a socket, checking every `every`.
-pub fn wait_for_socket(path: &Path, every: Duration, mut waiting: impl FnMut()) {
-    use std::os::unix::fs::FileTypeExt;
-    let mut told = false;
-    loop {
-        if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
-            return;
-        }
-        if !told {
-            waiting();
-            told = true;
-        }
-        std::thread::sleep(every);
-    }
-}
+pub use controld::wait_for_socket;
 
 /// The controller: it waits for the proxy socket, then runs the start and stays; after a
 /// named case it rests and keeps serving its command socket. Only a command socket it
@@ -113,10 +97,7 @@ pub fn controld() -> ! {
         eprintln!("controller: stopped: {e}");
         std::process::exit(crate::exit::STOPPED)
     }
-    let sock = Path::new("/run/i3cm").join(proxyd::PROXY_SOCKET);
-    wait_for_socket(&sock, Duration::from_secs(1), || {
-        println!("controller: waiting for {}", sock.display());
-    });
+    // The controller installs its handler for SIGTERM first, then waits for the proxy socket.
     let cfg = controld::config::Config::container(crate::output::VERSION);
     std::process::exit(controld::main(cfg))
 }
@@ -138,6 +119,7 @@ pub fn proxyd(settings: &str) -> ! {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    use std::time::Duration;
 
     #[test]
     fn identities() {
