@@ -1718,11 +1718,41 @@ fn before_ready_what_is_created_fixes_the_choice_and_a_foreign_image_never_becom
     assert_eq!(kernel_image_of(&f).as_deref(), Some(new.as_str()));
 }
 
-/// Before ready, with an empty choice and a created kernel container (as an earlier build or
-/// a reset could leave it), S1 of the controller asks the proxy for the release while the
-/// runtime does not answer the lists of containers within the deadline of the gate: the
-/// proxy takes the first choice without asking the runtime, and no line names
-/// `release.gone`.
+/// The log of the real proxy, written into the record of the runtime requests: one entry
+/// `("LOG", line)` per decision, in the same order as the calls at the runtime.
+struct LogIntoWorld {
+    world: Shared,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for LogIntoWorld {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        while let Some(n) = self.buf.iter().position(|c| *c == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=n).collect();
+            let line = String::from_utf8_lossy(&line).trim_end().to_string();
+            self.world
+                .lock()
+                .unwrap()
+                .runtime_requests
+                .push(("LOG".into(), line, vec![]));
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// X27 (17) through S1 of the controller. Before ready, with an empty choice and a created
+/// kernel container (as an earlier build or a reset could leave it), S1 asks the proxy for the
+/// release: the proxy takes the first choice without reading the runtime, the run gets past
+/// S1 (here: to ready), and no line names `release.gone`. What this shows is that no
+/// `release.gone` arises and that the call reads no list of containers; the deadline of the
+/// gate with a silent runtime is shown at the proxy itself (`own_ops.rs`,
+/// `a_silent_runtime_gives_runtime_unavailable_and_never_release_fixed`), since with an empty
+/// choice the proxy never asks. The slow lists below only make a read of the runtime in the
+/// call fail visibly (`502`, so the run would stop in S1).
 #[test]
 fn an_empty_choice_is_taken_through_s1_without_release_gone() {
     let mut f = Fakes::with_real_proxy("choice-empty-silent");
@@ -1742,20 +1772,49 @@ fn an_empty_choice_is_taken_through_s1_without_release_gone() {
     l.release = proxyd::store::ReleaseDoc::default();
     l.previous_release = None;
     proxyd::store::write(&dir, proxyd::store::LATCH, &l).unwrap();
-    f.proxy_cfg.as_mut().unwrap().gate_runtime_deadline = std::time::Duration::from_millis(100);
+    {
+        let cfg = f.proxy_cfg.as_mut().unwrap();
+        cfg.gate_runtime_deadline = std::time::Duration::from_millis(100);
+        cfg.log = std::sync::Arc::new(std::sync::Mutex::new(Box::new(LogIntoWorld {
+            world: f.world.clone(),
+            buf: vec![],
+        })));
+    }
     f.restart_proxy();
+    let from = f.w().runtime_requests.len();
     f.w().lists_hang = Some(std::time::Duration::from_millis(300));
     let r = Ctl::new(f.config()).run();
     f.w().lists_hang = None;
-    if let Err(e) = &r {
-        assert_ne!(e.code(), "release.gone", "{e}");
-        assert_ne!(e.code(), "release.fixed", "{e}");
-    }
+    r.unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
     assert!(
         !f.lines().iter().any(|l| l.contains("release.gone")),
         "{:#?}",
         f.lines()
     );
+    // The call arrived at the proxy and was answered with 200; between the decision before
+    // it and its own, the runtime saw no list of containers.
+    let seen: Vec<(String, String)> = f.w().runtime_requests[from..]
+        .iter()
+        .map(|(m, t, _)| (m.clone(), t.clone()))
+        .collect();
+    let is_release = |(m, t): &(String, String)| {
+        m == "LOG" && t.contains(r#""method":"POST""#) && t.contains(r#""path":"/i3cm/release""#)
+    };
+    let releases: Vec<usize> = (0..seen.len()).filter(|i| is_release(&seen[*i])).collect();
+    assert!(!releases.is_empty(), "no POST /i3cm/release: {seen:#?}");
+    for at in releases {
+        assert!(seen[at].1.contains(r#""status":200"#), "{}", seen[at].1);
+        let start = seen[..at]
+            .iter()
+            .rposition(|(m, _)| m == "LOG")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let lists: Vec<&(String, String)> = seen[start..at]
+            .iter()
+            .filter(|(m, t)| m == "GET" && t.contains("/containers/json"))
+            .collect();
+        assert!(lists.is_empty(), "the release read the runtime: {lists:?}");
+    }
     let l = f.proxyd.as_ref().unwrap().proxy.latch();
     assert_eq!(l.release.serial, 3);
     assert!(l.previous_release.is_none());
@@ -1810,8 +1869,12 @@ fn a_caught_up_stage_json_keeps_s0_ok_when_s0_halts_later() {
     let at = log.recovered.clone().expect("recovered is set");
     let s0 = log.stages.iter().find(|s| s.id == "S0").unwrap();
     assert_eq!(s0.result.as_deref(), Some("ok"));
+    // Every stage up to S10 `ok`, all with the same time, the time of `recovered`.
     for id in controld::run::STAGES {
         assert!(log.done(id), "{id}");
+        let s = log.stages.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.started, at, "{id}");
+        assert_eq!(s.finished.as_deref(), Some(at.as_str()), "{id}");
     }
     // The second pass with a clock in order (clock.json replaced).
     std::fs::write(f.ctl("clock.json"), tuf::clock::render(now())).unwrap();

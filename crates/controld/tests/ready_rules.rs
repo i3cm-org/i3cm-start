@@ -57,10 +57,17 @@ fn a_ready_proxy_without_data_volumes_halts_and_creates_nothing() {
             {"id":"S4","started":"t","finished":"t","result":"ok","error":null}]}"#,
     )
     .unwrap();
+    let stage_before = std::fs::read(f.ctl("stage.json")).unwrap();
     let e = run(&f).unwrap_err();
     assert_eq!(e.code(), "state.state_without_data", "{e}");
     assert!(e.detail().contains("i3cm-basis-kernel"), "{e}");
     assert_eq!(volume_creates(&f), before);
+    // On a ready instance the halt writes no file of the state: no entry S0 in stage.json.
+    assert_eq!(
+        std::fs::read(f.ctl("stage.json")).unwrap(),
+        stage_before,
+        "stage.json stays as it is"
+    );
     // A volume of the same name without the label of the instance does not count.
     std::fs::remove_file(f.ctl("stage.json")).unwrap();
     f.w().view.volumes.push(policy::state::VolumeInfo {
@@ -70,6 +77,24 @@ fn a_ready_proxy_without_data_volumes_halts_and_creates_nothing() {
     let e = run(&f).unwrap_err();
     assert_eq!(e.code(), "state.ready_without_data", "{e}");
     assert_eq!(volume_creates(&f), before);
+}
+
+#[test]
+fn a_ready_proxy_with_part_of_the_data_volumes_writes_no_state_file() {
+    let f = Fakes::new("ready-partial-data");
+    ready(&f);
+    // The proxy holds "ready", stage.json is gone, one data volume is gone.
+    std::fs::remove_file(f.ctl("stage.json")).unwrap();
+    f.w().view.volumes.retain(|v| v.name != "i3cm_modules");
+    let yaml = std::fs::read(f.ctl("start.yaml")).unwrap();
+    let clock = std::fs::read(f.ctl("clock.json")).unwrap();
+    let before = volume_creates(&f);
+    let e = run(&f).unwrap_err();
+    assert_eq!(e.code(), "state.partial_data", "{e}");
+    assert_eq!(volume_creates(&f), before, "no volume is created");
+    assert!(!f.ctl("stage.json").exists(), "stage.json stays missing");
+    assert_eq!(std::fs::read(f.ctl("start.yaml")).unwrap(), yaml);
+    assert_eq!(std::fs::read(f.ctl("clock.json")).unwrap(), clock);
 }
 
 #[test]

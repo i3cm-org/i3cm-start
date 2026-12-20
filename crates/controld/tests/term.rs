@@ -101,10 +101,8 @@ fn signal_child() {
     let seen_path = dir.join("requests");
     controld::term::install(move |until| {
         assert!(until > Instant::now());
-        // What the controller does on the signal (as in `controld::main`).
-        let mut c = Ctl::new(cfg.clone());
-        c.load_for_term().unwrap();
-        c.revoke_on_term(until);
+        // What the controller does on the signal: the same function `controld::main` installs.
+        controld::on_term(&cfg, until);
         let w = world.lock().unwrap();
         let seen: Vec<String> = w.requests[from..]
             .iter()
@@ -148,13 +146,14 @@ fn the_signal_path_revokes_and_ends_with_0() {
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0));
     assert!(dir.join("revoked").exists());
-    // From the signal to the end the runtime saw no stop, kill or removal of a container.
+    // From the signal to the end the runtime saw no stop or kill of a container and no
+    // DELETE of any kind (containers, volumes, networks).
     let seen = std::fs::read_to_string(dir.join("requests")).unwrap();
     for line in seen.lines() {
         let (m, t) = line.split_once(' ').unwrap();
         assert!(
-            !(t.contains("/containers/")
-                && (t.contains("/stop") || t.contains("/kill") || m == "DELETE")),
+            !(m == "DELETE"
+                || (t.contains("/containers/") && (t.contains("/stop") || t.contains("/kill")))),
             "{line}"
         );
     }

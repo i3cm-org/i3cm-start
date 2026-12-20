@@ -72,7 +72,37 @@ fn child(dir: PathBuf) -> ! {
         }
         sup.reap(Instant::now());
     }
+    // Never left alone on a failure of the parent: the shell loops end with this process.
+    sup.shutdown(&[]);
     std::process::exit(3);
+}
+
+/// Ends the process under test when the parent fails before or after the signal (a panic
+/// unwinds through this): `SIGTERM`, so that it ends its children, then `SIGKILL`.
+struct Reaper {
+    pid: i32,
+    done: bool,
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // SAFETY: signals to the pid of our own child.
+        unsafe { libc::kill(self.pid, libc::SIGTERM) };
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            let mut status = 0;
+            // SAFETY: status is a valid out pointer.
+            if unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } == self.pid {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(self.pid, libc::SIGKILL) };
+    }
 }
 
 fn main() {
@@ -89,6 +119,10 @@ fn main() {
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
+    let mut reaper = Reaper {
+        pid: proc.id() as i32,
+        done: false,
+    };
     let until = Instant::now() + Duration::from_secs(10);
     while !(dir.join("ready").exists()
         && dir.join("proxyd.up").exists()
@@ -110,6 +144,7 @@ fn main() {
         s
     };
     let status = proc.wait().unwrap();
+    reaper.done = true;
     assert_eq!(status.code(), Some(0), "{out}");
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     let order = std::fs::read_to_string(dir.join("order")).unwrap();
