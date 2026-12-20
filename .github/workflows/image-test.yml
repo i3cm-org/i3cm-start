@@ -94,8 +94,10 @@ jobs:
       # The start as the README documents it: the runtime socket mounted at
       # /run/i3cm/runtime.sock beside a tmpfs at /run. PID 1 must accept what stood there
       # before it opened the directory, start the proxy and the controller, and the controller
-      # must say something. How far the start gets on this runner is not checked. If the
-      # rootless service of the runtime does not start, the step fails.
+      # must say something (a line of its own, also one on standard error). How far the start
+      # gets on this runner is not checked: with the throwaway test anchors the proxy stops on
+      # its root, and the controller waits for the proxy. If the rootless service of the
+      # runtime does not start, the step fails.
       - name: The documented start with the socket at /run/i3cm/runtime.sock
         run: |
           set -eu
@@ -122,7 +124,7 @@ jobs:
             podman logs i3cm-start-citest > "$RUNNER_TEMP/start.log" 2>&1 || true
             if grep -q '^i3cm-start: halted state\.' "$RUNNER_TEMP/start.log"; then break; fi
             if grep -q '^i3cm-start: notice start.version ' "$RUNNER_TEMP/start.log" &&
-               grep -Eq '^i3cm-start: (stage [0-9]+/10|waiting |ready )' "$RUNNER_TEMP/start.log"; then
+               grep -Eq '^(i3cm-start: (stage [0-9]+/10|waiting |ready )|controller: )' "$RUNNER_TEMP/start.log"; then
               ok=yes
               break
             fi
