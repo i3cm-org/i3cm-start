@@ -843,6 +843,13 @@ impl Proxy {
                 self.lock().distribution = Some((probe.at, d));
                 a
             }
+            // A runtime that is gone says nothing about its distribution; the probe above may
+            // still be held from a minute ago.
+            Err(e)
+                if std::os::unix::net::UnixStream::connect(&self.cfg.runtime_socket).is_err() =>
+            {
+                Answer::runtime(&runtime::RuntimeError(format!("GET {LIBPOD_INFO}: {e}")))
+            }
             Err(e) => Answer::deny(
                 502,
                 DISTRIBUTION_UNREADABLE,

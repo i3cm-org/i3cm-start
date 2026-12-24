@@ -690,7 +690,7 @@ mod tests {
         for id in ["", "\u{fc}"] {
             odd.stages[0].id = id.into();
             odd.stages[0].result = Some("ok".into());
-            assert!(odd.last_done().is_some());
+            assert_eq!(odd.last_done().as_deref(), Some("S4"));
         }
         let lock = Lock::take(&d.join("lock")).unwrap();
         assert_eq!(

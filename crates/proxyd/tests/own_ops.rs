@@ -983,6 +983,26 @@ fn an_unreadable_distribution_is_502_and_not_held() {
     }
 }
 
+/// The runtime goes away while the proxy still holds its probe: that is no word about the
+/// distribution, so it must not read as a runtime with root on the host.
+#[test]
+fn a_runtime_that_is_gone_is_unavailable_and_not_unreadable() {
+    let f = recording("podman-machine-rootful-macos.json");
+    let e = distribution_env(
+        "distribution-gone",
+        f["version"].clone(),
+        (500, b"{}".to_vec()),
+    );
+    let r = e.start();
+    let ask = || {
+        let (s, v) = get(&r.controller_socket, "/i3cm/runtime-distribution");
+        (s, v["code"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(ask(), (502, "runtime.distribution_unreadable".into()));
+    std::fs::remove_file(&e.runtime.socket).unwrap();
+    assert_eq!(ask(), (502, "runtime.unavailable".into()));
+}
+
 #[test]
 fn the_distribution_is_answered_in_the_window_of_a_reset() {
     let f = recording("podman-machine-rootful-wsl.json");

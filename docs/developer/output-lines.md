@@ -33,7 +33,9 @@ written as `\u` and their number. Lines from PID 1 have the form
 `i3cm-start: <event> <code> <detail>; next: <next step>`.
 One line of PID 1 has no code and goes to stderr: `pid1: signal <n> to <child> not delivered:
 <error>`, when PID 1 could not pass `SIGHUP`, `SIGUSR1` or `SIGUSR2` on to a child. It is a
-diagnostic line only; the children ignore these signals in this build.
+diagnostic line only; the children ignore these signals in this build. A crash of one of the
+three processes is also one line, `<process>: panicked at <file>:<line>:<column>: <text>` (at
+the proxy no JSON); it carries no backtrace, whatever `RUST_BACKTRACE` says.
 
 Codes you will meet most often:
 
