@@ -297,7 +297,7 @@ Exit codes are the same for all commands:
 | 7 | the list, a signature or a digest was refused |
 | 8 | `--confirm` is missing |
 | 9 | rolled back |
-| 10 | the start is still running |
+| 10 | the start is still running, or an operation is not finished; see [commands.md](docs/operator/commands.md) |
 
 Modules and drones are not installed by a command here: they are ordered as objects in the instance, by
 an account with the right to do so.

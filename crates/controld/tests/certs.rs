@@ -27,6 +27,8 @@ struct TestHost<'a> {
     stdin: Vec<u8>,
     typed: RefCell<Vec<String>>,
     refuse_admin: bool,
+    /// The answer to a confirmation is lost (the proxy did it).
+    lose_confirm: bool,
     /// Changing admin calls are turned away by the gate (`409 reset.busy`).
     admin_busy: bool,
     /// The proxy's state answers `development: false`.
@@ -83,6 +85,9 @@ impl Host for TestHost<'_> {
                 .timeout(Duration::from_secs(10)),
         )
         .map_err(|e| e.to_string())?;
+        if self.lose_confirm && path == CONFIRM {
+            return Err("timed out".into());
+        }
         let mut v = r.json().unwrap_or(Value::Null);
         if self.not_development && path == "/admin/state" {
             v["development"] = Value::Bool(false);
@@ -229,6 +234,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         stdin: root.to_vec(),
         typed: RefCell::new(vec![]),
         refuse_admin: false,
+        lose_confirm: false,
         admin_busy: false,
         not_development: false,
         admin_calls: RefCell::new(vec![]),
@@ -1703,7 +1709,12 @@ fn confirm_cert_asks_twice_and_says_when_only_the_proxy_is_done() {
         "{a:?}"
     );
     assert!(a.detail.contains("the proxy trusts the list acme"), "{a:?}");
-    assert!(a.next.contains("confirm-cert --name acme"), "{a:?}");
+    assert!(a.detail.ends_with("is still running"), "{a:?}");
+    assert!(
+        a.next
+            .contains("; then run i3cm-start confirm-cert --name acme again"),
+        "{a:?}"
+    );
     assert_eq!(
         *h.admin_calls.borrow(),
         ["/admin/state", "prepare", "prepare", CONFIRM, "commit"]
@@ -1729,6 +1740,56 @@ fn confirm_cert_asks_twice_and_says_when_only_the_proxy_is_done() {
             .pending
     );
     assert_eq!(proxy.latch().targets_version.get("acme"), Some(&1));
+}
+
+#[test]
+fn confirm_cert_ends_with_10_after_a_halt_and_names_a_lost_answer() {
+    let (f, shared, repo) = started("confirm-late");
+    let mut h = host(&f, &shared, &repo.root);
+    let confirm = req("confirm-cert", &[("--name", "acme")]);
+    let note = |h: &TestHost<'_>| {
+        let a = controld::hostcmd::run(h, &add_req(REGISTRY, &repo.root));
+        assert_eq!(a.code, 0, "{a:?}");
+        h.typed.borrow_mut().push("acme".into());
+    };
+    // A named case without a next step, right before the last step.
+    note(&h);
+    h.tamper = Some(|h, r, a| {
+        if a.is_none() && r.is_step("commit") {
+            let case = controld::stop::Stop::halt("clock.backwards", "the clock lags", "");
+            *h.shared.halted.lock().unwrap() = Some(case);
+        }
+    });
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (10, Some("clock.backwards")),
+        "{a:?}"
+    );
+    assert!(a.detail.ends_with("the clock lags"), "{a:?}");
+    assert_eq!(
+        a.next,
+        "run i3cm-start confirm-cert --name acme again (it does not ask again)"
+    );
+    h.tamper = None;
+    *shared.halted.lock().unwrap() = None;
+    let remove = req("remove-cert", &[("--name", "acme"), ("--confirm", "")]);
+    assert_eq!(controld::hostcmd::run(&h, &remove).code, 0);
+    // The proxy confirms, but its answer is lost: said, and the same command finishes.
+    note(&h);
+    h.lose_confirm = true;
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (1, Some("admin.unavailable")),
+        "{a:?}"
+    );
+    assert!(
+        a.detail.contains("may trust the list acme already"),
+        "{a:?}"
+    );
+    assert!(a.next.contains("confirm-cert --name acme again"), "{a:?}");
+    assert_eq!(controld::hostcmd::run(&h, &confirm).code, 0);
 }
 
 #[test]

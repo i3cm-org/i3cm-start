@@ -40,7 +40,7 @@ with exit 2 `terminal.missing`.
 | A `reset-state --confirm` \| `reset-state --abort` | sets the controller's state aside and begins again, without data; or aborts a begun reset. Only in the cases that name it, and only when no container and no data volume of the instance is left (exit 3 `reset.containers_present`, `reset.data_present`). It may wait up to 10 minutes and 30 s for calls under way, with one line per minute; see [backup-and-reset.md](backup-and-reset.md#reset-state) |
 | A `trust-reset --list <name> --confirm` | the proxy forgets the version of one list; the way out of `trust.stale`; see [backup-and-reset.md](backup-and-reset.md#trust-reset) |
 | A `add-cert --name <k> --url <u> --registry <p>… [--module-prefix <m>] [--module-key <hex>]… --expect-sha256 <hex>` | notes a list of your own; its `root.json` comes on stdin (at most 1 MiB) |
-| A T `confirm-cert --name <k>` | puts a noted list into force after you type its name again. It asks the controller before it shows anything and again after you typed; if the controller refuses, nothing was changed. Exit 10: the proxy trusts the list already, but the controller did not finish; run the same command again, it does not ask again |
+| A T `confirm-cert --name <k>` | puts a noted list into force after you type its name again. It asks the controller before it shows anything and again after you typed; if the controller refuses then, nothing was changed. Exit 10: the proxy trusts the list already, but the controller did not finish; run the same command again, it does not ask again |
 | A `remove-cert --name <k> [--confirm]` | removes a list of your own; with images or packages still depending on it only with `--confirm` |
 | A `dev-install <name>-<version>.tar.gz` | development instances only: installs a module package you built; the package comes on stdin (at most 256 MiB) |
 
@@ -106,7 +106,7 @@ taken in this process, `repair` ends with exit 3 (`start.no_release` or `image.n
 | 0 | done, or nothing to do |
 | 1 | error without a class of its own (also `command.not_implemented`) |
 | 2 | wrong call: command, switch, form of a value; a command that needs a terminal without one |
-| 3 | a prerequisite is missing; nothing was changed (also `reset.containers_present` and `proxy.unavailable`). While the start waits with a code: `status` and the commands that are refused, with that code (not `version`, `help`, `reset-state`, `trust-reset`; `check` runs and lists the code as missing). |
+| 3 | a prerequisite is missing; nothing was changed (also `reset.containers_present` and `proxy.unavailable`). While the start waits with a code: `status` and the commands that are refused, with that code (not `version`, `help`, `reset-state`, `trust-reset`; `check` runs and lists the code as missing) |
 | 4 | halted: a named case is open and a person has to decide ([halts.md](halts.md)) |
 | 5 | busy: another operation runs, the start still runs and does not wait, or a reset is under way |
 | 6 | the kernel is not reachable for the moment |

@@ -767,6 +767,15 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
     match host.admin("POST", "/admin/cert-confirm", &body) {
         Ok((200, _)) => {}
+        Err(e) => {
+            // Sent, but no answer: the proxy may have done it.
+            return Answer::fail(
+                1,
+                "admin.unavailable",
+                format!("no answer from the proxy, it may trust the list {name} already: {e}"),
+                format!("run i3cm-start confirm-cert --name {name} again"),
+            );
+        }
         other => return admin_failed("cert-confirm", other),
     }
     let mut a = host.controller(&req.at_step("commit", &[]));
