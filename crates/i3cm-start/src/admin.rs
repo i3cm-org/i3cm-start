@@ -45,8 +45,8 @@ impl ExecHost {
     fn as_controller_fed<T>(
         &self,
         f: impl FnOnce(&mut std::fs::File) -> Value,
-        feed: impl FnOnce(&mut std::fs::File) -> Result<T, String>,
-    ) -> Result<(Value, Result<T, String>), String> {
+        feed: impl FnOnce(&mut std::fs::File) -> Result<T, InputError>,
+    ) -> Result<(Value, Result<T, InputError>), String> {
         let mut input = [0i32; 2];
         // SAFETY: pipe writes two descriptors into the array.
         if unsafe { libc::pipe(input.as_mut_ptr()) } != 0 {
@@ -187,6 +187,15 @@ pub fn copy_limited(
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Why the input was not taken: the id for the person and the text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InputError {
+    /// `input.too_large`, `input.empty` or `call.invalid`.
+    pub id: &'static str,
+    /// What went wrong.
+    pub text: String,
+}
+
 /// Reads `input` (at most `max` bytes, not empty) into `out`, hashing it; the SHA-256. With
 /// `keep` the bytes read stay with the caller.
 pub fn feed_limited(
@@ -194,7 +203,8 @@ pub fn feed_limited(
     out: &mut dyn Write,
     max: u64,
     mut keep: Option<&mut Vec<u8>>,
-) -> Result<String, String> {
+) -> Result<String, InputError> {
+    let bad = |id, text: String| Err(InputError { id, text });
     let mut hash = Sha256::new();
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -203,21 +213,25 @@ pub fn feed_limited(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("stdin: {e}")),
+            Err(e) => return bad("call.invalid", format!("stdin: {e}")),
         };
         total += n as u64;
         if total > max {
-            return Err(format!("stdin holds more than {max} bytes"));
+            return bad(
+                "input.too_large",
+                format!("stdin holds more than {max} bytes"),
+            );
         }
         hash.update(&buf[..n]);
         if let Some(k) = keep.as_deref_mut() {
             k.extend_from_slice(&buf[..n]);
         }
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("the copy ended early: {e}"))?;
+        if let Err(e) = out.write_all(&buf[..n]) {
+            return bad("call.invalid", format!("the copy ended early: {e}"));
+        }
     }
     if total == 0 {
-        return Err("stdin is empty".into());
+        return bad("input.empty", "stdin is empty".into());
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -282,29 +296,43 @@ impl Host for ExecHost {
             },
             |w| feed_limited(&mut std::io::stdin().lock(), w, max, keep),
         );
-        let fail = |e: &str| {
+        let fail = |id: &str, e: &str| {
+            // Whatever the child wrote is of no use.
+            self.drop_incoming(&name);
             Box::new(Answer::fail(
                 exit::USAGE,
-                "call.invalid",
+                id,
                 e,
                 "hand the file over on stdin: exec -i … < file",
             ))
         };
         match r {
-            // The child's own failure first: it ends the copy early.
-            Ok((v, _)) if v["error"].is_string() => {
-                Err(fail(v["error"].as_str().unwrap_or_default()))
-            }
-            Ok((_, Err(e))) => Err(fail(&e)),
-            Ok((v, Ok(sha))) if v["sha256"].as_str() == Some(sha.as_str()) => Ok((name, sha)),
-            Ok((v, Ok(_))) if v["sha256"].is_string() => {
-                Err(fail("the copy differs from what was read from stdin"))
-            }
-            Ok((v, Ok(_))) => Err(fail(
-                v["error"].as_str().unwrap_or("stdin could not be read"),
+            // What stdin itself was comes first, then the child's own failure (it ends the
+            // copy early).
+            Ok((_, Err(e))) if e.id != "call.invalid" => Err(fail(e.id, &e.text)),
+            Ok((v, _)) if v["error"].is_string() => Err(fail(
+                "call.invalid",
+                v["error"].as_str().unwrap_or_default(),
             )),
-            Err(e) => Err(Box::new(answer_of(Err(e)))),
+            Ok((_, Err(e))) => Err(fail(e.id, &e.text)),
+            Ok((v, Ok(sha))) if v["sha256"].as_str() == Some(sha.as_str()) => Ok((name, sha)),
+            Ok((v, Ok(_))) if v["sha256"].is_string() => Err(fail(
+                "call.invalid",
+                "the copy differs from what was read from stdin",
+            )),
+            Ok(_) => Err(fail("call.invalid", "stdin could not be read")),
+            Err(e) => {
+                self.drop_incoming(&name);
+                Err(Box::new(answer_of(Err(e))))
+            }
         }
+    }
+
+    fn drop_incoming(&self, name: &str) {
+        let _ = self.as_controller(|| {
+            controld::certs::discard_incoming(&self.paths, name);
+            Value::Null
+        });
     }
 
     fn set_aside_ctl(&self, id: &str) -> Result<String, String> {
@@ -394,8 +422,13 @@ mod tests {
         );
         assert_eq!(kept, b"abc");
         assert_eq!(out, b"abc");
-        assert!(feed_limited(&mut &b"abcdef"[..], &mut Vec::new(), 3, None).is_err());
-        assert!(feed_limited(&mut &b""[..], &mut Vec::new(), 3, None).is_err());
+        let id = |b: &[u8]| {
+            feed_limited(&mut &b[..], &mut Vec::new(), 3, None)
+                .unwrap_err()
+                .id
+        };
+        assert_eq!(id(b"abcdef"), "input.too_large");
+        assert_eq!(id(b""), "input.empty");
         // Files are read without following a link and with a limit.
         assert_eq!(
             controld::files::read_regular(&dir.join("a.json"), 3).unwrap(),

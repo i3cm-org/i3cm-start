@@ -79,7 +79,16 @@ What happens:
 
 Lists of your own and the versions of all lists stay with the proxy. The set-aside directory
 contains secrets (the database password, tokens, invitation links). Remove it yourself when you
-no longer need it.
+no longer need it. Nothing in the container may do it (user 0 has no right to look into a folder
+of the controller there), so do it from the host. With Podman rootless:
+
+```sh
+podman unshare sh -c 'rm -r "$1"/ctl.discarded-<time>-<id>' sh \
+  "$(podman volume inspect --format '{{.Mountpoint}}' i3cm-start-state)"
+```
+
+With another runtime, mount the volume `i3cm-start-state` into a container of your own that runs as
+root and remove the folder there.
 
 If the command is interrupted, run it again: it continues the same reset with the same id.
 

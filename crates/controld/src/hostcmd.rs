@@ -28,6 +28,8 @@ pub trait Host {
         max: u64,
         keep: Option<&mut Vec<u8>>,
     ) -> Result<(String, String), Box<Answer>>;
+    /// Removes a handed-over file the controller did not take (nothing if it is gone).
+    fn drop_incoming(&self, name: &str);
     /// Shows `text` at the terminal and reads one line typed by the person.
     fn ask(&self, text: &str) -> Option<String>;
     /// The lock of `reset-state` for the whole command (`/run/i3cm/reset.lock`); `Ok(None)`
@@ -619,6 +621,7 @@ fn add_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         Err(a) => return *a,
     };
     if sha != expect {
+        host.drop_incoming(&file);
         return Answer::fail(
             EXIT_REFUSED,
             "cert.sha256",
@@ -629,6 +632,7 @@ fn add_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     // 2. The controller checks, fetches and verifies the list and notes it (prepare).
     let a = host.controller(&req.at_step("prepare", &[("rootFile", &file)]));
     if a.code != 0 {
+        host.drop_incoming(&file);
         return a;
     }
     let back = || {
@@ -962,10 +966,12 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
     let hand: [(&str, &str); 2] = [("packageFile", &incoming), ("sha256", &sha)];
     let discard = || {
         let _ = host.controller(&req.at_step("rollback", &hand));
+        host.drop_incoming(&incoming);
     };
     // 4. The same package again changes nothing.
     let a = host.controller(&req.at_step("prepare", &hand));
     if a.code != 0 || a.data["unchanged"] == true {
+        host.drop_incoming(&incoming);
         return a;
     }
     if a.data["file"].as_str() != Some(file.as_str()) || a.data["sha256"].as_str() != Some(&sha) {
@@ -992,6 +998,7 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
     // 6. The controller installs; after a failure the approval of this call is struck.
     let a = host.controller(&req.at_step("commit", &hand));
     if a.code != 0 {
+        host.drop_incoming(&incoming);
         revoke(host, "dev", &id);
     }
     a

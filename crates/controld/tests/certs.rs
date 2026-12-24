@@ -122,6 +122,9 @@ impl Host for TestHost<'_> {
         }
         a
     }
+    fn drop_incoming(&self, name: &str) {
+        let _ = std::fs::remove_file(self.f.ctl("incoming").join(name));
+    }
     fn stdin_to_incoming(
         &self,
         hint: &str,
@@ -477,6 +480,8 @@ fn a_wrong_root_or_an_unreachable_list_is_refused_before_the_proxy_is_asked() {
     );
     assert!(h.admin_calls.borrow().is_empty());
     assert!(!f.ctl("trust/lists/acme").exists());
+    let left = std::fs::read_dir(f.ctl("incoming")).unwrap().count();
+    assert_eq!(left, 0, "no refused root stays behind");
 }
 
 #[test]

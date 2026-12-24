@@ -87,13 +87,10 @@ pub fn version(json: bool) -> i32 {
         options: Default::default(),
         ..Default::default()
     };
-    let sock = ctl_socket();
-    let answer = if sock.exists() {
-        become_controller();
-        controld::ctlsock::call(&sock, &req, Duration::from_secs(5)).ok()
-    } else {
-        None
-    };
+    // Not asked for first whether the socket exists: user 0 may not look into the controller's
+    // directory in the hardened container. Without a socket the call ends at once.
+    become_controller();
+    let answer = controld::ctlsock::call(&ctl_socket(), &req, Duration::from_secs(5)).ok();
     match answer.filter(|a| a.code == 0) {
         Some(a) if json => println!("{}", output::visible(&output::ok_json(a.data).to_string())),
         Some(a) => print!("{}", output::visible(&a.text)),
