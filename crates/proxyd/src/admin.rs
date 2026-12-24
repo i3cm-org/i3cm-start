@@ -699,9 +699,9 @@ impl Proxy {
         }
         if !b.url.starts_with("https://")
             || b.url.len() > 2048
-            || b.url.contains(char::is_whitespace)
+            || !b.url.bytes().all(|c| c.is_ascii_graphic())
         {
-            return invalid("the address must be https");
+            return invalid("the address must be https, in visible ASCII characters");
         }
         let root = match TrustedRoot::from_trusted_bytes(b.root.as_bytes()) {
             Ok(r) => r,

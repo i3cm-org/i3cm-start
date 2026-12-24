@@ -19,6 +19,8 @@ use std::time::Duration;
 use trustcheck::testing::{image_file, package_file};
 
 const URL: &str = "https://lists.acme.example/tuf/";
+/// On a terminal this shows another address than it names.
+const UNSEEN: &str = "https://lists.acme.example/tuf/\u{1b}[2K\u{1b}[1Ghttps://good.example/";
 const REGISTRY: &str = "registry.acme.example/i3cm/";
 
 struct TestHost<'a> {
@@ -31,6 +33,8 @@ struct TestHost<'a> {
     refuse_admin: bool,
     /// The answer to a confirmation is lost (the proxy did it).
     lose_confirm: bool,
+    /// The proxy's state shows an address with control characters.
+    unseen_url: bool,
     /// Changing admin calls are turned away by the gate (`409 reset.busy`).
     admin_busy: bool,
     /// The proxy's state answers `development: false`.
@@ -91,6 +95,9 @@ impl Host for TestHost<'_> {
             return Err("timed out".into());
         }
         let mut v = r.json().unwrap_or(Value::Null);
+        if self.unseen_url && path == "/admin/state" {
+            v["ownLists"][0]["url"] = UNSEEN.into();
+        }
         if self.not_development && path == "/admin/state" {
             v["development"] = Value::Bool(false);
         }
@@ -239,6 +246,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         asked: RefCell::new(vec![]),
         refuse_admin: false,
         lose_confirm: false,
+        unseen_url: false,
         admin_busy: false,
         not_development: false,
         admin_calls: RefCell::new(vec![]),
@@ -1804,7 +1812,31 @@ fn confirm_cert_ends_with_10_after_a_halt_and_names_a_lost_answer() {
         "{a:?}"
     );
     assert!(a.next.contains("confirm-cert --name acme again"), "{a:?}");
+    // The log shows what holds, though no answer came.
+    let last = confirm_lines(&f).pop().unwrap();
+    assert_eq!(
+        (last["exit"].as_i64(), &last["detail"]["proxyTrusts"]),
+        (Some(1), &Value::Bool(true)),
+        "{last}"
+    );
     assert_eq!(controld::hostcmd::run(&h, &confirm).code, 0);
+}
+
+#[test]
+fn an_address_a_terminal_would_not_show_as_it_is_cannot_be_confirmed() {
+    let (f, shared, repo) = started("confirm-unseen");
+    let mut h = host(&f, &shared, &repo.root);
+    let mut add = add_req(REGISTRY, &repo.root);
+    add.options.insert("--url".into(), vec![UNSEEN.into()]);
+    let a = controld::hostcmd::run(&h, &add);
+    assert_eq!((a.code, a.id.as_deref()), (2, Some("cert.url")), "{a:?}");
+    // An entry that is there all the same is not even shown.
+    note_and_type(&h, &repo.root);
+    h.unseen_url = true;
+    let a = controld::hostcmd::run(&h, &req("confirm-cert", &[("--name", "acme")]));
+    assert_eq!((a.code, a.id.as_deref()), (7, Some("cert.url")), "{a:?}");
+    assert!(h.asked.borrow().is_empty());
+    only_noted(&f, &h, "unseen address");
 }
 
 /// A call at the admin socket beside the command under test.
@@ -1891,6 +1923,10 @@ fn confirm_cert_puts_only_the_list_shown_in_force() {
     let a = controld::hostcmd::run(&h, &confirm);
     assert_eq!(ids(&a), mismatch, "{a:?}");
     assert!(a.detail.contains("no longer the one shown"), "{a:?}");
+    // The last step never reached the controller.
+    assert!(confirm_lines(&f)
+        .iter()
+        .all(|l| l["detail"]["step"] == "prepare"));
     assert!(a.next.contains("confirm-cert --name acme again"), "{a:?}");
     assert!(proxy.is_pending("acme"));
     assert!(proxy.latch().registries.iter().all(|r| r.source != "acme"));
@@ -1938,6 +1974,10 @@ fn confirm_cert_puts_only_the_list_shown_in_force() {
     let l = proxy.latch();
     assert_eq!(
         l.registries.iter().filter(|r| r.source == "acme").count(),
+        1
+    );
+    assert_eq!(
+        l.module_keys.iter().filter(|k| k.source == "acme").count(),
         1
     );
     let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
@@ -2010,10 +2050,22 @@ fn confirm_cert_at_the_command_socket_needs_the_values_shown() {
     assert_eq!((a.0, a.1), bad);
     assert_eq!(call("prepare", "acme", &[("shown", &good)]).0, 0);
     v.as_object_mut().unwrap().remove("more");
-    v["registries"] = serde_json::json!(["registry.acme.example/other/"]);
-    let a = call("prepare", "acme", &[("shown", &v.to_string())]);
-    assert_eq!((a.0, a.1.as_str()), (8, "confirm.mismatch"));
-    assert!(a.2.contains("remove-cert --name acme"), "{}", a.2);
+    for (k, other) in [
+        ("url", Value::from("https://lists.other.example/tuf/")),
+        (
+            "registries",
+            serde_json::json!(["registry.acme.example/other/"]),
+        ),
+        ("modulePrefix", "acmo-".into()),
+        ("moduleKeys", serde_json::json!([])),
+        ("rootSha256", "0".repeat(64).into()),
+    ] {
+        let mut v = v.clone();
+        v[k] = other;
+        let a = call("prepare", "acme", &[("shown", &v.to_string())]);
+        assert_eq!((a.0, a.1.as_str()), (8, "confirm.mismatch"), "{k}");
+        assert!(a.2.contains("remove-cert --name acme"), "{}", a.2);
+    }
     // The proxy comes first at the last step, with and without the values.
     for handed in [&[("shown", good.as_str())][..], &[]] {
         let a = call("commit", "acme", handed);
@@ -2039,13 +2091,20 @@ fn confirm_cert_at_the_command_socket_needs_the_values_shown() {
     let ok = &[("exit", "10"), e][..];
     assert_eq!(call("log", "A", ok).0, 2);
     assert_eq!(confirm_lines(&f).len(), before);
-    assert_eq!(call("log", "acme", ok).0, 0);
+    let mut long = req("confirm-cert", &[("--name", "acme"), ("--more", "x")]).at_step("log", ok);
+    long.positional = vec!["y".into()];
+    assert_eq!(shared.handle(long).code, 0);
     shared.proxy_down.store(true, SeqCst);
     assert_eq!(call("log", "acme", ok).0, 0);
     shared.proxy_down.store(false, SeqCst);
     let lines = confirm_lines(&f);
     assert_eq!(lines.len(), before + 2);
     assert_eq!(lines[before]["detail"]["proxyTrusts"], false);
+    assert_eq!(
+        lines[before]["args"],
+        serde_json::json!({"name": "acme"}),
+        "only the name"
+    );
     assert!(lines[before + 1]["detail"]["proxyTrusts"].is_null());
     only_noted(&f, &h, "at the command socket");
 }

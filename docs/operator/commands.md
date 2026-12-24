@@ -40,7 +40,7 @@ with exit 2 `terminal.missing`.
 | A `reset-state --confirm` \| `reset-state --abort` | sets the controller's state aside and begins again, without data; or aborts a begun reset. Only in the cases that name it, and only when no container and no data volume of the instance is left (exit 3 `reset.containers_present`, `reset.data_present`). It may wait up to 10 minutes and 30 s for calls under way, with one line per minute; see [backup-and-reset.md](backup-and-reset.md#reset-state) |
 | A `trust-reset --list <name> --confirm` | the proxy forgets the version of one list; the way out of `trust.stale`; see [backup-and-reset.md](backup-and-reset.md#trust-reset) |
 | A `add-cert --name <k> --url <u> --registry <p>… [--module-prefix <m>] [--module-key <hex>]… --expect-sha256 <hex>` | notes a list of your own; its `root.json` comes on stdin (at most 1 MiB) |
-| A T `confirm-cert --name <k>` | puts a noted list into force after you type its name again. It asks the controller before it shows anything and again after you typed; if the controller refuses then, nothing was changed. Exit 10: the proxy trusts the list already, but the controller did not finish; run the same command again, it does not ask again. Only what was shown is put in force: if the list was changed while you typed, exit 8 `confirm.mismatch`, and this command put nothing in force; look at `list-certs --json`, then run the command again, or `remove-cert` if the values are not yours. The same exit if the controller holds other values than the proxy shows: remove the list and add it again (exit 10 if the proxy trusted the list before this was found) |
+| A T `confirm-cert --name <k>` | puts a noted list into force after you type its name again. It asks the controller before it shows anything and again after you typed; if the controller refuses then, nothing was changed. Exit 10: the proxy trusts the list already, but the controller did not finish; run the same command again, it does not ask again (with `confirm.mismatch` instead: remove the list and add it again). Only what was shown is put in force: if the list was changed while you typed, exit 8 `confirm.mismatch`, and this command put nothing in force; look at `list-certs --json`, then run the command again, or `remove-cert` if the values are not yours. The same exit if the controller holds other values than the proxy shows: remove the list and add it again (exit 10 if the proxy trusted the list before this was found) |
 | A `remove-cert --name <k> [--confirm]` | removes a list of your own; with images or packages still depending on it only with `--confirm` |
 | A `dev-install <name>-<version>.tar.gz` | development instances only: installs a module package you built; the package comes on stdin (at most 256 MiB) |
 
@@ -133,6 +133,7 @@ The first rule that applies decides:
 
 A command that changes something without its required `--confirm` ends with 8
 `confirm.missing`, after the named cases are checked. Every changing command writes a line to
-`ctl/log/host-actions.jsonl`. If `confirm-cert` ends with an error of the controller while the
-proxy may trust the list already, the controller writes one more line, every time, with the exit
-code you saw and `proxyTrusts`: whether the proxy trusts the list.
+`ctl/log/host-actions.jsonl`. If `confirm-cert` ends with an error while the proxy may
+trust the list already, the controller writes one more line, also for a repeated refusal, with the
+exit code you saw and `proxyTrusts`: whether the proxy trusts the list (`null`: the proxy did not
+answer). If the controller does not answer at all, there is no line.

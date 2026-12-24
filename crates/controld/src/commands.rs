@@ -637,12 +637,18 @@ impl Shared {
             let pt = self.proxy().trust().ok();
             pt.map(|pt| pt.root_version(&name).is_ok())
         };
+        // Only the name: the caller's other options do not belong in the line.
+        let line = CommandRequest {
+            command: req.command.clone(),
+            options: [("--name".to_string(), vec![name.clone()])].into(),
+            ..Default::default()
+        };
         self.actions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .log_step(
                 &self.cfg,
-                req,
+                &line,
                 json!({"name": name, "proxyTrusts": trusts}),
                 Some(exit),
                 Some(error.to_string()),

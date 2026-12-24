@@ -420,6 +420,16 @@ fn a_confirmation_counts_only_for_exactly_the_values_shown() {
         assert!(!r.proxy.trust().lists.contains_key("acme"), "{what}");
     };
     let (r1, r2) = ("registry.acme.example/a/", "registry.acme.example/b/");
+    // An address a terminal would not show as it is does not get in.
+    let (s, code, _) = post(
+        "/admin/cert-add",
+        &json!({
+            "name": "acme", "url": "https://lists.acme.example/\u{1b}[2K",
+            "registries": [r1], "modulePrefix": "acme-", "moduleKeys": [],
+            "root": String::from_utf8(root_bytes(3, 1)).unwrap()
+        }),
+    );
+    assert_eq!((s, code.as_str()), (403, "admin.invalid"));
     add(&[r1, r2], &[&k7, &k8]);
     let shown: Value = serde_json::from_slice(&confirm_body(&r.admin_socket, "acme")).unwrap();
     // Every value is required.
@@ -456,6 +466,19 @@ fn a_confirmation_counts_only_for_exactly_the_values_shown() {
     }
     // The list was taken out and entered again with other values since it was shown.
     let name = json!({"name": "acme"});
+    assert_eq!(post("/admin/cert-remove", &name).0, 200);
+    // Two registries and two keys, confirmed as shown, each once.
+    add(&[r1, r2], &[&k7, &k8]);
+    assert_eq!(confirm(&shown).0, 200);
+    let l = r.proxy.latch();
+    assert_eq!(
+        l.registries.iter().filter(|x| x.source == "acme").count(),
+        2
+    );
+    assert_eq!(
+        l.module_keys.iter().filter(|x| x.source == "acme").count(),
+        2
+    );
     assert_eq!(post("/admin/cert-remove", &name).0, 200);
     let r3 = "registry.acme.example/c/";
     add(&[r3], &[&k8]);

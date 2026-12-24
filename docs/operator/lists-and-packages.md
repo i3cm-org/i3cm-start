@@ -50,7 +50,9 @@ the command ends with the same exit and puts nothing in force. Look at `list-cer
 it again, or `remove-cert` if the values are not yours. The proxy repeats its offline checks
 against the state at that moment, then trusts the list. If the controller refuses before
 that, nothing was changed; if it ends with exit 10, the proxy trusts the list already and the same
-command, run again, finishes without asking. The kernel is not restarted at once. The
+command, run again, finishes without asking. The exception is `confirm.mismatch` from the
+controller (exit 8, or 10 if the proxy trusted the list before this was found): the controller
+holds other values than the proxy shows. Then remove the list with `remove-cert` and add it again. The kernel is not restarted at once. The
 proxy writes the module keys of your own lists into the kernel's `trusted-keys` file at once, on
 `confirm-cert` and on `remove-cert`, and again at every start of the controller. The file holds
 only keys of lists of your own, never those of i3cm-org. The kernel reads it when it starts, so a

@@ -700,6 +700,12 @@ fn log_unfinished(host: &dyn Host, req: &CommandRequest, a: &Answer) {
     let _ = host.controller(&req.at_step("log", &[("exit", &exit), ("error", error)]));
 }
 
+/// A text of visible ASCII characters (no control characters that move the cursor).
+fn is_visible(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|s| s.bytes().all(|c| c.is_ascii_graphic()))
+}
+
 /// The values the proxy holds are shown, and the same values go back to the proxy and to the
 /// controller: both put only them in force.
 fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
@@ -739,6 +745,21 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         return Answer::ok(
             format!("list {name} is already trusted\n"),
             json!({"name": name, "confirmed": true, "unchanged": true}),
+        );
+    }
+    // A person can confirm only what a terminal shows as it is.
+    let visible = |v: &Value| match v {
+        Value::Array(a) => a.iter().all(is_visible),
+        v => is_visible(v),
+    };
+    if !values.as_object().is_some_and(|o| o.values().all(visible)) {
+        return Answer::fail(
+            EXIT_REFUSED,
+            "cert.url",
+            format!(
+                "the list {name} holds characters that cannot be shown; nothing was put in force"
+            ),
+            format!("i3cm-start remove-cert --name {name} --confirm"),
         );
     }
     // The controller refuses before the person reads and types, and again right before the
@@ -813,12 +834,14 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         }
         Err(e) => {
             // Sent, but no answer: the proxy may have done it.
-            return Answer::fail(
+            let a = Answer::fail(
                 1,
                 "admin.unavailable",
                 format!("no answer from the proxy, it may trust the list {name} already: {e}"),
                 format!("run i3cm-start confirm-cert --name {name} again"),
             );
+            log_unfinished(host, req, &a);
+            return a;
         }
         other => return admin_failed("cert-confirm", other),
     }

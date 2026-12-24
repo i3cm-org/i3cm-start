@@ -202,6 +202,8 @@ fn add_cert_refusals() {
         "https://user@lists.acme.example/tuf/",
         "https://10.0.0.1/tuf/",
         "https://lists.acme.example/tuf/?x=1",
+        "https://lists.acme.example/tuf/\u{1b}[2K/",
+        "https://lists.acme.example/t\u{fc}f/",
         "https://localhost/tuf/",
     ] {
         let mut a = add(&root, &s);

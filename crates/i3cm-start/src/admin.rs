@@ -244,17 +244,19 @@ impl Host for ExecHost {
     fn controller(&self, req: &CommandRequest) -> Answer {
         let sock = self.paths.ctl_socket();
         let req = req.clone();
+        // A line for the log only: the person waits for the answer of the command (the
+        // controller may ask the proxy for it, at most 30 seconds).
+        let limit = if req.is_step("log") { 40 } else { 900 };
         answer_of(self.as_controller(move || {
-            let a = controld::ctlsock::call(&sock, &req, Duration::from_secs(900)).unwrap_or_else(
-                |e| {
+            let a = controld::ctlsock::call(&sock, &req, Duration::from_secs(limit))
+                .unwrap_or_else(|e| {
                     Answer::fail(
                         exit::ERROR,
                         "ctl.unavailable",
                         format!("the controller does not answer: {e}"),
                         "read the log of the container i3cm-start",
                     )
-                },
-            );
+                });
             serde_json::to_value(a).expect("JSON")
         }))
     }

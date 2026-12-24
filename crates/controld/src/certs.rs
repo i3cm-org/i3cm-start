@@ -68,13 +68,22 @@ fn tuf_failed(e: tuf::Error) -> Stop {
     Stop::failed_with(e.code, e.detail, exit)
 }
 
+/// What a list names: address, registries, module prefix, module keys, checksum of the root.
+type Values<'a> = (&'a str, &'a [String], &'a str, &'a [String], &'a str);
+
+fn values(l: &ListFile) -> Values<'_> {
+    (
+        &l.url,
+        &l.registries,
+        &l.module_prefix,
+        &l.module_keys,
+        &l.root_sha256,
+    )
+}
+
 /// Whether two lists name the same thing (the dates of entering and confirming aside).
 fn same_list(a: &ListFile, b: &ListFile) -> bool {
-    a.url == b.url
-        && a.registries == b.registries
-        && a.module_prefix == b.module_prefix
-        && a.module_keys == b.module_keys
-        && a.root_sha256 == b.root_sha256
+    values(a) == values(b)
 }
 
 /// The values of a list as a person was shown them (from the entry of the proxy), handed over
@@ -100,11 +109,14 @@ impl Shown {
 
     /// Whether the controller holds exactly these values.
     pub fn is(&self, l: &ListFile) -> bool {
-        self.url == l.url
-            && self.registries == l.registries
-            && self.module_prefix == l.module_prefix
-            && self.module_keys == l.module_keys
-            && self.root_sha256 == l.root_sha256
+        let shown: Values<'_> = (
+            &self.url,
+            &self.registries,
+            &self.module_prefix,
+            &self.module_keys,
+            &self.root_sha256,
+        );
+        shown == values(l)
     }
 }
 

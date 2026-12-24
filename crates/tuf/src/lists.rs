@@ -144,7 +144,14 @@ pub fn check_url(url: &str) -> Result<()> {
     let Some(rest) = url.strip_prefix("https://") else {
         return fail("cert.url", "the address must use https");
     };
-    if rest.contains(['@', '?', '#', '\\']) || rest.chars().any(|c| c.is_whitespace()) {
+    // Visible ASCII only: a person confirms the address as a terminal shows it.
+    if !rest.bytes().all(|c| c.is_ascii_graphic()) {
+        return fail(
+            "cert.url",
+            "the address must consist of visible ASCII characters",
+        );
+    }
+    if rest.contains(['@', '?', '#', '\\']) {
         return fail(
             "cert.url",
             "the address must not carry credentials, a query or a fragment",
