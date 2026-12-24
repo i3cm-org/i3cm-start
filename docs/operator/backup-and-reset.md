@@ -87,7 +87,9 @@ podman unshare sh -c 'rm -r "$1"/ctl.discarded-<time>-<id>' sh \
   "$(podman volume inspect --format '{{.Mountpoint}}' i3cm-start-state)"
 ```
 
-With another runtime, mount the volume `i3cm-start-state` into a container of your own that runs as
+`ctl.unused-<time>-<id>`, which `--abort` may leave behind, goes the same way. With `--instance
+<name>` the volume is `i3cm-start-<name>-state`, if you kept to the documented names. With another
+runtime, mount the volume `i3cm-start-state` into a container of your own that runs as
 root and remove the folder there.
 
 If the command is interrupted, run it again: it continues the same reset with the same id.
