@@ -3,7 +3,8 @@
 //! account): the command runs as user 0 in the container,
 //! speaks to `proxy-admin.sock` itself and to the controller as its user. The order keeps
 //! trust where it belongs: the proxy decides what a list is trusted for, the controller only
-//! fetches and hands over what the proxy then checks again.
+//! fetches and hands over what the proxy then checks again. The controller is asked before the
+//! proxy changes anything: what it refuses has changed nothing.
 //!
 //! The steps are written against [`Host`], so that the same order runs in the tests against
 //! the real proxy and the controller.
@@ -715,6 +716,13 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
             json!({"name": name, "confirmed": true, "unchanged": true}),
         );
     }
+    // The controller refuses before the person reads and types, and again right before the
+    // proxy: the person may take any time to type.
+    let prepare = req.at_step("prepare", &[]);
+    let a = host.controller(&prepare);
+    if a.code != 0 {
+        return a;
+    }
     let list = |k: &str| {
         cert[k]
             .as_array()
@@ -752,11 +760,32 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
             format!("i3cm-start confirm-cert --name {name}"),
         );
     }
+    let a = host.controller(&prepare);
+    if a.code != 0 {
+        return a;
+    }
     let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
     match host.admin("POST", "/admin/cert-confirm", &body) {
-        Ok((200, _)) => host.controller(&req.at_step("commit", &[])),
-        other => admin_failed("cert-confirm", other),
+        Ok((200, _)) => {}
+        other => return admin_failed("cert-confirm", other),
     }
+    let mut a = host.controller(&req.at_step("commit", &[]));
+    if a.code != 0 {
+        // The proxy trusts the list already, so none of the codes for "nothing was changed".
+        a.code = crate::commands::EXIT_IN_STAGE;
+        a.detail = format!(
+            "the proxy trusts the list {name} now, but the controller did not finish: {}",
+            a.detail
+        );
+        let again =
+            format!("run i3cm-start confirm-cert --name {name} again (it does not ask again)");
+        a.next = if a.next.is_empty() {
+            again
+        } else {
+            format!("{}; then {again}", a.next)
+        };
+    }
+    a
 }
 
 fn remove_cert(host: &dyn Host, req: &CommandRequest) -> Answer {

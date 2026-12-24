@@ -42,6 +42,8 @@ struct TestHost<'a> {
     fail_rename: bool,
     /// Runs just before R3 (another call overtakes this one).
     before_r3: Option<fn(&TestHost<'_>)>,
+    /// Runs while the person types (the state changes meanwhile).
+    on_ask: Option<fn(&TestHost<'_>)>,
     /// The next this many `reset-*` calls are turned away by the gate (`409 reset.busy`).
     busy_times: std::cell::Cell<u32>,
     /// How long `reset-state` repeats after `reset.busy` (short in the tests).
@@ -116,6 +118,9 @@ impl Host for TestHost<'_> {
         Ok((hint.to_string(), controld::files::sha256_hex(&self.stdin)))
     }
     fn ask(&self, _text: &str) -> Option<String> {
+        if let Some(hook) = self.on_ask {
+            hook(self);
+        }
         self.typed.borrow_mut().pop()
     }
     fn lock_reset(&self) -> Result<Option<Box<dyn std::any::Any>>, String> {
@@ -232,6 +237,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         restarted: RefCell::new(None),
         fail_rename: false,
         before_r3: None,
+        on_ask: None,
         busy_times: std::cell::Cell::new(0),
         retry_window: Duration::from_millis(300),
         progress: RefCell::new(vec![]),
@@ -1581,6 +1587,148 @@ fn handover_takes_only_the_keys_of_its_command() {
         );
         assert_eq!(a.data["run"], shared.run_id.as_str());
     }
+}
+
+const CONFIRM: &str = "/admin/cert-confirm";
+
+fn named_case() -> controld::stop::Stop {
+    controld::stop::Stop::halt("clock.backwards", "the clock lags", "set the clock")
+}
+
+/// The list is noted and nothing more, at the proxy and in `ctl/`.
+fn only_noted(f: &Fakes, h: &TestHost<'_>, what: &str) {
+    let calls = h.admin_calls.borrow();
+    assert!(!calls.iter().any(|c| c == CONFIRM), "{what}: {calls:?}");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    assert!(proxy.is_pending("acme"), "{what}");
+    let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
+    assert!(l.pending, "{what}");
+}
+
+#[test]
+fn confirm_cert_refused_by_the_controller_leaves_the_proxy_alone() {
+    use controld::stop::Stop;
+    use std::sync::atomic::Ordering::SeqCst;
+    let (f, shared, repo) = started("confirm-refused");
+    let mut h = host(&f, &shared, &repo.root);
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(a.code, 0, "{a:?}");
+    let confirm = |h: &TestHost<'_>| {
+        *h.typed.borrow_mut() = vec!["acme".into()];
+        let a = controld::hostcmd::run(h, &req("confirm-cert", &[("--name", "acme")]));
+        (a.code, a.id.unwrap_or_default(), h.typed.borrow().len())
+    };
+    // Refused from the start: the person is not asked.
+    let expect = |h: &TestHost<'_>, code: i32, id: &str| {
+        assert_eq!(confirm(h), (code, id.to_string(), 1));
+        only_noted(&f, h, id);
+    };
+    *shared.halted.lock().unwrap() = Some(named_case());
+    expect(&h, 4, "clock.backwards");
+    *shared.halted.lock().unwrap() = None;
+    shared.proxy_down.store(true, SeqCst);
+    expect(&h, 3, "proxy.unavailable");
+    shared.proxy_down.store(false, SeqCst);
+    shared.ready.store(false, SeqCst);
+    expect(&h, 5, "start.in_stage");
+    *shared.wait_state.lock().unwrap() = Some((
+        Some(2),
+        Stop::waiting("image.not_available", "no image", "load the image"),
+    ));
+    expect(&h, 3, "image.not_available");
+    *shared.wait_state.lock().unwrap() = None;
+    shared.ready.store(true, SeqCst);
+    let guard = shared.ctl.lock().unwrap();
+    expect(&h, 5, "ctl.busy");
+    drop(guard);
+    std::fs::write(
+        f.ctl("op.json"),
+        r#"{"format":1,"op":"repair","step":"i3cm-basis-ui","state":"running","started":"t","params":{}}"#,
+    )
+    .unwrap();
+    expect(&h, 5, "ctl.busy");
+    std::fs::remove_file(f.ctl("op.json")).unwrap();
+    // Refused only while the person types.
+    h.on_ask = Some(|h| *h.shared.halted.lock().unwrap() = Some(named_case()));
+    assert_eq!(confirm(&h), (4, "clock.backwards".into(), 0));
+    only_noted(&f, &h, "halt while typing");
+    *shared.halted.lock().unwrap() = None;
+    h.on_ask = Some(|h| h.shared.ready.store(false, SeqCst));
+    assert_eq!(confirm(&h), (5, "start.in_stage".into(), 0));
+    only_noted(&f, &h, "not ready while typing");
+}
+
+#[test]
+fn confirm_cert_asks_twice_and_says_when_only_the_proxy_is_done() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (f, shared, repo) = started("confirm-order");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, &repo.root);
+    let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
+    assert_eq!(a.code, 0, "{a:?}");
+    // The first step straight at the command socket: it only looks.
+    let step = |name: &str| {
+        shared.handle(req("confirm-cert", &[("--name", name)]).at_step("prepare", &[]))
+    };
+    let a = step("acme");
+    assert_eq!(
+        (a.code, a.data["confirmed"].as_bool()),
+        (0, Some(false)),
+        "{a:?}"
+    );
+    only_noted(&f, &h, "prepare");
+    let a = step("other");
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (2, Some("cert.unknown")),
+        "{a:?}"
+    );
+    // The controller stops being ready between the proxy and its own last step.
+    h.admin_calls.borrow_mut().clear();
+    h.typed.borrow_mut().push("acme".into());
+    h.tamper = Some(|h, r, a| {
+        if a.is_none() {
+            let step = r.step.clone().unwrap_or_default();
+            if step == "commit" {
+                h.shared.ready.store(false, SeqCst);
+            }
+            h.admin_calls.borrow_mut().push(step);
+        }
+    });
+    let again = req("confirm-cert", &[("--name", "acme")]);
+    let a = controld::hostcmd::run(&h, &again);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (10, Some("start.in_stage")),
+        "{a:?}"
+    );
+    assert!(a.detail.contains("the proxy trusts the list acme"), "{a:?}");
+    assert!(a.next.contains("confirm-cert --name acme"), "{a:?}");
+    assert_eq!(
+        *h.admin_calls.borrow(),
+        ["/admin/state", "prepare", "prepare", CONFIRM, "commit"]
+    );
+    assert!(!proxy.is_pending("acme"));
+    assert!(
+        tuf::lists::load_list(&f.ctl("trust/lists/acme"))
+            .unwrap()
+            .0
+            .pending
+    );
+    // The same command again finishes, without asking and without the proxy's change.
+    h.tamper = None;
+    shared.ready.store(true, SeqCst);
+    h.admin_calls.borrow_mut().clear();
+    let a = controld::hostcmd::run(&h, &again);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(*h.admin_calls.borrow(), ["/admin/state"]);
+    assert!(
+        !tuf::lists::load_list(&f.ctl("trust/lists/acme"))
+            .unwrap()
+            .0
+            .pending
+    );
+    assert_eq!(proxy.latch().targets_version.get("acme"), Some(&1));
 }
 
 #[test]

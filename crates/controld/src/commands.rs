@@ -1433,13 +1433,21 @@ fn add_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     ))
 }
 
-/// `confirm-cert` on the controller's side, after the proxy trusts the list: the list is
-/// fetched and handed to the proxy, `trusted-keys` is written anew.
+/// `confirm-cert` on the controller's side. At `prepare`, before the proxy changes anything:
+/// only whether the controller holds the list. Otherwise, after the proxy trusts the list: the
+/// list is fetched and handed to the proxy, `trusted-keys` is written anew.
 fn confirm_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let name = match name_option(req) {
         Ok(n) => n,
         Err(a) => return Ok(*a),
     };
+    if req.is_step("prepare") {
+        c.own_list(&name)?;
+        return Ok(Answer::ok(
+            "",
+            json!({"name": name, "confirmed": false, "step": "prepare"}),
+        ));
+    }
     let notes = c.cert_confirmed(&name)?;
     let mut text = format!(
         "list {name} is trusted\nthe kernel takes its package keys with its next restart \

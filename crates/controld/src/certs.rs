@@ -85,6 +85,13 @@ impl Ctl {
         Ok(self.cfg.paths.list_dir(&ShortName::new(name)?))
     }
 
+    /// One list of one's own with its root, as `ctl/` holds it (`cert.unknown` without it).
+    pub fn own_list(&self, name: &str) -> Result<(ListFile, Vec<u8>), Stop> {
+        tuf::lists::load_list(&self.list_dir(name)?).map_err(|e| {
+            Stop::failed_with("cert.unknown", format!("no list {name}: {e}"), EXIT_USAGE)
+        })
+    }
+
     /// The lists of one's own below `ctl/trust/lists/`, read strictly.
     pub fn own_lists(&self) -> Result<Vec<ListFile>, Stop> {
         let dir = self.cfg.paths.trust_lists();
@@ -239,9 +246,7 @@ impl Ctl {
             ));
         }
         let dir = self.list_dir(name)?;
-        let (mut list, root) = tuf::lists::load_list(&dir).map_err(|e| {
-            Stop::failed_with("cert.unknown", format!("no list {name}: {e}"), EXIT_USAGE)
-        })?;
+        let (mut list, root) = self.own_list(name)?;
         if list.pending {
             list.pending = false;
             list.confirmed = Some(files::format_time(self.cfg.now()));

@@ -45,7 +45,9 @@ podman exec -it i3cm-start i3cm-start confirm-cert --name acme
 
 The command shows everything again: address, prefixes, key fingerprints, expiry. You type the
 short name to confirm (wrong: exit 8 `confirm.mismatch`). The proxy repeats its offline checks
-against the state at that moment, then trusts the list. The kernel is not restarted at once. The
+against the state at that moment, then trusts the list. If the controller refuses the command,
+nothing was changed; if it ends with exit 10, the proxy trusts the list already and the same
+command, run again, finishes without asking. The kernel is not restarted at once. The
 proxy writes the module keys of your own lists into the kernel's `trusted-keys` file at once, on
 `confirm-cert` and on `remove-cert`, and again at every start of the controller. The file holds
 only keys of lists of your own, never those of i3cm-org. The kernel reads it when it starts, so a
