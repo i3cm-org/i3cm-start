@@ -64,10 +64,10 @@ pub const PROXY_DEADLINE: Duration = Duration::from_secs(10);
 /// - S10 Invitation: the invitation link, then "ready" at the proxy.
 pub const STAGES: [&str; 10] = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S9", "S10"];
 
-/// What the start waits with, and the number of the stage that waited (0 outside a stage).
+/// What the start waits with, and the number of the stage that waited (none outside a stage).
 /// The controller and its command handler share it: the commands read it without the
 /// operation lock, which a running pass holds.
-pub type WaitState = Arc<Mutex<Option<(u32, Stop)>>>;
+pub type WaitState = Arc<Mutex<Option<(Option<u32>, Stop)>>>;
 
 /// Whether the commands name this stop as the wait of the start. Not `proxy.unavailable`
 /// (an answer of its own) and not `reset.finishing` (the controller rests with it).
@@ -85,7 +85,8 @@ pub struct Ctl {
     /// The code the last run waits with (a missing prerequisite), until a run passes again.
     pub waiting: Option<&'static str>,
     /// The wait the commands name, from the end of the stage that waited until the same
-    /// stage ends `ok` in a later run.
+    /// stage ends `ok` in a later run. Apart from `waiting`, which every run empties at its
+    /// begin and which only a holder of the operation lock (`reset-state`) reads.
     pub wait_state: WaitState,
     lock: Option<Lock>,
     /// `start.yaml`, once read or written.
@@ -545,7 +546,7 @@ impl Ctl {
         match f(self) {
             Ok(()) => {
                 let mut w = self.wait_state.lock().unwrap_or_else(|p| p.into_inner());
-                if w.as_ref().is_some_and(|(stage, _)| *stage == n) {
+                if w.as_ref().is_some_and(|(stage, _)| *stage == Some(n)) {
                     *w = None;
                 }
                 drop(w);
@@ -563,7 +564,7 @@ impl Ctl {
                 }
                 if is_wait(&e) {
                     *self.wait_state.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some((n, e.clone()));
+                        Some((Some(n), e.clone()));
                 }
                 let result = match e {
                     Stop::Halt { .. } => "halted",

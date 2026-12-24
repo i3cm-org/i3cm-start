@@ -363,7 +363,7 @@ fn image_wait() -> Stop {
 fn while_the_start_waits_commands_name_the_wait_and_check_runs() {
     let f = Fakes::new("cmd-wait");
     let s = shared(&f, false);
-    let set = |e: Option<Stop>| *s.wait_state.lock().unwrap() = e.map(|e| (2, e));
+    let set = |e: Option<Stop>| *s.wait_state.lock().unwrap() = e.map(|e| (Some(2), e));
     set(Some(image_wait()));
     // A pass holds the operation lock; no command waits for it.
     let guard = s.ctl.lock().unwrap();
@@ -462,51 +462,92 @@ fn a_wait_ends_with_its_own_stage_and_on_a_failure() {
     let f = Fakes::new("cmd-wait-end");
     let s = shared(&f, false);
     let noted = || s.wait_state.lock().unwrap().clone();
-    // S2 waited; a run that ends in S0 or S1 leaves the wait, one that passes S2 ends it.
-    *s.wait_state.lock().unwrap() = Some((2, image_wait()));
-    let held = ("GET".to_string(), "/v1.44/info".to_string());
+    let held = |method: &str, path: &str| {
+        let mut w = f.w();
+        w.held = 0;
+        w.hold = [(method.to_string(), path.to_string())].into();
+    };
+    let until_held = || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while f.w().held == 0 {
+            assert!(std::time::Instant::now() < end, "{:#?}", f.lines());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    // S0 waits, then S2: the wait of S2 takes the place.
     f.w().info = serde_json::json!({"SecurityOptions": ["name=seccomp,profile=default"]});
     let e = s.ctl.lock().unwrap().run().unwrap_err();
     assert_eq!(e.code(), "runtime.root_socket");
-    // Another stage waits now: its wait takes the place.
-    assert_eq!(
-        noted().map(|(n, e)| (n, e.code())),
-        Some((0, "runtime.root_socket"))
-    );
-    // S0 ends ok in the next run: the wait of S0 is over, though the run is not done.
+    assert_eq!(noted(), Some((Some(0), e)));
     f.w().info =
         serde_json::json!({"SecurityOptions": ["name=seccomp,profile=default", "name=rootless"]});
-    f.w().hold.insert(held.clone());
+    f.w().images.clear();
+    f.w().pull_fails = true;
+    let e = s.ctl.lock().unwrap().run().unwrap_err();
+    assert_eq!(noted(), Some((Some(2), e.clone())), "{:#?}", f.lines());
+    // In the next run S0 and S1 end ok and S2 runs: S2 still waits. Once S2 ended ok, a
+    // later stage runs and nothing waits.
+    held("POST", "/v1.44/images/create");
+    f.w().pull_fails = false;
     std::thread::scope(|scope| {
         let t = scope.spawn(|| s.ctl.lock().unwrap().run());
-        while f.w().held == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(noted().is_some(), "the wait ended before its stage");
+        until_held();
+        let in_s2 = noted();
+        held("POST", "/v1.44/volumes/create");
+        until_held();
+        let after_s2 = noted();
         f.w().hold.clear();
         t.join().unwrap().unwrap();
+        assert_eq!(in_s2, Some((Some(2), e)));
+        assert_eq!(after_s2, None);
     });
-    assert_eq!(noted(), None);
-    // A wait of S2 stays while S0 and S1 end ok and S2 waits on, and a failure ends it.
-    let g = Fakes::new("cmd-wait-pull");
-    let s = shared(&g, false);
-    g.w().images.clear();
-    g.w().pull_fails = true;
-    for _ in 0..2 {
-        let e = s.ctl.lock().unwrap().run().unwrap_err();
-        let now = s.wait_state.lock().unwrap().clone();
-        assert_eq!(now, Some((2, e)), "{:#?}", g.lines());
-    }
-    s.note_end_of_run(&Stop::failed("kernel.unavailable", "x"));
-    assert_eq!(*s.wait_state.lock().unwrap(), None);
-    // Outside a stage: noted with 0; proxy.unavailable and reset.finishing are not.
+    // Outside a stage: noted without a number; proxy.unavailable and reset.finishing are not.
     s.note_end_of_run(&image_wait());
-    assert_eq!(*s.wait_state.lock().unwrap(), Some((0, image_wait())));
+    assert_eq!(noted(), Some((None, image_wait())));
     s.clear_wait();
     for code in ["proxy.unavailable", "reset.finishing"] {
         s.note_end_of_run(&Stop::waiting(code, "d", "n"));
-        assert_eq!(*s.wait_state.lock().unwrap(), None, "{code}");
+        assert_eq!(noted(), None, "{code}");
     }
+}
+
+#[test]
+fn a_run_that_fails_without_a_class_ends_the_wait() {
+    use std::time::{Duration, Instant};
+    let f = Fakes::new("cmd-wait-fail");
+    f.w().images.clear();
+    f.w().pull_fails = true;
+    let mut cfg = f.config();
+    cfg.times.retry = Duration::from_millis(50);
+    let sock = cfg.paths.ctl_socket();
+    std::thread::spawn(move || {
+        let _ = controld::drive(&cfg);
+    });
+    let line = |start: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f.lines().iter().any(|l| l.starts_with(start)) {
+            assert!(Instant::now() < end, "{start}: {:#?}", f.lines());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let status =
+        || controld::ctlsock::call(&sock, &cmd("status", &[], &[]), Duration::from_secs(10));
+    line("i3cm-start: waiting image.not_available");
+    let a = status().unwrap();
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("image.not_available")),
+        "{a:?}"
+    );
+    // S0 fails now at the list of the volumes, so S2 is not reached again.
+    f.w().refuse.insert(("GET".into(), "/v1.44/volumes".into()));
+    line("i3cm-start: notice list.expired");
+    let a = status().unwrap();
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (10, Some("start.in_stage")),
+        "{a:?}"
+    );
 }
 
 #[test]
@@ -548,7 +589,7 @@ fn refusals_are_logged_once_an_hour_with_a_count() {
     assert_eq!(lines[1]["error"], "start.in_stage");
     assert_eq!(lines[1]["exit"], 5);
     // Refused while the start waits: the code of the wait and exit 3.
-    *s.wait_state.lock().unwrap() = Some((2, image_wait()));
+    *s.wait_state.lock().unwrap() = Some((Some(2), image_wait()));
     run(&s, "stop-all", &[], &[]);
     let last = read().pop().unwrap();
     assert_eq!(last["error"], "image.not_available");

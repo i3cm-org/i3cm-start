@@ -113,7 +113,7 @@ taken in this process, `repair` ends with exit 3 (`start.no_release` or `image.n
 | 7 | the list, a signature, a digest or a checksum was refused; also `admin.mismatch` |
 | 8 | `--confirm` is missing, or what you typed at the terminal does not match |
 | 9 | failed and rolled back: the state from before holds again |
-| 10 | `status` while the start is still running (`start.in_stage`) or a multi-step operation is open (`operation.running`) |
+| 10 | `status` while the start is still running and does not wait (`start.in_stage`) or a multi-step operation is open (`operation.running`) |
 
 The first rule that applies decides:
 
@@ -123,7 +123,8 @@ The first rule that applies decides:
    commands the case names as its way out.
 3. The proxy gives no answer: 3 `proxy.unavailable`.
 4. The start waits with a code: `check` runs, `status` and the other commands give 3 with the
-   code of the wait and its next step. This holds until the stage that waited has passed.
+   code of the wait and its next step (not `version`, `help`, `reset-state`, `trust-reset`).
+   This holds until the stage that waited has passed.
 5. The start is still running: `check` runs, `status` gives 10, other commands 5
    `start.in_stage`.
 6. A multi-step operation is open: `status` gives 10, the same command continues it, and other

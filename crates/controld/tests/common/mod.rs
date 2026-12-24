@@ -364,6 +364,8 @@ pub struct World {
     /// Requests of the controller whose method and path stand here get no answer until the
     /// entry is gone (a run held at a chosen call).
     pub hold: BTreeSet<(String, String)>,
+    /// Requests of the controller whose method and path stand here end with 500.
+    pub refuse: BTreeSet<(String, String)>,
     /// How many requests were held.
     pub held: u32,
     next: u32,
@@ -1324,7 +1326,14 @@ fn serve_proxy(world: Shared, sock: &Path) {
                 }
                 let (status, body) = {
                     let mut w = world.lock().unwrap();
-                    proxy_answer(&mut w, &req)
+                    if w.refuse.contains(&key) {
+                        (
+                            500,
+                            br#"{"code":"list.expired","message":"refused"}"#.to_vec(),
+                        )
+                    } else {
+                        proxy_answer(&mut w, &req)
+                    }
                 };
                 let mut s: UnixStream = s;
                 write_resp(&mut s, status, &body);
@@ -1438,6 +1447,7 @@ impl Fakes {
             kernel_log: None,
             kernel_silent: false,
             hold: BTreeSet::new(),
+            refuse: BTreeSet::new(),
             held: 0,
             next: 0,
         }));

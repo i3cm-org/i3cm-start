@@ -195,7 +195,7 @@ impl Shared {
         } else if crate::run::is_wait(e) {
             let mut w = self.wait_state.lock().unwrap_or_else(|p| p.into_inner());
             if w.as_ref().map(|(_, noted)| noted) != Some(e) {
-                *w = Some((0, e.clone()));
+                *w = Some((None, e.clone()));
             }
         }
     }
@@ -437,7 +437,8 @@ impl Shared {
                 self.expire_pending(self.cfg.now(), r.as_deref());
             }
         }
-        // 1. A named case.
+        // The order of the checks; the first one, a controller that does not answer, is
+        // decided on the exec side. 2. A named case.
         if let Some(h) = self.halt() {
             if status {
                 let mut a = self.status(&req).unwrap_or_else(data_err);
@@ -460,7 +461,7 @@ impl Shared {
             }
             return self.refused(&req, Answer::from_stop(&h));
         }
-        // 2. Without an answer of the proxy the state is unknown: exit 3 with its code.
+        // 3. Without an answer of the proxy the state is unknown: exit 3 with its code.
         if self.proxy_down.load(Ordering::SeqCst) {
             return self.refused(
                 &req,
@@ -478,7 +479,7 @@ impl Shared {
             if name == "check" {
                 return self.check(wait.as_ref()).unwrap_or_else(data_err);
             }
-            // 3. The start waits with a code.
+            // 4. The start waits with a code.
             if let Some(w) = wait {
                 if status {
                     let mut a = self.status(&req).unwrap_or_else(data_err);
@@ -504,7 +505,7 @@ impl Shared {
                     Answer::fail(EXIT_PREREQUISITE, w.code(), w.detail(), w.next()),
                 );
             }
-            // 4. The start still runs.
+            // 5. The start still runs.
             let (detail, next) = (
                 "the start of the instance is still running",
                 "wait for `i3cm-start: ready` in the log, then try again",
@@ -524,7 +525,7 @@ impl Shared {
                 Answer::fail(EXIT_BUSY, "start.in_stage", detail, next),
             );
         }
-        // 5. A multi-step operation.
+        // 6. A multi-step operation.
         let op = Operation::read(&self.cfg.paths.ctl_file("op.json"));
         let op = match op {
             Ok(op) => op,

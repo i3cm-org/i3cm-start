@@ -8,7 +8,8 @@ one of two things:
   `status --json`, `help`, `version` and the commands the case names as its way out.
 - **`waiting <code>`**: a prerequisite is missing. The controller tries again every minute and
   goes on by itself once it is there. While the start waits (before `ready`), `check` lists
-  this code as missing, and `status` and the commands that are refused end with exit 3 and
+  this code as missing (not `proxy.unavailable` and `runtime.socket_missing`: then `check`
+  cannot run and ends with exit 3 and the code), and `status` and the commands that are refused end with exit 3 and
   name it (not `version`, `help`, `reset-state`, `trust-reset`; `reset.finishing` differs, see
   its row). After you fixed the cause they may still name it until the next try has passed the
   stage that waited; follow the `stage` lines in the log.
@@ -59,7 +60,7 @@ The line names the next step. `status` shows the case with its detail.
 | `basis.drift` (waiting, before ready) | a container of the base set carries an image the chosen release does not name for its role. Stages 6 to 10 do not run, so the instance never becomes ready in a mixed state. The line names role, image of the container and image of the choice. The wait holds until `reset-state --confirm`: from the first such line on, no stage from 3 on runs and nothing is created, also after a restart and also when the container is gone, so the instance never gets a container of the choice on the old data volumes. After ready, drift stays a notice | remove the containers and data volumes the line names, then `reset-state --confirm`. `repair` does not help here: it replaces only images of the choice or the previous one, and before ready there is no previous one |
 | `release.withdrawn` | the chosen release was withdrawn before the instance was ready, and objects of the instance exist (without any, the start chooses anew) | remove the containers and data volumes the line names, then `reset-state --confirm` (see [backup-and-reset.md](backup-and-reset.md)) |
 | `release.gone` | before the instance was ready: the packages of the chosen release are no longer in the list, or the proxy keeps the choice because objects exist (`release.fixed`) | as above. The line names what is there and says that removing it discards its content, whatever it is; it says nothing about what the volumes hold. On an instance the proxy holds as ready, no line advises removing data volumes |
-| `reset.finishing` | the state was set aside; the reset is not ended yet. `status` ends with 4, `status --json` with 0, every other command with 3; `check` does not run | run the same `reset-state --confirm` again; it finishes the reset |
+| `reset.finishing` | the state was set aside; the reset is not ended yet. `status` ends with 4, `status --json` with 0, every other command with 3, except `version`, `help`, `reset-state` and `trust-reset`; `check` does not run | run the same `reset-state --confirm` again; it finishes the reset |
 | `repair.incomplete` | a container could not be created anew during a repair | read the reason in the line; the reconcile tries again in every pass, or run `repair --confirm` |
 
 ## Notices worth acting on
