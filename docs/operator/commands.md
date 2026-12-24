@@ -11,6 +11,7 @@ With `--instance <name>` the container is `i3cm-start-<name>`. Every command tak
 (one JSON object on stdout, see [../developer/output-lines.md](../developer/output-lines.md)).
 `help` lists all commands, including the ones this build does not have yet;
 `help <command>` shows one usage line.
+Characters that would move the cursor or hide text are printed as `\u` and their number.
 
 Commands marked **A** talk to the proxy's admin socket. They work only as user 0 in the
 container, which is the default of `exec`; otherwise they end with exit 3. Their values come from

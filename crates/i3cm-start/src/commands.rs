@@ -59,9 +59,9 @@ pub fn print(c: &Command, a: &Answer, terminal: bool) -> i32 {
             v["data"] = a.data.clone();
             v
         };
-        println!("{v}");
+        println!("{}", output::visible(&v.to_string()));
     } else {
-        print!("{}", a.text);
+        print!("{}", output::visible(&a.text));
     }
     // The one secret a command prints: the link of `invite --print`, only to a terminal.
     if let Some(link) = &a.secret {
@@ -71,10 +71,8 @@ pub fn print(c: &Command, a: &Answer, terminal: bool) -> i32 {
     }
     if a.code != 0 {
         eprintln!(
-            "i3cm-start: {} ({}); next: {}",
-            a.detail,
-            a.id.as_deref().unwrap_or("error"),
-            a.next
+            "{}",
+            output::error_line(a.id.as_deref().unwrap_or("error"), &a.detail, &a.next)
         );
     }
     a.code
@@ -97,8 +95,8 @@ pub fn version(json: bool) -> i32 {
         None
     };
     match answer.filter(|a| a.code == 0) {
-        Some(a) if json => println!("{}", output::ok_json(a.data)),
-        Some(a) => print!("{}", a.text),
+        Some(a) if json => println!("{}", output::visible(&output::ok_json(a.data).to_string())),
+        Some(a) => print!("{}", output::visible(&a.text)),
         None => println!("{}", output::version(json)),
     }
     crate::exit::OK

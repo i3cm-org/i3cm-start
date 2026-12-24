@@ -332,7 +332,7 @@ impl Host for ExecHost {
     }
 
     fn ask(&self, text: &str) -> Option<String> {
-        print!("{text}");
+        print!("{}", crate::output::visible(text));
         std::io::stdout().flush().ok()?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).ok()?;
