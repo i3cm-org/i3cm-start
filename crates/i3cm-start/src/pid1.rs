@@ -57,7 +57,11 @@ pub const REPEAT: Duration = Duration::from_secs(600);
 // PID 1 never panics on a closed log: write errors are dropped.
 fn say(line: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "i3cm-start: {line}");
+    let _ = writeln!(std::io::stdout(), "{}", said(line));
+}
+
+fn said(line: &str) -> String {
+    format!("i3cm-start: {}", controld::out::clean(line))
 }
 
 /// Codes of missing prerequisites that resolve themselves (`waiting`); every other halt is a
@@ -73,10 +77,10 @@ pub fn halt_line(h: &Halt) -> String {
     } else {
         "halted"
     };
-    format!(
-        "i3cm-start: {event} {} {}; next: {}",
+    said(&format!(
+        "{event} {} {}; next: {}",
         h.code, h.detail, h.next
-    )
+    ))
 }
 
 fn report(h: &Halt) {
@@ -693,6 +697,21 @@ mod tests {
         assert_eq!(s.halted.as_deref(), Some("child.stopped"));
         assert_eq!(s.child.as_deref(), Some("controld"));
         assert_eq!(s.reason.as_deref(), Some("ctl.socket"));
+    }
+
+    #[test]
+    fn own_lines_move_no_cursor() {
+        let h = Halt {
+            code: "state.bad_permissions",
+            detail: "entry a\u{1b}[2K\ni3cm-start: ready \u{202e}b".into(),
+            next: "x\ry",
+            lasting: false,
+        };
+        assert_eq!(
+            halt_line(&h),
+            "i3cm-start: halted state.bad_permissions entry a [2K i3cm-start: ready \\u202eb; next: x y"
+        );
+        assert_eq!(said("notice a.b c\u{9b}\nd"), "i3cm-start: notice a.b c  d");
     }
 
     #[test]

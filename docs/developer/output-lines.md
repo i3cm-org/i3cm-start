@@ -14,7 +14,8 @@ i3cm-start: <event> <code>[ <rest>]
 - `<event>` is one of five words.
 - `<code>` is a dotted id such as `state.bad_permissions`, or for `stage` the progress `<n>/10`,
   or for `ready` the address.
-- `<rest>` is free text on the same line. Control characters are replaced by spaces, and the
+- `<rest>` is free text on the same line. Control characters are replaced by spaces,
+  marks that change the direction of the text are written as `\u` and their number, and the
   code never contains a space.
 
 | Event | Code | Rest | Meaning |

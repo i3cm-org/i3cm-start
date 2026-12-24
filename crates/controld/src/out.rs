@@ -44,15 +44,18 @@ fn log_line(text: &str) -> String {
     policy::text::visible_line(&format!("controller: {text}"))
 }
 
+/// The text of a fixed line: control characters become spaces, marks that change the direction
+/// of the text are written as `\\u` and their number.
+pub fn clean(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    policy::text::visible(s.trim())
+}
+
 /// Makes one line: the rest is kept on one line and printable.
 pub fn line(event: Event, code: &str, rest: &str) -> String {
-    let clean = |s: &str| -> String {
-        let s: String = s
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        policy::text::visible(s.trim())
-    };
     let code = clean(code).replace(' ', "_");
     let rest = clean(rest);
     if rest.is_empty() {
