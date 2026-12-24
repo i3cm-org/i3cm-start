@@ -129,6 +129,7 @@ pub const RESET_CASES: [&str; 3] = [
 fn handover_keys(command: &str) -> &'static [&'static str] {
     match command {
         "add-cert" => &["rootFile"],
+        "confirm-cert" => &["shown", "exit", "error"],
         "dev-install" => &["packageFile", "sha256"],
         "reset-state" => &["id", "abort", "fresh", "renew"],
         "trust-reset" => &["previous", "exit", "error"],
@@ -394,6 +395,14 @@ impl Shared {
                 );
             return Answer::ok("", Value::Null);
         }
+        if name == "confirm-cert" {
+            if req.is_step("log") {
+                return self.log_unfinished(&req);
+            }
+            if req.handed("exit").is_some() || req.handed("error").is_some() {
+                return Answer::fail(2, "call.invalid", "exit and error belong to the log", "");
+            }
+        }
         // `reset-state` is the way out of a named case and of a start that cannot go on.
         if name == "reset-state" {
             // A controller that does not rest under the id (a new one after the state was set
@@ -594,6 +603,51 @@ impl Shared {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .log(&self.cfg, req, a, refused);
+    }
+
+    /// The line the `exec` side of `confirm-cert` asks for when the controller did not finish
+    /// although the proxy may trust the list: the exit the person saw, and what the proxy says
+    /// now. Never counted, also in a named case and while another operation runs.
+    fn log_unfinished(&self, req: &CommandRequest) -> Answer {
+        let name = match name_option(req) {
+            Ok(n) => n,
+            Err(a) => return *a,
+        };
+        let exit = req
+            .handed("exit")
+            .and_then(|e| e.parse::<i32>().ok())
+            .filter(|e| (1..=255).contains(e));
+        let error = req.handed("error").filter(|e| {
+            !e.is_empty()
+                && e.len() <= 64
+                && e.bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_'))
+        });
+        let (Some(exit), Some(error), None) = (exit, error, req.handed("shown")) else {
+            return Answer::fail(
+                2,
+                "call.invalid",
+                "the log takes the exit and the error of the command",
+                "",
+            );
+        };
+        let trusts = if self.proxy_down.load(Ordering::SeqCst) {
+            None
+        } else {
+            let pt = self.proxy().trust().ok();
+            pt.map(|pt| pt.root_version(&name).is_ok())
+        };
+        self.actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .log_step(
+                &self.cfg,
+                req,
+                json!({"name": name, "proxyTrusts": trusts}),
+                Some(exit),
+                Some(error.to_string()),
+            );
+        Answer::ok("", Value::Null)
     }
 
     /// Appends the counts of refusals whose hour has ended.
@@ -1434,21 +1488,41 @@ fn add_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
 }
 
 /// `confirm-cert` on the controller's side. At `prepare`, before the proxy changes anything:
-/// only whether the controller holds the list. Otherwise, after the proxy trusts the list: the
-/// list is fetched and handed to the proxy, `trusted-keys` is written anew.
+/// only whether the controller holds the list with the values shown. Otherwise, after the proxy
+/// trusts the list: the same comparison, then the list is fetched and handed to the proxy, and
+/// `trusted-keys` is written anew.
 fn confirm_cert(c: &mut Ctl, req: &CommandRequest) -> Result<Answer, Stop> {
     let name = match name_option(req) {
         Ok(n) => n,
         Err(a) => return Ok(*a),
     };
+    let other_values = || {
+        Answer::fail(
+            EXIT_CONFIRMATION,
+            "confirm.mismatch",
+            format!(
+                "the controller holds other values for the list {name} than the proxy shows; \
+                 the controller changed nothing"
+            ),
+            format!(
+                "i3cm-start remove-cert --name {name} --confirm; then add-cert and confirm-cert \
+                 again"
+            ),
+        )
+    };
     if req.is_step("prepare") {
-        c.own_list(&name)?;
+        let (list, _) = c.own_list(&name)?;
+        if !crate::certs::Shown::parse(req.handed("shown"))?.is(&list) {
+            return Ok(other_values());
+        }
         return Ok(Answer::ok(
             "",
             json!({"name": name, "confirmed": false, "step": "prepare"}),
         ));
     }
-    let notes = c.cert_confirmed(&name)?;
+    let Some(notes) = c.cert_confirmed(&name, req.handed("shown"))? else {
+        return Ok(other_values());
+    };
     let mut text = format!(
         "list {name} is trusted\nthe kernel takes its package keys with its next restart \
          (i3cm-start repair --confirm, or the next restart of the instance)\n"

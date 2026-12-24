@@ -691,6 +691,17 @@ fn pending_at_proxy(host: &dyn Host, name: &str) -> Result<Option<Value>, Box<An
         .cloned())
 }
 
+/// The proxy may trust the list and the controller did not finish: one line in its log with the
+/// exit the person sees. The controller asks the proxy itself what holds; its answer here
+/// changes nothing for the person.
+fn log_unfinished(host: &dyn Host, req: &CommandRequest, a: &Answer) {
+    let exit = a.code.to_string();
+    let error = a.id.as_deref().unwrap_or("unknown");
+    let _ = host.controller(&req.at_step("log", &[("exit", &exit), ("error", error)]));
+}
+
+/// The values the proxy holds are shown, and the same values go back to the proxy and to the
+/// controller: both put only them in force.
 fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     let name = req.value("--name").unwrap_or_default().to_string();
     let cert = match pending_at_proxy(host, &name) {
@@ -705,10 +716,24 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         }
         Err(a) => return *a,
     };
+    let mut values = json!({});
+    for k in [
+        "url",
+        "registries",
+        "modulePrefix",
+        "moduleKeys",
+        "rootSha256",
+    ] {
+        values[k] = cert[k].clone();
+    }
+    let shown = values.to_string();
+    let prepare = req.at_step("prepare", &[("shown", &shown)]);
+    let commit = req.at_step("commit", &[("shown", &shown)]);
     if cert["confirmed"] == true {
         // Already in force: hand its state to the proxy again, nothing else.
-        let a = host.controller(&req.at_step("commit", &[]));
+        let a = host.controller(&commit);
         if a.code != 0 {
+            log_unfinished(host, req, &a);
             return a;
         }
         return Answer::ok(
@@ -718,7 +743,6 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     }
     // The controller refuses before the person reads and types, and again right before the
     // proxy: the person may take any time to type.
-    let prepare = req.at_step("prepare", &[]);
     let a = host.controller(&prepare);
     if a.code != 0 {
         return a;
@@ -749,7 +773,11 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         list("registries"),
         cert["modulePrefix"].as_str().unwrap_or_default(),
         cert["rootSha256"].as_str().unwrap_or_default(),
-        list("moduleKeys"),
+        if cert["moduleKeys"].as_array().is_some_and(|k| k.is_empty()) {
+            "none (no packages from this list)".to_string()
+        } else {
+            list("moduleKeys")
+        },
     );
     let typed = host.ask(&text);
     if typed.as_deref().map(str::trim) != Some(name.as_str()) {
@@ -764,9 +792,25 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     if a.code != 0 {
         return a;
     }
-    let body = serde_json::to_vec(&json!({ "name": name })).expect("JSON");
+    values["name"] = json!(name);
+    let body = serde_json::to_vec(&values).expect("JSON");
     match host.admin("POST", "/admin/cert-confirm", &body) {
         Ok((200, _)) => {}
+        Ok((409, v)) if v["code"] == "cert.name_taken" => {
+            return Answer::fail(
+                EXIT_CONFIRMATION,
+                "confirm.mismatch",
+                format!(
+                    "the list {name} at the proxy is no longer the one shown; this command put \
+                     nothing in force"
+                ),
+                format!(
+                    "i3cm-start list-certs --json; then i3cm-start confirm-cert --name {name} \
+                     again, or i3cm-start remove-cert --name {name} --confirm if the values are \
+                     not yours"
+                ),
+            )
+        }
         Err(e) => {
             // Sent, but no answer: the proxy may have done it.
             return Answer::fail(
@@ -778,7 +822,7 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         }
         other => return admin_failed("cert-confirm", other),
     }
-    let mut a = host.controller(&req.at_step("commit", &[]));
+    let mut a = host.controller(&commit);
     if a.code != 0 {
         // The proxy trusts the list already, so none of the codes for "nothing was changed".
         a.code = crate::commands::EXIT_IN_STAGE;
@@ -788,11 +832,15 @@ fn confirm_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
         );
         let again =
             format!("run i3cm-start confirm-cert --name {name} again (it does not ask again)");
-        a.next = if a.next.is_empty() {
-            again
-        } else {
-            format!("{}; then {again}", a.next)
-        };
+        // With other values in `ctl/` the same command would never finish.
+        if a.id.as_deref() != Some("confirm.mismatch") {
+            a.next = if a.next.is_empty() {
+                again
+            } else {
+                format!("{}; then {again}", a.next)
+            };
+        }
+        log_unfinished(host, req, &a);
     }
     a
 }

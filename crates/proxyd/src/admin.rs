@@ -33,6 +33,42 @@ struct CertAddBody {
     root: String,
 }
 
+/// What a person was shown and confirmed: every value of the entry, none may be left out.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CertConfirmBody {
+    name: String,
+    url: String,
+    registries: Vec<String>,
+    module_prefix: String,
+    module_keys: Vec<String>,
+    root_sha256: String,
+}
+
+/// Whether an entry holds exactly these values (lists in their order).
+fn same_values(
+    c: &CertDoc,
+    url: &str,
+    registries: &[String],
+    module_prefix: &str,
+    module_keys: &[String],
+    root_sha256: &str,
+) -> bool {
+    c.url == url
+        && c.registries == registries
+        && c.module_prefix == module_prefix
+        && c.module_keys == module_keys
+        && c.root_sha256 == root_sha256
+}
+
+fn name_taken() -> Answer {
+    Answer::deny(
+        409,
+        "cert.name_taken",
+        "a list with this name exists with other data",
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NameBody {
@@ -685,11 +721,14 @@ impl Proxy {
         // The same list with the same root again changes nothing; other data under the same
         // name is a named case for the person (remove it first).
         if let Some(c) = certs(&inner.latch).iter().find(|c| c.name == b.name) {
-            let same = c.url == b.url
-                && c.registries == b.registries
-                && c.module_prefix == b.module_prefix
-                && c.module_keys == b.module_keys
-                && c.root_sha256 == root.sha256;
+            let same = same_values(
+                c,
+                &b.url,
+                &b.registries,
+                &b.module_prefix,
+                &b.module_keys,
+                &root.sha256,
+            );
             return if same {
                 Answer::json(
                     200,
@@ -697,19 +736,11 @@ impl Proxy {
                            "rootSha256": root.sha256}),
                 )
             } else {
-                Answer::deny(
-                    409,
-                    "cert.name_taken",
-                    "a list with this name exists with other data",
-                )
+                name_taken()
             };
         }
         if inner.lists.contains_key(&b.name) {
-            return Answer::deny(
-                409,
-                "cert.name_taken",
-                "a list with this name exists with other data",
-            );
+            return name_taken();
         }
         let cert = CertDoc {
             name: b.name.clone(),
@@ -733,19 +764,33 @@ impl Proxy {
     }
 
     fn cert_confirm(&self, body: &[u8]) -> Answer {
-        let b: NameBody = match parse_strict(body) {
+        let b: CertConfirmBody = match parse_strict(body) {
             Ok(b) => b,
             Err(a) => return a,
         };
         let mut inner = self.lock();
         let all = certs(&inner.latch);
-        let Some(cert) = all
-            .iter()
-            .find(|c| c.name == b.name && !c.confirmed)
-            .cloned()
-        else {
+        let Some(cert) = all.iter().find(|c| c.name == b.name).cloned() else {
             return Answer::deny(404, "cert.not_pending", "no pending list with this name");
         };
+        // Under the lock that is held until the list is in force: what was confirmed is what
+        // the person saw, not what stands under the name by now.
+        if !same_values(
+            &cert,
+            &b.url,
+            &b.registries,
+            &b.module_prefix,
+            &b.module_keys,
+            &b.root_sha256,
+        ) {
+            return name_taken();
+        }
+        if cert.confirmed {
+            return Answer::json(
+                200,
+                json!({"name": cert.name, "confirmed": true, "unchanged": true}),
+            );
+        }
         let root = match TrustedRoot::from_trusted_bytes(cert.root.as_bytes()) {
             Ok(r) => r,
             Err(e) => return invalid(&format!("root: {e}")),

@@ -6,7 +6,8 @@
 //!
 //! Limit: the same refusal (same command, same code) within an hour is written once; the
 //! further ones are counted and appended as one line with `repeated` when the hour ends.
-//! Above 16 MiB only commands that ran are written, and `log.full` is reported once.
+//! Above 16 MiB only commands that ran are written, and `log.full` is reported once. A line the
+//! `exec` side asks for (`log_step`) is never counted and always written.
 
 use crate::config::Config;
 use crate::ctlsock::{Answer, CommandRequest};

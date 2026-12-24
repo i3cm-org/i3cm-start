@@ -26,6 +26,8 @@ struct TestHost<'a> {
     shared: Shared,
     stdin: Vec<u8>,
     typed: RefCell<Vec<String>>,
+    /// The texts the person was asked with.
+    asked: RefCell<Vec<String>>,
     refuse_admin: bool,
     /// The answer to a confirmation is lost (the proxy did it).
     lose_confirm: bool,
@@ -122,7 +124,8 @@ impl Host for TestHost<'_> {
         std::fs::write(dir.join(hint), &self.stdin).unwrap();
         Ok((hint.to_string(), controld::files::sha256_hex(&self.stdin)))
     }
-    fn ask(&self, _text: &str) -> Option<String> {
+    fn ask(&self, text: &str) -> Option<String> {
+        self.asked.borrow_mut().push(text.to_string());
         if let Some(hook) = self.on_ask {
             hook(self);
         }
@@ -233,6 +236,7 @@ fn host<'a>(f: &'a Fakes, shared: &Shared, root: &[u8]) -> TestHost<'a> {
         shared: shared.clone(),
         stdin: root.to_vec(),
         typed: RefCell::new(vec![]),
+        asked: RefCell::new(vec![]),
         refuse_admin: false,
         lose_confirm: false,
         admin_busy: false,
@@ -1584,6 +1588,7 @@ fn handover_takes_only_the_keys_of_its_command() {
         ("reset-state", "rootFile"),
         ("invite", "id"),
         ("add-cert", "sha256"),
+        ("confirm-cert", "rootFile"),
     ] {
         let a = shared.handle(req(cmd, &[]).at_step("prepare", &[(key, "x")]));
         assert_eq!(
@@ -1673,8 +1678,11 @@ fn confirm_cert_asks_twice_and_says_when_only_the_proxy_is_done() {
     let a = controld::hostcmd::run(&h, &add_req(REGISTRY, &repo.root));
     assert_eq!(a.code, 0, "{a:?}");
     // The first step straight at the command socket: it only looks.
+    let values = shown(&f);
     let step = |name: &str| {
-        shared.handle(req("confirm-cert", &[("--name", name)]).at_step("prepare", &[]))
+        shared.handle(
+            req("confirm-cert", &[("--name", name)]).at_step("prepare", &[("shown", &values)]),
+        )
     };
     let a = step("acme");
     assert_eq!(
@@ -1717,7 +1725,14 @@ fn confirm_cert_asks_twice_and_says_when_only_the_proxy_is_done() {
     );
     assert_eq!(
         *h.admin_calls.borrow(),
-        ["/admin/state", "prepare", "prepare", CONFIRM, "commit"]
+        [
+            "/admin/state",
+            "prepare",
+            "prepare",
+            CONFIRM,
+            "commit",
+            "log"
+        ]
     );
     assert!(!proxy.is_pending("acme"));
     assert!(
@@ -1790,6 +1805,330 @@ fn confirm_cert_ends_with_10_after_a_halt_and_names_a_lost_answer() {
     );
     assert!(a.next.contains("confirm-cert --name acme again"), "{a:?}");
     assert_eq!(controld::hostcmd::run(&h, &confirm).code, 0);
+}
+
+/// A call at the admin socket beside the command under test.
+fn at_proxy(f: &Fakes, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    let r = http::send(
+        &Endpoint::Unix(f.dir.join("run").join(proxyd::ADMIN_SOCKET)),
+        &Request::new(method, path)
+            .body(&serde_json::to_vec(body).unwrap())
+            .timeout(Duration::from_secs(10)),
+    )
+    .unwrap();
+    (r.status, r.json().unwrap_or(Value::Null))
+}
+
+/// The entry of the list at the proxy.
+fn entry(f: &Fakes) -> Value {
+    let (_, state) = at_proxy(f, "GET", "/admin/state", &Value::Null);
+    let lists = state["ownLists"].as_array().unwrap();
+    lists.iter().find(|c| c["name"] == "acme").unwrap().clone()
+}
+
+/// The entry without the fields named.
+fn entry_without(f: &Fakes, drop: &[&str]) -> Value {
+    let mut c = entry(f);
+    for k in drop {
+        c.as_object_mut().unwrap().remove(*k);
+    }
+    c
+}
+
+/// The hand-over of the values shown.
+fn shown(f: &Fakes) -> String {
+    entry_without(f, &["name", "root", "confirmed"]).to_string()
+}
+
+/// Takes the list out at the proxy and enters it again with one other value; `ctl/` stays.
+fn enter_again(f: &Fakes, key: &str, value: Value) {
+    let mut b = entry_without(f, &["rootSha256", "confirmed"]);
+    b[key] = value;
+    let name = serde_json::json!({"name": "acme"});
+    assert_eq!(at_proxy(f, "POST", "/admin/cert-remove", &name).0, 200);
+    let (s, a) = at_proxy(f, "POST", "/admin/cert-add", &b);
+    assert_eq!(s, 200, "{a}");
+}
+
+/// Writes another address into the list in `ctl/`; the proxy stays.
+fn other_address_in_ctl(f: &Fakes) {
+    let dir = f.ctl("trust/lists/acme");
+    let (mut l, root) = tuf::lists::load_list(&dir).unwrap();
+    l.url = "https://lists.other.example/tuf/".into();
+    tuf::lists::save_list(&dir, &l, &root).unwrap();
+}
+
+/// The lines of `confirm-cert` in the log.
+fn confirm_lines(f: &Fakes) -> Vec<Value> {
+    std::fs::read_to_string(f.ctl("log/host-actions.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|l| l["cmd"] == "confirm-cert")
+        .collect()
+}
+
+fn note_and_type(h: &TestHost<'_>, root: &[u8]) {
+    let a = controld::hostcmd::run(h, &add_req(REGISTRY, root));
+    assert_eq!(a.code, 0, "{a:?}");
+    h.typed.borrow_mut().push("acme".into());
+}
+
+#[test]
+fn confirm_cert_puts_only_the_list_shown_in_force() {
+    let (f, shared, repo) = started("confirm-shown");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, &repo.root);
+    let confirm = req("confirm-cert", &[("--name", "acme")]);
+    let ids = |a: &Answer| (a.code, a.id.clone().unwrap_or_default());
+    let mismatch = (8, "confirm.mismatch".to_string());
+    // Exchanged at the proxy while the person types.
+    note_and_type(&h, &repo.root);
+    h.on_ask = Some(|h| {
+        let other = serde_json::json!(["registry.acme.example/other/"]);
+        enter_again(h.f, "registries", other);
+    });
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(ids(&a), mismatch, "{a:?}");
+    assert!(a.detail.contains("no longer the one shown"), "{a:?}");
+    assert!(a.next.contains("confirm-cert --name acme again"), "{a:?}");
+    assert!(proxy.is_pending("acme"));
+    assert!(proxy.latch().registries.iter().all(|r| r.source != "acme"));
+    let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
+    assert!(l.pending);
+    // Now the controller holds other values than the proxy: not even asked.
+    h.on_ask = None;
+    h.admin_calls.borrow_mut().clear();
+    h.typed.borrow_mut().push("acme".into());
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(ids(&a), mismatch, "{a:?}");
+    assert!(a.next.contains("remove-cert --name acme"), "{a:?}");
+    assert_eq!(h.typed.borrow().len(), 1);
+    only_noted(&f, &h, "other values in ctl");
+    let remove = req("remove-cert", &[("--name", "acme"), ("--confirm", "")]);
+    let a = controld::hostcmd::run(&h, &remove);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert!(!f.ctl("trust/lists/acme").exists() && !proxy.is_pending("acme"));
+    // The same with another address at the proxy, before the command.
+    h.typed.borrow_mut().clear();
+    note_and_type(&h, &repo.root);
+    enter_again(&f, "url", "https://lists.other.example/tuf/".into());
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(ids(&a), mismatch, "{a:?}");
+    only_noted(&f, &h, "other address at the proxy");
+    assert_eq!(controld::hostcmd::run(&h, &remove).code, 0);
+    // Exchanged in ctl/ while the person types.
+    h.typed.borrow_mut().clear();
+    note_and_type(&h, &repo.root);
+    h.on_ask = Some(|h| other_address_in_ctl(h.f));
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(ids(&a), mismatch, "{a:?}");
+    assert!(h.typed.borrow().is_empty());
+    only_noted(&f, &h, "other address in ctl");
+    assert_eq!(controld::hostcmd::run(&h, &remove).code, 0);
+    // Someone else confirmed the same values meanwhile: what was shown is in force.
+    note_and_type(&h, &repo.root);
+    h.on_ask = Some(|h| {
+        let b = entry_without(h.f, &["root", "confirmed"]);
+        let (s, a) = at_proxy(h.f, "POST", CONFIRM, &b);
+        assert_eq!(s, 200, "{a}");
+    });
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(a.code, 0, "{a:?}");
+    let l = proxy.latch();
+    assert_eq!(
+        l.registries.iter().filter(|r| r.source == "acme").count(),
+        1
+    );
+    let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
+    assert!(!l.pending);
+}
+
+#[test]
+fn confirm_cert_loads_nothing_when_ctl_changes_before_the_last_step() {
+    let (f, shared, repo) = started("confirm-ctl-late");
+    let proxy = &f.proxyd.as_ref().unwrap().proxy;
+    let mut h = host(&f, &shared, &repo.root);
+    let confirm = req("confirm-cert", &[("--name", "acme")]);
+    note_and_type(&h, &repo.root);
+    h.tamper = Some(|h, r, a| {
+        if a.is_none() && r.is_step("commit") {
+            other_address_in_ctl(h.f);
+        }
+    });
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (10, Some("confirm.mismatch")),
+        "{a:?}"
+    );
+    assert!(a.detail.contains("the proxy trusts the list acme"), "{a:?}");
+    assert!(a.next.contains("remove-cert --name acme"), "{a:?}");
+    assert!(!a.next.contains("does not ask again"), "{a:?}");
+    let still_pending = || {
+        let (l, _) = tuf::lists::load_list(&f.ctl("trust/lists/acme")).unwrap();
+        l.pending && !matches!(proxy.latch().targets_version.get("acme"), Some(v) if *v > 0)
+    };
+    assert!(still_pending());
+    // Again: the same answer of the controller, nothing at the proxy.
+    h.tamper = None;
+    h.admin_calls.borrow_mut().clear();
+    let a = controld::hostcmd::run(&h, &confirm);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (8, Some("confirm.mismatch")),
+        "{a:?}"
+    );
+    assert_eq!(*h.admin_calls.borrow(), ["/admin/state"]);
+    assert!(still_pending());
+    let remove = req("remove-cert", &[("--name", "acme"), ("--confirm", "")]);
+    let a = controld::hostcmd::run(&h, &remove);
+    assert_eq!(a.code, 0, "{a:?}");
+}
+
+#[test]
+fn confirm_cert_at_the_command_socket_needs_the_values_shown() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (f, shared, repo) = started("confirm-ctl-socket");
+    let h = host(&f, &shared, &repo.root);
+    note_and_type(&h, &repo.root);
+    let call = |step: &str, name: &str, handed: &[(&str, &str)]| {
+        let a = shared.handle(req("confirm-cert", &[("--name", name)]).at_step(step, handed));
+        (a.code, a.id.clone().unwrap_or_default(), a.next.clone())
+    };
+    let bad = (2, "call.invalid".to_string());
+    let good = shown(&f);
+    let mut v: Value = serde_json::from_str(&good).unwrap();
+    v["more"] = 1.into();
+    let more = v.to_string();
+    let less = entry_without(&f, &["name", "root", "confirmed", "url"]).to_string();
+    for s in [&more, &less, "no json"] {
+        let a = call("prepare", "acme", &[("shown", s)]);
+        assert_eq!((a.0, a.1), bad, "{s}");
+    }
+    let a = call("prepare", "acme", &[]);
+    assert_eq!((a.0, a.1), bad);
+    assert_eq!(call("prepare", "acme", &[("shown", &good)]).0, 0);
+    v.as_object_mut().unwrap().remove("more");
+    v["registries"] = serde_json::json!(["registry.acme.example/other/"]);
+    let a = call("prepare", "acme", &[("shown", &v.to_string())]);
+    assert_eq!((a.0, a.1.as_str()), (8, "confirm.mismatch"));
+    assert!(a.2.contains("remove-cert --name acme"), "{}", a.2);
+    // The proxy comes first at the last step, with and without the values.
+    for handed in [&[("shown", good.as_str())][..], &[]] {
+        let a = call("commit", "acme", handed);
+        assert_eq!((a.0, a.1.as_str()), (3, "admin.not_approved"));
+    }
+    // The line of the log: its form, and nothing written for a wrong call.
+    let before = confirm_lines(&f).len();
+    let e = ("error", "start.in_stage");
+    for handed in [
+        &[e][..],
+        &[("exit", "0"), e],
+        &[("exit", "x"), e],
+        &[("exit", "256"), e],
+        &[("exit", "10")],
+        &[("exit", "10"), ("error", "two words")],
+        &[("exit", "10"), e, ("shown", &good)],
+    ] {
+        let a = call("log", "acme", handed);
+        assert_eq!((a.0, a.1), bad, "{handed:?}");
+    }
+    let a = call("prepare", "acme", &[("shown", &good), ("exit", "10")]);
+    assert_eq!((a.0, a.1), bad);
+    let ok = &[("exit", "10"), e][..];
+    assert_eq!(call("log", "A", ok).0, 2);
+    assert_eq!(confirm_lines(&f).len(), before);
+    assert_eq!(call("log", "acme", ok).0, 0);
+    shared.proxy_down.store(true, SeqCst);
+    assert_eq!(call("log", "acme", ok).0, 0);
+    shared.proxy_down.store(false, SeqCst);
+    let lines = confirm_lines(&f);
+    assert_eq!(lines.len(), before + 2);
+    assert_eq!(lines[before]["detail"]["proxyTrusts"], false);
+    assert!(lines[before + 1]["detail"]["proxyTrusts"].is_null());
+    only_noted(&f, &h, "at the command socket");
+}
+
+#[test]
+fn an_unfinished_confirmation_is_always_in_the_log() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let causes: [(&str, &str, Tamper); 3] = [
+        ("stage", "start.in_stage", |h, r, a| {
+            if a.is_none() && r.is_step("commit") {
+                h.shared.ready.store(false, SeqCst);
+            }
+        }),
+        ("halt", "clock.backwards", |h, r, a| {
+            if a.is_none() && r.is_step("commit") {
+                *h.shared.halted.lock().unwrap() = Some(named_case());
+            }
+        }),
+        // The operation lock stays taken, also while the line is written.
+        ("busy", "ctl.busy", |h, r, a| {
+            if a.is_none() && r.is_step("commit") {
+                std::mem::forget(h.shared.ctl.try_lock().unwrap());
+            }
+        }),
+    ];
+    for (tag, id, tamper) in causes {
+        let (f, shared, repo) = started(&format!("confirm-log-{tag}"));
+        let mut h = host(&f, &shared, &repo.root);
+        let confirm = req("confirm-cert", &[("--name", "acme")]);
+        note_and_type(&h, &repo.root);
+        if tag == "stage" {
+            // The same refusal within the hour before: later ones are only counted.
+            shared.ready.store(false, SeqCst);
+            assert_eq!(controld::hostcmd::run(&h, &confirm).code, 5);
+            shared.ready.store(true, SeqCst);
+        }
+        h.tamper = Some(tamper);
+        let a = controld::hostcmd::run(&h, &confirm);
+        assert_eq!((a.code, a.id.as_deref()), (10, Some(id)), "{a:?}");
+        let with_state = || {
+            let mut l = confirm_lines(&f);
+            let last = l.last().unwrap().clone();
+            l.retain(|l| l["detail"].get("proxyTrusts").is_some());
+            assert_eq!(l.last(), Some(&last), "{tag}: the line comes last");
+            assert_eq!(
+                last["detail"],
+                serde_json::json!({"name": "acme", "proxyTrusts": true})
+            );
+            assert_eq!(last["error"], id, "{tag}");
+            (l.len(), last["exit"].as_i64().unwrap())
+        };
+        assert_eq!(with_state(), (1, 10), "{tag}");
+        if tag == "stage" {
+            // Refused once more: counted, and still a line that shows what holds.
+            h.tamper = None;
+            assert_eq!(controld::hostcmd::run(&h, &confirm).code, 5);
+            assert_eq!(with_state(), (2, 5));
+        }
+    }
+}
+
+#[test]
+fn a_good_confirmation_writes_no_extra_line_and_names_missing_keys() {
+    let (f, shared, repo) = started("confirm-good");
+    let h = host(&f, &shared, &repo.root);
+    let mut add = add_req(REGISTRY, &repo.root);
+    add.options.remove("--module-key");
+    let a = controld::hostcmd::run(&h, &add);
+    assert_eq!(a.code, 0, "{a:?}");
+    h.typed.borrow_mut().push("acme".into());
+    let a = controld::hostcmd::run(&h, &req("confirm-cert", &[("--name", "acme")]));
+    assert_eq!(a.code, 0, "{a:?}");
+    let asked = h.asked.borrow().join("");
+    assert!(
+        asked.contains("module keys     none (no packages from this list)"),
+        "{asked}"
+    );
+    let lines = confirm_lines(&f);
+    let exits: Vec<_> = lines.iter().map(|l| l["exit"].as_i64()).collect();
+    assert_eq!(exits, [Some(0); 3], "{lines:#?}");
+    assert!(lines
+        .iter()
+        .all(|l| l["detail"].get("proxyTrusts").is_none()));
 }
 
 #[test]

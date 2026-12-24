@@ -139,7 +139,7 @@ Every change writes `latch.json` anew and a line `proxy: admin <call>` to stderr
 | `POST /admin/dev-install` | `{"file", "sha256"}` | one-time approval of this file for `pkg`; development instances only (`admin.not_development`); not under a reserved module prefix | `dev-install` |
 | `POST /admin/revoke-once` | `{"kind": "invite"\|"dev", "id"}` | strikes exactly this approval; `200` if it is gone already | after a failed command |
 | `POST /admin/cert-add` | `{"name", "url", "registries", "modulePrefix", "moduleKeys", "root"}` | notes a list of one's own as pending, after the offline checks; prefixes are checked against all other lists, pending ones included; the answer names `rootSha256` | `add-cert` |
-| `POST /admin/cert-confirm` | `{"name"}` | pending → trusted; the offline checks run again against the state at that moment | `confirm-cert` |
+| `POST /admin/cert-confirm` | `{"name", "url", "registries", "modulePrefix", "moduleKeys", "rootSha256"}`, all required | pending → trusted, only if the entry under the name holds exactly these values (lists in their order; compared under the lock that is held until the list is in force); the offline checks run again against the state at that moment. Other values: `409 cert.name_taken`, nothing changed. The same values already trusted: `200` with `unchanged` | `confirm-cert` |
 | `POST /admin/cert-remove` | `{"name"}` | strikes the list, its prefixes, keys and tables | `remove-cert` |
 | `POST /admin/reset-state` | `{"id"}`, exactly 32 lowercase hex digits | begins a reset; see below | `reset-state` |
 | `POST /admin/reset-abort` | `{"id"}` | restores what the proxy recorded before the reset and closes the window | `reset-state --abort` |

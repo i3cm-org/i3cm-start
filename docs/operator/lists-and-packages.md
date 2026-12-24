@@ -43,8 +43,11 @@ noted ones included. The list is then *pending*: it is not in force yet.
 podman exec -it i3cm-start i3cm-start confirm-cert --name acme
 ```
 
-The command shows everything again: address, prefixes, key fingerprints, expiry. You type the
-short name to confirm (wrong: exit 8 `confirm.mismatch`). The proxy repeats its offline checks
+The command shows everything again: address, registry prefixes, module
+prefix, SHA-256 of the root, module keys. You type the short name to confirm (wrong: exit 8
+`confirm.mismatch`). Only what was shown is put in force: if the list was changed while you typed,
+the command ends with the same exit and puts nothing in force. Look at `list-certs --json`, then run
+it again, or `remove-cert` if the values are not yours. The proxy repeats its offline checks
 against the state at that moment, then trusts the list. If the controller refuses before
 that, nothing was changed; if it ends with exit 10, the proxy trusts the list already and the same
 command, run again, finishes without asking. The kernel is not restarted at once. The

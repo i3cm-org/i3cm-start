@@ -363,6 +363,127 @@ fn acme_update(version: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// The body of `cert-confirm` from what the proxy shows of the entry.
+fn confirm_body(admin: &std::path::Path, name: &str) -> Vec<u8> {
+    let (s, state) = send(admin, "GET", "/admin/state", b"");
+    assert_eq!(s, 200, "{state}");
+    let lists = state["ownLists"].as_array().unwrap();
+    let c = lists.iter().find(|c| c["name"] == name).unwrap();
+    let mut b = json!({});
+    for k in [
+        "name",
+        "url",
+        "registries",
+        "modulePrefix",
+        "moduleKeys",
+        "rootSha256",
+    ] {
+        b[k] = c[k].clone();
+    }
+    serde_json::to_vec(&b).unwrap()
+}
+
+#[test]
+fn a_confirmation_counts_only_for_exactly_the_values_shown() {
+    let e = env("certshown");
+    let r = e.start();
+    let (k7, k8) = (test_key(7).public_hex(), test_key(8).public_hex());
+    let post = |path: &str, v: &Value| {
+        let (s, b) = send(
+            &r.admin_socket,
+            "POST",
+            path,
+            &serde_json::to_vec(v).unwrap(),
+        );
+        (s, b["code"].as_str().unwrap_or_default().to_string(), b)
+    };
+    let add = |registries: &[&str], keys: &[&str]| {
+        let (s, _, b) = post(
+            "/admin/cert-add",
+            &json!({
+                "name": "acme", "url": "https://lists.acme.example/i3cm",
+                "registries": registries, "modulePrefix": "acme-", "moduleKeys": keys,
+                "root": String::from_utf8(root_bytes(3, 1)).unwrap()
+            }),
+        );
+        assert_eq!(s, 200, "{b}");
+    };
+    let confirm = |v: &Value| {
+        let (s, code, _) = post("/admin/cert-confirm", v);
+        (s, code)
+    };
+    let only_noted = |what: &str| {
+        let l = r.proxy.latch();
+        assert!(r.proxy.is_pending("acme"), "{what}");
+        assert!(l.registries.iter().all(|x| x.source != "acme"), "{what}");
+        assert!(l.module_keys.iter().all(|x| x.source != "acme"), "{what}");
+        assert!(!r.proxy.trust().lists.contains_key("acme"), "{what}");
+    };
+    let (r1, r2) = ("registry.acme.example/a/", "registry.acme.example/b/");
+    add(&[r1, r2], &[&k7, &k8]);
+    let shown: Value = serde_json::from_slice(&confirm_body(&r.admin_socket, "acme")).unwrap();
+    // Every value is required.
+    let bad = (400, "body.invalid".to_string());
+    assert_eq!(confirm(&json!({"name": "acme"})), bad);
+    for k in [
+        "url",
+        "registries",
+        "modulePrefix",
+        "moduleKeys",
+        "rootSha256",
+    ] {
+        let mut v = shown.clone();
+        v.as_object_mut().unwrap().remove(k);
+        assert_eq!(confirm(&v), bad, "{k}");
+        only_noted(k);
+    }
+    // One value differs.
+    let taken = (409, "cert.name_taken".to_string());
+    for (k, other) in [
+        ("url", json!("https://lists.other.example/i3cm")),
+        ("registries", json!([r1, "registry.acme.example/c/"])),
+        ("registries", json!([r2, r1])),
+        ("modulePrefix", json!("acmo-")),
+        ("moduleKeys", json!([k7])),
+        ("moduleKeys", json!([k8, k7])),
+        ("moduleKeys", json!([k7.to_uppercase(), k8])),
+        ("rootSha256", json!("0".repeat(64))),
+    ] {
+        let mut v = shown.clone();
+        v[k] = other;
+        assert_eq!(confirm(&v), taken, "{k}: {}", v[k]);
+        only_noted(k);
+    }
+    // The list was taken out and entered again with other values since it was shown.
+    let name = json!({"name": "acme"});
+    assert_eq!(post("/admin/cert-remove", &name).0, 200);
+    let r3 = "registry.acme.example/c/";
+    add(&[r3], &[&k8]);
+    assert_eq!(confirm(&shown), taken);
+    only_noted("entered again");
+    // The values as they are now; the same once more changes nothing.
+    let now: Value = serde_json::from_slice(&confirm_body(&r.admin_socket, "acme")).unwrap();
+    assert_eq!(confirm(&now).0, 200);
+    assert!(!r.proxy.is_pending("acme"));
+    let before = serde_json::to_value(r.proxy.latch()).unwrap();
+    let (s, _, b) = post("/admin/cert-confirm", &now);
+    assert_eq!((s, b["unchanged"].as_bool()), (200, Some(true)), "{b}");
+    assert_eq!(confirm(&shown), taken);
+    assert_eq!(serde_json::to_value(r.proxy.latch()).unwrap(), before);
+    let l = r.proxy.latch();
+    assert_eq!(
+        l.registries.iter().filter(|x| x.source == "acme").count(),
+        1
+    );
+    assert_eq!(
+        l.module_keys.iter().filter(|x| x.source == "acme").count(),
+        1
+    );
+    let mut other = now.clone();
+    other["name"] = json!("other");
+    assert_eq!(confirm(&other), (404, "cert.not_pending".to_string()));
+}
+
 #[test]
 fn lists_of_ones_own_are_added_confirmed_and_removed() {
     let e = env("certs");
@@ -439,7 +560,7 @@ fn lists_of_ones_own_are_added_confirmed_and_removed() {
         &r.admin_socket,
         "POST",
         "/admin/cert-confirm",
-        br#"{"name":"acme"}"#,
+        &confirm_body(&r.admin_socket, "acme"),
     );
     assert_eq!(s, 200);
     assert!(!r.proxy.is_pending("acme"));
@@ -503,7 +624,7 @@ fn confirmed_list_survives_a_lost_trust_file() {
             &r.admin_socket,
             "POST",
             "/admin/cert-confirm",
-            br#"{"name":"acme"}"#
+            &confirm_body(&r.admin_socket, "acme")
         )
         .0,
         200
@@ -666,7 +787,7 @@ fn prefixes_are_checked_against_pending_lists_too() {
             &r.admin_socket,
             "POST",
             "/admin/cert-confirm",
-            br#"{"name":"acme"}"#
+            &confirm_body(&r.admin_socket, "acme")
         )
         .0,
         200
@@ -676,7 +797,7 @@ fn prefixes_are_checked_against_pending_lists_too() {
             &r.admin_socket,
             "POST",
             "/admin/cert-confirm",
-            br#"{"name":"other"}"#
+            &confirm_body(&r.admin_socket, "other")
         )
         .0,
         200
@@ -803,7 +924,7 @@ fn a_pending_list_is_checked_again_against_an_org_update_at_its_confirmation() {
         &r.admin_socket,
         "POST",
         "/admin/cert-confirm",
-        br#"{"name":"acme"}"#,
+        &confirm_body(&r.admin_socket, "acme"),
     );
     assert_eq!((s, b["code"].as_str()), (403, Some("admin.invalid")), "{b}");
     assert!(r.proxy.is_pending("acme"));

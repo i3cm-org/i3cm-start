@@ -77,6 +77,37 @@ fn same_list(a: &ListFile, b: &ListFile) -> bool {
         && a.root_sha256 == b.root_sha256
 }
 
+/// The values of a list as a person was shown them (from the entry of the proxy), handed over
+/// by the `exec` side of `confirm-cert`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Shown {
+    url: String,
+    registries: Vec<String>,
+    module_prefix: String,
+    module_keys: Vec<String>,
+    root_sha256: String,
+}
+
+impl Shown {
+    /// Reads the hand-over strictly; without it the call is in the wrong form.
+    pub fn parse(s: Option<&str>) -> Result<Shown, Stop> {
+        let bad = |d: String| Stop::failed_with("call.invalid", d, EXIT_USAGE);
+        let s = s.ok_or_else(|| bad("the values shown are missing".into()))?;
+        trustcheck::strict::from_slice(s.as_bytes())
+            .map_err(|e| bad(format!("the values shown: {e}")))
+    }
+
+    /// Whether the controller holds exactly these values.
+    pub fn is(&self, l: &ListFile) -> bool {
+        self.url == l.url
+            && self.registries == l.registries
+            && self.module_prefix == l.module_prefix
+            && self.module_keys == l.module_keys
+            && self.root_sha256 == l.root_sha256
+    }
+}
+
 impl Ctl {
     /// The directory of a list of one's own.
     /// The name must have the form of a short name (exit 2 otherwise): it is joined onto a
@@ -234,8 +265,13 @@ impl Ctl {
 
     /// After `cert-confirm` at the proxy: the list is trusted, its state is handed to the
     /// proxy, and `trusted-keys` for the kernel is written anew (it takes effect with the
-    /// next restart of the kernel).
-    pub fn cert_confirmed(&mut self, name: &str) -> Result<Vec<String>, Stop> {
+    /// next restart of the kernel). `None`: `ctl/` holds other values than were shown, and
+    /// nothing was changed.
+    pub fn cert_confirmed(
+        &mut self,
+        name: &str,
+        shown: Option<&str>,
+    ) -> Result<Option<Vec<String>>, Stop> {
         // Only what the proxy trusts counts as confirmed (a call that skipped the admin
         // socket changes nothing).
         if !self.proxy_trusts(name)? {
@@ -247,6 +283,9 @@ impl Ctl {
         }
         let dir = self.list_dir(name)?;
         let (mut list, root) = self.own_list(name)?;
+        if !Shown::parse(shown)?.is(&list) {
+            return Ok(None);
+        }
         if list.pending {
             list.pending = false;
             list.confirmed = Some(files::format_time(self.cfg.now()));
@@ -255,7 +294,7 @@ impl Ctl {
         }
         let reports = self.refresh_own(&list, &root)?;
         self.write_trusted_keys()?;
-        Ok(reports)
+        Ok(Some(reports))
     }
 
     /// Fetches a confirmed list of one's own and hands it to the proxy; returns the notices
