@@ -94,7 +94,7 @@ pub fn controld() -> ! {
     sys::set_umask(0o077);
     sys::ignore_signals(IGNORED_SIGNALS);
     if let Err(e) = started_by_pid1().and_then(|_| drop_privileges(&Identity::controller())) {
-        eprintln!("controller: stopped: {e}");
+        controld::out::log(&format!("stopped: {e}"));
         std::process::exit(crate::exit::STOPPED)
     }
     // The controller installs its handler for SIGTERM first, then waits for the proxy socket.
@@ -108,7 +108,9 @@ pub fn proxyd(settings: &str) -> ! {
     if let Err(e) = started_by_pid1().and_then(|_| drop_privileges(&Identity::proxy())) {
         eprintln!(
             "proxy: {}",
-            serde_json::json!({"event": "stopped", "detail": e})
+            policy::text::visible_line(
+                &serde_json::json!({"event": "stopped", "detail": e}).to_string()
+            )
         );
         std::process::exit(crate::exit::STOPPED);
     }

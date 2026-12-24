@@ -35,6 +35,7 @@ pub mod role;
 pub mod spec;
 pub mod state;
 pub mod template;
+pub mod text;
 pub mod trust;
 
 /// `CAP_SETGID` and `CAP_SETUID`: the only capabilities the container of i3cm-start keeps

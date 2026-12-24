@@ -347,7 +347,7 @@ impl Ctl {
                 match self.abandon_backup() {
                     Ok(Some(c @ Cleanup::Left(..))) => self.report_cleanup(&c),
                     Ok(_) => {}
-                    Err(e2) => eprintln!("controller: backup cleanup: {}", e2.detail()),
+                    Err(e2) => crate::out::log(&format!("backup cleanup: {}", e2.detail())),
                 }
                 // A backup that fails on an error ends with 1; its volume is deleted at once.
                 // A name the proxy refuses as existing changes nothing (exit 5).

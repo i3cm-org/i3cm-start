@@ -51,7 +51,7 @@ pub trait Host {
     }
     /// A line for the person while the command waits (stderr).
     fn progress(&self, line: &str) {
-        eprintln!("i3cm-start: {line}");
+        eprintln!("i3cm-start: {}", policy::text::visible_line(line));
     }
 }
 

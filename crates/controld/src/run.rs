@@ -1116,7 +1116,7 @@ impl Ctl {
                         );
                     }
                 }
-                Err(e) => eprintln!("controller: GET /i3cm/self: {}", e.detail()),
+                Err(e) => crate::out::log(&format!("GET /i3cm/self: {}", e.detail())),
             }
         }
         // The connection to the control network, as soon as it exists (a replaced container
@@ -1455,7 +1455,7 @@ impl Ctl {
             match self.proxy.own_image() {
                 Ok(v) => v,
                 Err(e) if e.code() == "self.not_self" => {
-                    eprintln!("controller: GET /i3cm/self: {}", e.detail());
+                    crate::out::log(&format!("GET /i3cm/self: {}", e.detail()));
                     serde_json::json!({ "listed": "unverifiable" })
                 }
                 Err(e) => return Err(e),

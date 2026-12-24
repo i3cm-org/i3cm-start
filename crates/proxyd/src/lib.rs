@@ -701,6 +701,8 @@ impl Proxy {
     }
 
     fn write_line(&self, line: &str) {
+        // JSON leaves DEL, C1 and the direction marks as they are.
+        let line = policy::text::visible_line(line);
         let ok = match self.cfg.log.lock() {
             Ok(mut w) => writeln!(w, "proxy: {line}").and_then(|_| w.flush()).is_ok(),
             Err(_) => false,
@@ -1277,6 +1279,39 @@ mod tests {
             log: Arc::new(Mutex::new(Box::new(std::io::sink()))),
         };
         (Proxy::open(cfg).unwrap(), dir)
+    }
+
+    /// A line of the log carries no character that moves the cursor; the value stays the same.
+    #[test]
+    fn a_log_line_moves_no_cursor() {
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (proxy, dir) = bare_proxy("logline");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        *proxy.cfg.log.lock().unwrap() = Box::new(Sink(seen.clone()));
+        let detail = "a\u{1b}[2K\u{9b}1G\u{7f}\u{202e}b\nc";
+        proxy.log_event("x.y", detail);
+        proxy.log_admin("a\nproxy: b\u{9b}");
+        let text = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        for l in &lines {
+            assert!(
+                !l.contains(|c: char| c.is_control() || c == '\u{202e}'),
+                "{l:?}"
+            );
+        }
+        let v: Value = serde_json::from_str(lines[0].strip_prefix("proxy: ").unwrap()).unwrap();
+        assert_eq!(v["detail"], detail);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The gate without a window: a thread ends in a panic while it holds the write side.

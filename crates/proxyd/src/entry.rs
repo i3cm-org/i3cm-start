@@ -34,7 +34,9 @@ pub fn exit_code_for(msg: &str) -> i32 {
 fn fail(msg: &str) -> ! {
     eprintln!(
         "proxy: {}",
-        serde_json::json!({"event": "stopped", "detail": msg})
+        policy::text::visible_line(
+            &serde_json::json!({"event": "stopped", "detail": msg}).to_string()
+        )
     );
     std::process::exit(exit_code_for(msg))
 }

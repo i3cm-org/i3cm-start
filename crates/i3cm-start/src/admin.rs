@@ -332,7 +332,7 @@ impl Host for ExecHost {
     }
 
     fn progress(&self, line: &str) {
-        eprintln!("i3cm-start: {}", crate::output::visible(line));
+        eprintln!("i3cm-start: {}", policy::text::visible_line(line));
     }
 
     fn ask(&self, text: &str) -> Option<String> {

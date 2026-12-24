@@ -38,12 +38,12 @@ use stop::Stop;
 pub fn report(out: &out::Out, e: &Stop) -> bool {
     match e {
         Stop::Halt { code, detail, next } => {
-            eprintln!("controller: {code}: {detail}");
+            out::log(&format!("{code}: {detail}"));
             out.emit(Event::Halted, code, next);
             true
         }
         Stop::Waiting { code, detail, next } => {
-            eprintln!("controller: {code}: {detail}");
+            out::log(&format!("{code}: {detail}"));
             out.emit(Event::Waiting, code, next);
             false
         }

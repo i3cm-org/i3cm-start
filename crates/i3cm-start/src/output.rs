@@ -1,31 +1,17 @@
 //! Answers of commands: text for people on stdout, errors on stderr, or one JSON object
 //! with `--json` (`ok`, `code`, `error` with `id` and `next`, `data`).
 
+use policy::text::visible_line;
 use serde_json::{json, Value};
+
+pub use policy::text::visible;
 
 /// The version of this program.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The text as a terminal may show it: a character that moves the cursor, changes the display
-/// or the direction of the text is written as `\\u` and its number (in JSON the same
-/// character). Lines stay lines. Values from a list or a runtime may carry such characters.
-pub fn visible(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        let hidden = (c.is_control() && c != '\n')
-            || matches!(c, '\u{61c}' | '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if hidden {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// The line of a failed command for people: one line, whatever the parts carry.
 pub fn error_line(id: &str, detail: &str, next: &str) -> String {
-    visible(&format!("i3cm-start: {detail} ({id}); next: {next}")).replace('\n', "\\u000a")
+    visible_line(&format!("i3cm-start: {detail} ({id}); next: {next}"))
 }
 
 /// The JSON object of a failed command.
@@ -94,11 +80,6 @@ mod tests {
     #[test]
     fn nothing_moves_the_cursor() {
         let t = "a\u{1b}[2K\rb\u{9b}1G\u{7f}\u{202e}\u{61c}\u{2028}c\nd \u{fc}";
-        let v = visible(t);
-        assert_eq!(
-            v,
-            "a\\u001b[2K\\u000db\\u009b1G\\u007f\\u202e\\u061c\\u2028c\nd \u{fc}"
-        );
         // One line for an error; the same value back from JSON.
         let l = error_line("x.y", t, "n\ni3cm-start: ready");
         assert!(!l.contains(char::is_control), "{l}");

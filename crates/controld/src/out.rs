@@ -34,14 +34,24 @@ impl Event {
     }
 }
 
+/// A line of the controller on stderr: what went wrong in detail. The detail may carry text of
+/// the runtime, a list or the kernel.
+pub fn log(text: &str) {
+    eprintln!("{}", log_line(text));
+}
+
+fn log_line(text: &str) -> String {
+    policy::text::visible_line(&format!("controller: {text}"))
+}
+
 /// Makes one line: the rest is kept on one line and printable.
 pub fn line(event: Event, code: &str, rest: &str) -> String {
     let clean = |s: &str| -> String {
-        s.chars()
+        let s: String = s
+            .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .trim()
-            .to_string()
+            .collect();
+        policy::text::visible(s.trim())
     };
     let code = clean(code).replace(' ', "_");
     let rest = clean(rest);
@@ -116,6 +126,19 @@ impl Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_line_moves_the_cursor() {
+        let l = log_line("x.y: a\u{1b}[2K\ni3cm-start: ready \u{202e}b");
+        assert_eq!(
+            l,
+            "controller: x.y: a\\u001b[2K\\u000ai3cm-start: ready \\u202eb"
+        );
+        assert_eq!(
+            line(Event::Notice, "x.y", "a\u{1b}[2K\u{202e}b"),
+            "i3cm-start: notice x.y a [2K\\u202eb"
+        );
+    }
 
     #[test]
     fn fixed_format() {
