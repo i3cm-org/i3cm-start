@@ -557,6 +557,113 @@ fn docker_rootless_starts_with_one_notice() {
 }
 
 #[test]
+fn commands_in_a_container_that_waits_for_another_runtime() {
+    use std::time::{Duration, Instant};
+    let f = Fakes::new("wait-root");
+    let mut cfg = f.config();
+    cfg.times.retry = Duration::from_millis(50);
+    let sock = cfg.paths.ctl_socket();
+    f.w().info = json!({"SecurityOptions": ["name=seccomp,profile=default"]});
+    std::thread::spawn(move || {
+        let _ = controld::drive(&cfg);
+    });
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}: {:#?}", f.lines());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // As the exec side calls.
+    let call = |name: &str, json: bool| {
+        let mut req = CommandRequest {
+            command: name.into(),
+            ..Default::default()
+        };
+        if json {
+            req.options.insert("--json".into(), vec!["".into()]);
+        }
+        controld::ctlsock::call(&sock, &req, Duration::from_secs(10)).unwrap()
+    };
+    until("the wait", &|| {
+        f.lines()
+            .iter()
+            .any(|l| l.starts_with("i3cm-start: waiting runtime.root_socket"))
+    });
+    let way_back = policy::host::ROOT_SOCKET_WAY_BACK;
+    for json in [false, true] {
+        let a = call("check", json);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (3, Some("check.missing")),
+            "{a:?}"
+        );
+        let items: Vec<_> = a.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["id"] == "runtime.root_socket")
+            .cloned()
+            .collect();
+        assert_eq!(items.len(), 1, "{a:?}");
+        assert_eq!(items[0]["state"], "missing");
+        assert!(items[0]["next"].as_str().unwrap().ends_with(way_back));
+        assert!(a.text.contains(way_back), "{}", a.text);
+        let b = call("status", json);
+        let c = call("stop-all", json);
+        for x in [&b, &c] {
+            assert_eq!(
+                (x.code, x.id.as_deref()),
+                (3, Some("runtime.root_socket")),
+                "{x:?}"
+            );
+            assert!(x.next.ends_with(way_back), "{x:?}");
+        }
+        assert!(b.data.get("stage").is_some(), "{b:?}");
+        assert_eq!(b.data["waiting"]["next"], json!(c.next));
+        for x in [&a, &b, &c] {
+            let t = format!("{x:?}");
+            assert!(!t.contains("start.in_stage"), "{t}");
+            assert!(!t.contains("i3cm-start: ready"), "{t}");
+        }
+    }
+    // While a further run is held in the middle of S0 the wait still holds.
+    let held = ("GET".to_string(), "/v1.44/info".to_string());
+    f.w().hold.insert(held.clone());
+    until("a held run", &|| f.w().held > 0);
+    let a = call("stop-all", false);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("runtime.root_socket")),
+        "{a:?}"
+    );
+    // The cause is gone; the run is held in a later stage: the start runs and does not wait.
+    let later = ("POST".to_string(), "/v1.44/volumes/create".to_string());
+    {
+        let mut w = f.w();
+        w.info = json!({"SecurityOptions": ["name=seccomp,profile=default", "name=rootless"]});
+        w.held = 0;
+        w.hold.insert(later);
+        w.hold.remove(&held);
+    }
+    until("a run held after S0", &|| f.w().held > 0);
+    let a = call("status", false);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (10, Some("start.in_stage")),
+        "{a:?}"
+    );
+    assert_eq!(call("stop-all", false).code, 5);
+    f.w().hold.clear();
+    until("ready", &|| {
+        f.lines().iter().any(|l| l.starts_with("i3cm-start: ready"))
+    });
+    until("status 0", &|| call("status", false).code == 0);
+    let a = call("stop-all", false);
+    assert_ne!(a.id.as_deref(), Some("runtime.root_socket"), "{a:?}");
+}
+
+#[test]
 fn check_names_the_class_of_the_runtime() {
     let f = Fakes::new("check-root");
     let mut c = Ctl::new(f.config());

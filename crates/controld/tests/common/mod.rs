@@ -361,6 +361,11 @@ pub struct World {
     pub kernel_log: Option<PathBuf>,
     /// The kernel takes requests and never answers.
     pub kernel_silent: bool,
+    /// Requests of the controller whose method and path stand here get no answer until the
+    /// entry is gone (a run held at a chosen call).
+    pub hold: BTreeSet<(String, String)>,
+    /// How many requests were held.
+    pub held: u32,
     next: u32,
 }
 
@@ -1302,6 +1307,21 @@ fn serve_proxy(world: Shared, sock: &Path) {
             std::thread::spawn(move || {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let Some(req) = read_req(&mut r) else { return };
+                let path = req.target.split('?').next().unwrap_or("").to_string();
+                let key = (req.method.clone(), path);
+                let mut counted = false;
+                loop {
+                    let mut w = world.lock().unwrap();
+                    if !w.hold.contains(&key) {
+                        break;
+                    }
+                    if !counted {
+                        w.held += 1;
+                        counted = true;
+                    }
+                    drop(w);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let (status, body) = {
                     let mut w = world.lock().unwrap();
                     proxy_answer(&mut w, &req)
@@ -1417,6 +1437,8 @@ impl Fakes {
             lists_hang: None,
             kernel_log: None,
             kernel_silent: false,
+            hold: BTreeSet::new(),
+            held: 0,
             next: 0,
         }));
         let proxyd = if real {

@@ -1,10 +1,10 @@
 {
-  "source": "reconstructed: Docker Engine, the documented start command",
+  "source": "captured: Docker 26.1.5 with a daemon as root, Debian 13, the documented start command; inspect of the own container (HostConfig, these fields only); container: CapBnd and NoNewPrivs of PID 1, read on the host from /proc/<pid>/status, not from the hand-over of PID 1",
   "inspect": {
     "HostConfig": {
       "CapAdd": [
-        "SETGID",
-        "SETUID"
+        "SETUID",
+        "SETGID"
       ],
       "CapDrop": [
         "ALL"
@@ -21,7 +21,7 @@
     }
   },
   "container": {
-    "noNewPrivs": true,
-    "capBnd": "00000000000000c0"
+    "capBnd": "00000000000000c0",
+    "noNewPrivs": true
   }
 }

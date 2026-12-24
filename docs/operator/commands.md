@@ -22,8 +22,8 @@ with exit 2 `terminal.missing`.
 
 | Command | What it does |
 |---|---|
-| `status [--resources] [--json]` | profile, stage, runtime, chosen and running release, trusted lists with expiry, base set, open operation, messages, paths of files with secrets (only the paths). `--resources`: every container, network and volume of the instance. During the start: exit 10 with the full output. With a named case open: exit 4 in text form, 0 with `--json` |
-| `check [--json]` | the prerequisites of the host and the runtime, each `ok`, `notice`, missing (with the next step) or open; exit 3 if something is missing. The item `runtime.rootless` is `ok` for Podman rootless; `notice` with code `runtime.no_signature_check` for Docker rootless; `notice` with code `runtime.root_in_vm` for Docker Desktop and for Podman in rootful mode inside a `podman machine` (Docker Desktop adds an item `runtime.no_signature_check`); a runtime with root on the computer is the missing item `runtime.root_socket`, whose next step ends, in the text and in `--json`, with the way back: remove this container on the runtime it runs on before you change the runtime, then run the start command again with the new socket. A notice does not change the exit |
+| `status [--resources] [--json]` | profile, stage, runtime, chosen and running release, trusted lists with expiry, base set, open operation, messages, paths of files with secrets (only the paths). `--resources`: every container, network and volume of the instance. During the start: exit 10 with the full output; while the start waits, exit 3 with the code of the wait, the full output and a line `waiting` with the reason and the next step (`waiting` in the data). With a named case open: exit 4 in text form, 0 with `--json` |
+| `check [--json]` | the prerequisites of the host and the runtime, each `ok`, `notice`, missing (with the next step) or open; exit 3 if something is missing. The item `runtime.rootless` is `ok` for Podman rootless; `notice` with code `runtime.no_signature_check` for Docker rootless; `notice` with code `runtime.root_in_vm` for Docker Desktop and for Podman in rootful mode inside a `podman machine` (Docker Desktop adds an item `runtime.no_signature_check`); a runtime with root on the computer is the missing item `runtime.root_socket`, whose next step ends, in the text and in `--json`, with the way back: remove this container on the runtime it runs on before you change the runtime, then run the start command again with the new socket. A notice does not change the exit. `check` also runs before `ready`; while the start waits, the code it waits with is listed as a missing item |
 | `catalog [--json]` | what the verified list of i3cm-org offers (lists of your own are not shown in this build): per module its name, version, short text and whether it is part of the release; with `--json` also the `imageBytes` field of the images, as it stands. Only the `summary` and `imageBytes` fields of the list are read; nothing is fetched |
 | A `list-certs [--json]` | the lists the proxy trusts or has noted, each `trusted`, `pending`, `trusted by the proxy, unknown to the controller` or `known to the controller only` |
 | `version [--json]`, `help [<command>]` | always work, also while a case is open |
@@ -106,9 +106,9 @@ taken in this process, `repair` ends with exit 3 (`start.no_release` or `image.n
 | 0 | done, or nothing to do |
 | 1 | error without a class of its own (also `command.not_implemented`) |
 | 2 | wrong call: command, switch, form of a value; a command that needs a terminal without one |
-| 3 | a prerequisite is missing; nothing was changed (also `reset.containers_present`, and for `check` and `reset-state` `proxy.unavailable` and `runtime.root_socket`; in the controller's own run these two are `waiting` lines, not an exit) |
+| 3 | a prerequisite is missing; nothing was changed (also `reset.containers_present` and `proxy.unavailable`). While the start waits with a code: `status` and the commands that are refused, with that code (not `version`, `help`, `reset-state`, `trust-reset`; `check` runs and lists the code as missing). One exception to "nothing was changed": `confirm-cert` may already have confirmed the list at the proxy |
 | 4 | halted: a named case is open and a person has to decide ([halts.md](halts.md)) |
-| 5 | busy: another operation runs, the start is not ready yet, or a reset is under way |
+| 5 | busy: another operation runs, the start still runs and does not wait, or a reset is under way |
 | 6 | the kernel is not reachable for the moment |
 | 7 | the list, a signature, a digest or a checksum was refused; also `admin.mismatch` |
 | 8 | `--confirm` is missing, or what you typed at the terminal does not match |
@@ -121,8 +121,12 @@ The first rule that applies decides:
    waiting, otherwise 1 `ctl.unavailable`).
 2. A named case is open: 4 for every command except `status --json`, `help`, `version` and the
    commands the case names as its way out.
-3. The start is still running: `status` gives 10, other commands 5 `start.in_stage`.
-4. A multi-step operation is open: `status` gives 10, the same command continues it, and other
+3. The proxy gives no answer: 3 `proxy.unavailable`.
+4. The start waits with a code: `check` runs, `status` and the other commands give 3 with the
+   code of the wait and its next step. This holds until the stage that waited has passed.
+5. The start is still running: `check` runs, `status` gives 10, other commands 5
+   `start.in_stage`.
+6. A multi-step operation is open: `status` gives 10, the same command continues it, and other
    changing commands give 5 `ctl.busy`. An open kernel restart is continued only by `dev-install`, `repair --confirm`
    and `start-all`.
 

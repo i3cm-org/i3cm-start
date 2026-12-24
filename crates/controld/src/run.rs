@@ -18,6 +18,7 @@ use crate::stop::Stop;
 use policy::archive::{build_archive, ArchiveTarget};
 use policy::template::FreeValues;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use trustcheck::files::{parse_target_file, ReleaseTarget, TargetFile};
 use tuf::lists::OrgNames;
@@ -63,6 +64,18 @@ pub const PROXY_DEADLINE: Duration = Duration::from_secs(10);
 /// - S10 Invitation: the invitation link, then "ready" at the proxy.
 pub const STAGES: [&str; 10] = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S9", "S10"];
 
+/// What the start waits with, and the number of the stage that waited (0 outside a stage).
+/// The controller and its command handler share it: the commands read it without the
+/// operation lock, which a running pass holds.
+pub type WaitState = Arc<Mutex<Option<(u32, Stop)>>>;
+
+/// Whether the commands name this stop as the wait of the start. Not `proxy.unavailable`
+/// (an answer of its own) and not `reset.finishing` (the controller rests with it).
+pub fn is_wait(e: &Stop) -> bool {
+    matches!(e, Stop::Waiting { code, .. }
+        if !matches!(*code, "proxy.unavailable" | "reset.finishing"))
+}
+
 /// The controller during one run.
 pub struct Ctl {
     /// Configuration.
@@ -71,6 +84,9 @@ pub struct Ctl {
     pub proxy: Proxy,
     /// The code the last run waits with (a missing prerequisite), until a run passes again.
     pub waiting: Option<&'static str>,
+    /// The wait the commands name, from the end of the stage that waited until the same
+    /// stage ends `ok` in a later run.
+    pub wait_state: WaitState,
     lock: Option<Lock>,
     /// `start.yaml`, once read or written.
     pub yaml: Option<StartYaml>,
@@ -282,6 +298,7 @@ impl Ctl {
             release_reported: None,
             release_newer: None,
             waiting: None,
+            wait_state: Default::default(),
             list_fetched: None,
             proxy_ready: false,
             proxy_answered: false,
@@ -527,6 +544,11 @@ impl Ctl {
         let started = now_text(&self.cfg);
         match f(self) {
             Ok(()) => {
+                let mut w = self.wait_state.lock().unwrap_or_else(|p| p.into_inner());
+                if w.as_ref().is_some_and(|(stage, _)| *stage == n) {
+                    *w = None;
+                }
+                drop(w);
                 // A stage that became `ok` inside (S0 catches stage.json up) keeps its entry.
                 if !was_done && !self.log.done(&id) {
                     self.log.begin(&id, &started);
@@ -538,6 +560,10 @@ impl Ctl {
             Err(e) => {
                 if let Stop::Waiting { code, .. } = &e {
                     self.waiting = Some(code);
+                }
+                if is_wait(&e) {
+                    *self.wait_state.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((n, e.clone()));
                 }
                 let result = match e {
                     Stop::Halt { .. } => "halted",

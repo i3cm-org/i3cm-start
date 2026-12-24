@@ -211,6 +211,8 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
                 proxy_wait = (proxy_wait * 2).min(times.proxy_retry_max);
             }
             Err(e) => {
+                // What the commands say stands before the line is written.
+                shared.note_end_of_run(&e);
                 // The new controller after a set-aside state waits for the end of the reset
                 // without passes; the check every 5 s ends it.
                 if report(&out, &e) || e.code() == "reset.finishing" {
@@ -220,7 +222,9 @@ pub fn drive(cfg: &Config) -> Result<commands::Shared, i32> {
             }
         }
     }
+    // First ready, then no wait: the commands look at `ready` first.
     ready.store(true, Ordering::SeqCst);
+    shared.clear_wait();
     loop {
         std::thread::sleep(times.reconcile);
         shared.flush_actions();

@@ -2,8 +2,11 @@
 //!
 //! The order of the checks for every command: a named case (the controller rests after a
 //! halt) answers exit 4 with its code, except `status --json` (0, the case is in the
-//! data); while the start runs, `status` answers 10 with its full output and every other
-//! command 5 (`start.in_stage`); while a multi-step operation runs, `status` answers 10,
+//! data); without an answer of the proxy every command answers 3 (`proxy.unavailable`);
+//! while the start waits with a code, `status` (with its full output) and every other
+//! command answer 3 with that code; while the start runs and does not wait, `status`
+//! answers 10 with its full output and every other command 5 (`start.in_stage`); `check`
+//! runs in both cases and lists the code of the wait as missing; while a multi-step operation runs, `status` answers 10,
 //! the same command continues it and other changing commands answer 5. Reading commands
 //! (`status`, `check`, `catalog`, `list-certs`) read the state files and ask the proxy.
 //! Changing commands (`stop-all`, `start-all`, `invite`, `repair`) take the operation lock
@@ -71,7 +74,7 @@ pub const ADMIN: [&str; 8] = [
 /// process with 0 and PID 1 starts it anew.
 pub static RESTART_ASKED: AtomicBool = AtomicBool::new(false);
 
-/// Exit code of a busy controller (also while the start runs).
+/// Exit code of a busy controller (also while the start runs and does not wait).
 pub const EXIT_BUSY: i32 = 5;
 /// Exit code while the start is still running.
 pub const EXIT_IN_STAGE: i32 = 10;
@@ -108,6 +111,8 @@ pub struct Shared {
     pub reset_watch: Arc<Mutex<Option<ResetSituation>>>,
     /// The proxy gave no answer with `ready` at the begin of the last run.
     pub proxy_down: Arc<AtomicBool>,
+    /// What the start waits with; the controller sets it (`Ctl::wait_state`).
+    pub wait_state: crate::run::WaitState,
 }
 
 /// The proxy's reset id and whether a directory set aside under it exists.
@@ -138,8 +143,14 @@ fn data_err(e: Stop) -> Answer {
 impl Shared {
     /// What the handler shares with a controller that has not reached "ready" yet.
     pub fn new(cfg: Config, ctl: Arc<Mutex<Ctl>>, ready: Arc<AtomicBool>) -> Shared {
+        let wait_state = ctl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .wait_state
+            .clone();
         Shared {
             cfg,
+            wait_state,
             ctl,
             ready,
             halted: Arc::new(Mutex::new(None)),
@@ -160,6 +171,33 @@ impl Shared {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// What the start waits with, read once.
+    fn wait(&self) -> Option<Stop> {
+        self.wait_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(_, e)| e.clone())
+    }
+
+    /// The start waits no longer.
+    pub fn clear_wait(&self) {
+        *self.wait_state.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// After a run that did not reach "ready", before its line is written: a wait outside a
+    /// stage is noted here (a stage notes its own), a failure ends the wait.
+    pub fn note_end_of_run(&self, e: &Stop) {
+        if matches!(e, Stop::Failed { .. }) {
+            self.clear_wait();
+        } else if crate::run::is_wait(e) {
+            let mut w = self.wait_state.lock().unwrap_or_else(|p| p.into_inner());
+            if w.as_ref().map(|(_, noted)| noted) != Some(e) {
+                *w = Some((0, e.clone()));
+            }
+        }
     }
 
     /// Handles one command. Every answer to an internal step names this process (`run`).
@@ -434,8 +472,39 @@ impl Shared {
                 ),
             );
         }
-        // 3. The start still runs.
         if !self.ready.load(Ordering::SeqCst) {
+            let wait = self.wait();
+            // `check` only reads and takes no lock: it runs before "ready", too.
+            if name == "check" {
+                return self.check(wait.as_ref()).unwrap_or_else(data_err);
+            }
+            // 3. The start waits with a code.
+            if let Some(w) = wait {
+                if status {
+                    let mut a = self.status(&req).unwrap_or_else(data_err);
+                    a.data["waiting"] =
+                        json!({"code": w.code(), "detail": w.detail(), "next": w.next()});
+                    a.text.push_str(&format!(
+                        "{:<12} {}: {}; next: {}\n",
+                        "waiting",
+                        w.code(),
+                        w.detail(),
+                        w.next()
+                    ));
+                    if a.code == 0 {
+                        a.code = EXIT_PREREQUISITE;
+                        a.id = Some(w.code().into());
+                        a.detail = w.detail().into();
+                        a.next = w.next().into();
+                    }
+                    return a;
+                }
+                return self.refused(
+                    &req,
+                    Answer::fail(EXIT_PREREQUISITE, w.code(), w.detail(), w.next()),
+                );
+            }
+            // 4. The start still runs.
             let (detail, next) = (
                 "the start of the instance is still running",
                 "wait for `i3cm-start: ready` in the log, then try again",
@@ -455,7 +524,7 @@ impl Shared {
                 Answer::fail(EXIT_BUSY, "start.in_stage", detail, next),
             );
         }
-        // 3. A multi-step operation.
+        // 5. A multi-step operation.
         let op = Operation::read(&self.cfg.paths.ctl_file("op.json"));
         let op = match op {
             Ok(op) => op,
@@ -494,7 +563,7 @@ impl Shared {
         }
         let r = match name {
             "status" => self.status(&req),
-            "check" => self.check(),
+            "check" => self.check(None),
             "catalog" => self.catalog(),
             "list-certs" => self.list_certs(),
             "stop-all" => self.changing(&req, |c, _| stop_all(c)),
@@ -728,7 +797,8 @@ impl Shared {
         Ok(Answer::ok(text, data))
     }
 
-    fn check(&self) -> Result<Answer, Stop> {
+    /// The prerequisites; `wait` is what the start waits with, if it is not ready.
+    fn check(&self, wait: Option<&Stop>) -> Result<Answer, Stop> {
         let proxy = self.proxy();
         let mut items = Vec::new();
         let mut missing = false;
@@ -832,6 +902,17 @@ impl Shared {
             "host.free_space",
         ] {
             items.push(json!({"id": id, "state": "open", "next": "not checked by this build"}));
+        }
+        // What the start waits with, unless an item above names it as missing already.
+        if let Some(w) = wait {
+            missing = true;
+            if !items
+                .iter()
+                .any(|i| i["id"] == w.code() && i["state"] == "missing")
+            {
+                items.push(json!({"id": w.code(), "state": "missing",
+                    "detail": w.detail(), "next": w.next()}));
+            }
         }
         let text: String = items
             .iter()

@@ -6,6 +6,7 @@ use common::*;
 use controld::commands::Shared;
 use controld::ctlsock::{Answer, CommandRequest};
 use controld::run::Ctl;
+use controld::stop::Stop;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -316,18 +317,12 @@ fn a_failed_repair_is_continued_by_the_same_command_and_by_a_restart() {
 fn exit_codes_while_the_start_runs_and_unknown_ones_are_not_implemented() {
     let f = Fakes::new("cmd-stage");
     let s = shared(&f, false);
-    // While the start runs: status 10 with its output, every other command 5.
+    // While the start runs and does not wait: status 10 with its output, every other
+    // command 5; `check` runs.
     let a = run(&s, "status", &[], &[("--json", "")]);
     assert_eq!((a.code, a.id.as_deref()), (10, Some("start.in_stage")));
     assert!(a.data.get("stage").is_some(), "{a:?}");
-    for c in [
-        "stop-all",
-        "repair",
-        "check",
-        "catalog",
-        "list-certs",
-        "invite",
-    ] {
+    for c in ["stop-all", "repair", "catalog", "list-certs", "invite"] {
         let a = run(&s, c, &[], &[]);
         assert_eq!(
             (a.code, a.id.as_deref()),
@@ -335,6 +330,9 @@ fn exit_codes_while_the_start_runs_and_unknown_ones_are_not_implemented() {
             "{c}"
         );
     }
+    let a = run(&s, "check", &[], &[]);
+    assert_ne!(a.id.as_deref(), Some("start.in_stage"), "{a:?}");
+    assert!(a.data["items"].is_array(), "{a:?}");
     // After ready, while another holder has the operation lock.
     s.ready.store(true, Ordering::SeqCst);
     let guard = s.ctl.lock().unwrap();
@@ -355,6 +353,160 @@ fn exit_codes_while_the_start_runs_and_unknown_ones_are_not_implemented() {
         (a.code, a.id.as_deref()),
         (1, Some("command.not_implemented"))
     );
+}
+
+fn image_wait() -> Stop {
+    Stop::waiting("image.not_available", "no image", "load the image")
+}
+
+#[test]
+fn while_the_start_waits_commands_name_the_wait_and_check_runs() {
+    let f = Fakes::new("cmd-wait");
+    let s = shared(&f, false);
+    let set = |e: Option<Stop>| *s.wait_state.lock().unwrap() = e.map(|e| (2, e));
+    set(Some(image_wait()));
+    // A pass holds the operation lock; no command waits for it.
+    let guard = s.ctl.lock().unwrap();
+    let a = run(&s, "check", &[], &[]);
+    assert_eq!(
+        (a.code, a.id.as_deref()),
+        (3, Some("check.missing")),
+        "{a:?}"
+    );
+    let items = a.data["items"].as_array().unwrap();
+    let own: Vec<_> = items
+        .iter()
+        .filter(|i| i["id"] == "image.not_available")
+        .collect();
+    assert_eq!(own.len(), 1, "{a:?}");
+    assert_eq!(own[0]["state"], "missing");
+    assert_eq!(own[0]["detail"], "no image");
+    assert_eq!(own[0]["next"], "load the image");
+    for c in ["catalog", "list-certs", "repair", "invite", "stop-all"] {
+        let a = run(&s, c, &[], &[]);
+        assert_eq!(
+            (a.code, a.id.as_deref(), a.detail.as_str(), a.next.as_str()),
+            (3, Some("image.not_available"), "no image", "load the image"),
+            "{c}"
+        );
+    }
+    for o in [vec![], vec![("--json", "")]] {
+        let a = run(&s, "status", &[], &o);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (3, Some("image.not_available")),
+            "{a:?}"
+        );
+        assert!(a.data.get("stage").is_some(), "{a:?}");
+        assert_eq!(
+            a.data["waiting"],
+            serde_json::json!({"code": "image.not_available", "detail": "no image",
+                "next": "load the image"})
+        );
+        assert!(
+            a.text
+                .contains("image.not_available: no image; next: load the image"),
+            "{}",
+            a.text
+        );
+    }
+    drop(guard);
+    // Without an answer of the proxy that comes first.
+    s.proxy_down.store(true, Ordering::SeqCst);
+    for c in ["status", "check", "stop-all"] {
+        let a = run(&s, c, &[], &[]);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (3, Some("proxy.unavailable")),
+            "{c}"
+        );
+    }
+    s.proxy_down.store(false, Ordering::SeqCst);
+    // A named case comes before both.
+    *s.halted.lock().unwrap() = Some(Stop::halt("state.partial_data", "d", "n"));
+    for c in ["status", "check", "stop-all"] {
+        let a = run(&s, c, &[], &[]);
+        assert_eq!(
+            (a.code, a.id.as_deref()),
+            (4, Some("state.partial_data")),
+            "{c}"
+        );
+    }
+    // The controller rests with reset.finishing: the branch of a halt, `check` does not run.
+    *s.halted.lock().unwrap() = Some(Stop::waiting("reset.finishing", "d", "n"));
+    let a = run(&s, "check", &[], &[]);
+    assert_eq!((a.code, a.id.as_deref()), (3, Some("reset.finishing")));
+    assert!(a.data.get("items").is_none(), "{a:?}");
+    assert_eq!(run(&s, "status", &[], &[]).code, 4);
+    assert_eq!(run(&s, "status", &[], &[("--json", "")]).code, 0);
+    *s.halted.lock().unwrap() = None;
+    // After ready the wait counts no more.
+    s.ready.store(true, Ordering::SeqCst);
+    let a = run(&s, "check", &[], &[]);
+    assert!(
+        !a.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "image.not_available"),
+        "{a:?}"
+    );
+    assert_ne!(
+        run(&s, "status", &[], &[]).id.as_deref(),
+        Some("image.not_available")
+    );
+}
+
+#[test]
+fn a_wait_ends_with_its_own_stage_and_on_a_failure() {
+    let f = Fakes::new("cmd-wait-end");
+    let s = shared(&f, false);
+    let noted = || s.wait_state.lock().unwrap().clone();
+    // S2 waited; a run that ends in S0 or S1 leaves the wait, one that passes S2 ends it.
+    *s.wait_state.lock().unwrap() = Some((2, image_wait()));
+    let held = ("GET".to_string(), "/v1.44/info".to_string());
+    f.w().info = serde_json::json!({"SecurityOptions": ["name=seccomp,profile=default"]});
+    let e = s.ctl.lock().unwrap().run().unwrap_err();
+    assert_eq!(e.code(), "runtime.root_socket");
+    // Another stage waits now: its wait takes the place.
+    assert_eq!(
+        noted().map(|(n, e)| (n, e.code())),
+        Some((0, "runtime.root_socket"))
+    );
+    // S0 ends ok in the next run: the wait of S0 is over, though the run is not done.
+    f.w().info =
+        serde_json::json!({"SecurityOptions": ["name=seccomp,profile=default", "name=rootless"]});
+    f.w().hold.insert(held.clone());
+    std::thread::scope(|scope| {
+        let t = scope.spawn(|| s.ctl.lock().unwrap().run());
+        while f.w().held == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(noted().is_some(), "the wait ended before its stage");
+        f.w().hold.clear();
+        t.join().unwrap().unwrap();
+    });
+    assert_eq!(noted(), None);
+    // A wait of S2 stays while S0 and S1 end ok and S2 waits on, and a failure ends it.
+    let g = Fakes::new("cmd-wait-pull");
+    let s = shared(&g, false);
+    g.w().images.clear();
+    g.w().pull_fails = true;
+    for _ in 0..2 {
+        let e = s.ctl.lock().unwrap().run().unwrap_err();
+        let now = s.wait_state.lock().unwrap().clone();
+        assert_eq!(now, Some((2, e)), "{:#?}", g.lines());
+    }
+    s.note_end_of_run(&Stop::failed("kernel.unavailable", "x"));
+    assert_eq!(*s.wait_state.lock().unwrap(), None);
+    // Outside a stage: noted with 0; proxy.unavailable and reset.finishing are not.
+    s.note_end_of_run(&image_wait());
+    assert_eq!(*s.wait_state.lock().unwrap(), Some((0, image_wait())));
+    s.clear_wait();
+    for code in ["proxy.unavailable", "reset.finishing"] {
+        s.note_end_of_run(&Stop::waiting(code, "d", "n"));
+        assert_eq!(*s.wait_state.lock().unwrap(), None, "{code}");
+    }
 }
 
 #[test]
@@ -395,6 +547,13 @@ fn refusals_are_logged_once_an_hour_with_a_count() {
     assert_eq!(lines[1]["cmd"], "stop-all");
     assert_eq!(lines[1]["error"], "start.in_stage");
     assert_eq!(lines[1]["exit"], 5);
+    // Refused while the start waits: the code of the wait and exit 3.
+    *s.wait_state.lock().unwrap() = Some((2, image_wait()));
+    run(&s, "stop-all", &[], &[]);
+    let last = read().pop().unwrap();
+    assert_eq!(last["error"], "image.not_available");
+    assert_eq!(last["exit"], 3);
+    s.clear_wait();
     // Options keep their values, flags are true.
     run(
         &s,

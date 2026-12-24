@@ -105,8 +105,8 @@ If a container `i3cm-start` or a volume `i3cm-start-state` exists, first check w
 a start this runtime refused:
 
 - the last `waiting` line of `<rt> logs i3cm-start` is `i3cm-start: waiting
-  runtime.root_socket …` (while the start waits, `status` only ends with 10
-  `start.in_stage`; it does not name the reason), and
+  runtime.root_socket …` (while the start waits, `status` ends with 3
+  and names `runtime.root_socket`; the line in the log is the evidence), and
 - `<rt> ps -a --filter label=i3cm.instance --format '{{.Names}}'` and
   `<rt> volume ls --filter label=i3cm.instance --format '{{.Name}}'` both end with 0 and
   answer nothing.
@@ -230,7 +230,8 @@ take the next step only from this file or from `check`, and name it to the perso
 
 **Cross-check before you say "ready".** The lines are written by the container itself and
 prove nothing alone. Run `S status --json`: it must end with 0 and show `"ready": true` and
-no halt. `S status` ends with 10 while the start still runs. Only then tell the person that
+no halt. `S status` ends with 10 while the start still runs, and
+with 3 while it waits (then the `waiting` rows above apply). Only then tell the person that
 the instance is ready, with the address from `status`, not from the line.
 
 Then:
