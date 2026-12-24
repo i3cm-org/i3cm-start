@@ -76,9 +76,9 @@ Check on the machine where the instance will run. `<rt>` is `podman` or `docker`
 | Podman in rootful mode, and the variant says anything else (an older machine image, Podman in the person's own WSL distribution, or Podman on a Linux computer) | `i3cm-start` refuses it (`runtime.root_socket`). Ask the person before you change anything, and offer the way that fits: if this is a `podman machine`, `podman machine set --rootful=false` and a restart of the machine, or recreating the machine with a current image; if this is Podman in their own WSL distribution or on a Linux computer, Podman rootless under a normal user with that user's socket; or Docker Desktop. If a container `i3cm-start` already waits on this runtime, clear it first (below) |
 | Docker rootless (Linux; `docker info --format '{{.SecurityOptions}}'` names `rootless`) | use it, and tell the person the drawback below |
 | Docker Desktop (macOS, Windows, Linux; `docker info --format '{{.OperatingSystem}}'` says exactly `Docker Desktop`, and `docker info --format '{{.OSType}}'` says `linux`) | use it, and tell the person the two drawbacks below; not tested yet |
-| Docker Desktop in Windows containers mode (`docker info --format '{{.OSType}}'` says `windows`) | `i3cm-start` refuses it (`runtime.root_socket`): i3cm needs Linux containers. Ask the person to switch Docker Desktop to Linux containers, then check again |
-| Colima, Lima, Rancher Desktop, OrbStack | use it only if it runs without root (`docker info --format '{{.SecurityOptions}}'` names `rootless`); otherwise stop: "i3cm-start does not recognise this runtime with root. Use Docker Desktop or Podman (`podman machine`), then start this prompt again." |
-| Docker with a root daemon on a Linux computer | stop: "i3cm-start runs only on a runtime without root, or with root only inside the VM of Docker Desktop or of a podman machine. Install Podman rootless, or switch Docker to rootless mode, then start this prompt again." |
+| Docker Desktop in Windows containers mode (`docker info --format '{{.OSType}}'` says `windows`) | `i3cm-start` refuses it (`runtime.root_socket`): i3cm needs Linux containers. Ask the person to switch Docker Desktop to Linux containers, then check again. If a container `i3cm-start` already waits there, clear it first (below) |
+| Colima, Lima, Rancher Desktop, OrbStack | use it only if it runs without root (`docker info --format '{{.SecurityOptions}}'` names `rootless`); otherwise stop: "i3cm-start does not recognise this runtime with root. Use Docker Desktop or Podman (`podman machine`), then start this prompt again." If a container `i3cm-start` already waits on this runtime, clear it first (below) |
+| Docker with a root daemon on a Linux computer | stop: "i3cm-start runs only on a runtime without root, or with root only inside the VM of Docker Desktop or of a podman machine. Install Podman rootless, or switch Docker to rootless mode, then start this prompt again." If a container `i3cm-start` already waits on this runtime, clear it first (below) |
 | only Apple's `container` or the container tool built into WSL | stop: "This runtime is not supported yet. Install Podman Desktop (recommended) or Docker Desktop, then start this prompt again." |
 
 Drawback of every Docker: it cannot enforce image signatures, so the check rests on
@@ -115,7 +115,10 @@ Then no instance exists: the start stopped before it created anything, and it do
 by itself, because its socket was fixed when the container was created. The volume holds only
 the start arguments recorded at the first start and empty folders. Tell the person, and after
 their explicit yes remove both on this runtime, before anything about the runtime changes:
-`<rt> rm -f i3cm-start`, then `<rt> volume rm i3cm-start-state`. Then go on with the table
+`<rt> rm -f i3cm-start`, then `<rt> volume rm i3cm-start-state`. Call `<rt>` the way the
+container was started: Podman in rootful mode on Linux usually needs `sudo podman`, and
+without it Podman looks at the containers of the person's account and finds nothing. The same
+holds for the two queries above. Then go on with the table
 above (this runtime is refused) and begin this prompt again from step 1 with the runtime the
 person moves to.
 

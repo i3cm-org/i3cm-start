@@ -87,10 +87,24 @@ pub fn drop_privileges(want: &Identity) -> Result<(), String> {
 
 pub use controld::wait_for_socket;
 
+/// A panic writes one line to stderr like every other line of the container's log. A closed
+/// log is no second panic.
+pub fn log_panics(who: &'static str) {
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{}", panic_line(who, &info.to_string()));
+    }));
+}
+
+fn panic_line(who: &str, info: &str) -> String {
+    policy::text::visible_line(&format!("{who}: {}", info.replacen(":\n", ": ", 1)))
+}
+
 /// The controller: it waits for the proxy socket, then runs the start and stays; after a
 /// named case it rests and keeps serving its command socket. Only a command socket it
 /// cannot bind ends it with exit 4 (PID 1 then stops it until a person decides).
 pub fn controld() -> ! {
+    log_panics("controller");
     sys::set_umask(0o077);
     sys::ignore_signals(IGNORED_SIGNALS);
     if let Err(e) = started_by_pid1().and_then(|_| drop_privileges(&Identity::controller())) {
@@ -104,6 +118,7 @@ pub fn controld() -> ! {
 
 /// The proxy.
 pub fn proxyd(settings: &str) -> ! {
+    log_panics("proxy");
     sys::ignore_signals(IGNORED_SIGNALS);
     if let Err(e) = started_by_pid1().and_then(|_| drop_privileges(&Identity::proxy())) {
         eprintln!(
@@ -122,6 +137,14 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
+
+    #[test]
+    fn a_panic_is_one_line() {
+        assert_eq!(
+            panic_line("proxy", "panicked at a.rs:1:2:\nx\u{1b}[2K\nproxy: y"),
+            "proxy: panicked at a.rs:1:2: x\\u001b[2K\\u000aproxy: y"
+        );
+    }
 
     #[test]
     fn identities() {

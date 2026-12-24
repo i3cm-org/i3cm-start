@@ -451,7 +451,11 @@ impl StageLog {
         self.stages
             .iter()
             .filter(|s| s.result.as_deref() == Some("ok"))
-            .max_by_key(|s| s.id[1..].parse::<u32>().unwrap_or(0))
+            .max_by_key(|s| {
+                s.id.get(1..)
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0)
+            })
             .map(|s| s.id.clone())
     }
 }
@@ -681,6 +685,13 @@ mod tests {
         let back = StageLog::read(&p).unwrap();
         assert!(back.done("S4") && !back.done("S5"));
         assert_eq!(back.last_done().as_deref(), Some("S4"));
+        // An id nobody writes ends no command.
+        let mut odd = back.clone();
+        for id in ["", "\u{fc}"] {
+            odd.stages[0].id = id.into();
+            odd.stages[0].result = Some("ok".into());
+            assert!(odd.last_done().is_some());
+        }
         let lock = Lock::take(&d.join("lock")).unwrap();
         assert_eq!(
             Lock::take(&d.join("lock")).err().unwrap().code(),

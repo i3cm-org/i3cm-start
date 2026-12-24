@@ -1299,10 +1299,11 @@ mod tests {
         *proxy.cfg.log.lock().unwrap() = Box::new(Sink(seen.clone()));
         let detail = "a\u{1b}[2K\u{9b}1G\u{7f}\u{202e}b\nc";
         proxy.log_event("x.y", detail);
+        proxy.log("ctl", "GET", "/v1\u{202e}", "deny", "x.y", 403);
         proxy.log_admin("a\nproxy: b\u{9b}");
         let text = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text:?}");
+        assert_eq!(lines.len(), 3, "{text:?}");
         for l in &lines {
             assert!(
                 !l.contains(|c: char| c.is_control() || c == '\u{202e}'),

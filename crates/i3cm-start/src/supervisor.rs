@@ -126,8 +126,9 @@ impl Supervisor {
         }
     }
 
-    /// Replaces how signals are sent to the children (a test of a signal that cannot be
+    /// Tests only: replaces how signals are sent to the children (a signal that cannot be
     /// delivered).
+    #[doc(hidden)]
     pub fn set_send(&mut self, send: SendSignal) {
         self.send = send;
     }
@@ -332,8 +333,11 @@ impl Supervisor {
             if let Some(pid) = s.pid {
                 if let Err(e) = (self.send)(&s.spec, pid, signal) {
                     eprintln!(
-                        "pid1: signal {signal} to {} not delivered: {e}",
-                        s.spec.name
+                        "{}",
+                        policy::text::visible_line(&format!(
+                            "pid1: signal {signal} to {} not delivered: {e}",
+                            s.spec.name
+                        ))
                     );
                 }
             }

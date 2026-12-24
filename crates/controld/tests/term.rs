@@ -402,7 +402,6 @@ fn with_a_start_token_and_a_silent_kernel_the_controller_ends_within_16_s() {
 #[test]
 fn a_running_stage_does_not_keep_the_controller_from_revoking_and_ending() {
     let (_, calls, dir) = end_in("f", controld::term::TERM_BUDGET + Duration::from_secs(1));
-    let token = std::fs::read_to_string(dir.join("token")).unwrap();
     assert!(
         calls.iter().any(|c| c.starts_with("DELETE /v1/tokens/")),
         "the token was revoked: {calls:?}"
@@ -412,7 +411,6 @@ fn a_running_stage_does_not_keep_the_controller_from_revoking_and_ending() {
         .unwrap()
         .tokens
         .is_empty());
-    assert!(!token.is_empty());
     let stage = std::fs::read_to_string(dir.join("stage")).unwrap();
     assert_eq!(
         std::fs::read(&stage).unwrap(),

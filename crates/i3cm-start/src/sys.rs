@@ -71,7 +71,9 @@ pub fn wait_signal(signals: &[i32], timeout: Duration) -> Option<i32> {
     (r > 0).then_some(r)
 }
 
-/// Collects every child that has ended, without waiting.
+/// Collects every child that has ended, without waiting. It takes every child of the process,
+/// so only the main thread of PID 1 may call it: a second caller, or a thread that waits for a
+/// child of its own, would lose exits to the other.
 pub fn reap() -> Vec<(i32, Exit)> {
     let mut out = Vec::new();
     loop {

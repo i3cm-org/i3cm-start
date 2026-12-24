@@ -163,6 +163,8 @@ fn spawn(mut c: Command, name: &'static str, reasons: Reasons) -> std::io::Resul
                         m.insert(name.to_string(), code);
                     }
                 }
+                // As it came: the children write to stdout only through `controld::out`, which
+                // cleans every line.
                 let mut o = std::io::stdout().lock();
                 let _ = o.write_all(&line);
                 if !line.ends_with(b"\n") {
@@ -528,6 +530,7 @@ pub fn restore_unavailable() -> Halt {
 /// Runs PID 1. A panic in one round is logged and the next round follows: PID 1 never ends
 /// on its own.
 pub fn run(start: StartArgs) -> ! {
+    crate::roles::log_panics("pid1");
     sys::set_umask(0o022);
     if let Err(e) = sys::block(SIGNALS) {
         report(&Halt {
