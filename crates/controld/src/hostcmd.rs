@@ -19,10 +19,15 @@ pub trait Host {
     /// A command to the controller, as its user.
     fn controller(&self, req: &CommandRequest) -> Answer;
     /// Copies stdin (at most `max` bytes) as the controller's user into `ctl/incoming/` and
-    /// returns the file name there and the SHA-256 of the content.
-    fn stdin_to_incoming(&self, hint: &str, max: u64) -> Result<(String, String), Box<Answer>>;
-    /// Reads a file the `exec` side wrote into `ctl/incoming/` (it stays there).
-    fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>>;
+    /// returns the file name and the SHA-256; with `keep` also the bytes. They come from stdin,
+    /// never back from the file: user 0 has no right to read it in the hardened container, and
+    /// the file belongs to the controller.
+    fn stdin_to_incoming(
+        &self,
+        hint: &str,
+        max: u64,
+        keep: Option<&mut Vec<u8>>,
+    ) -> Result<(String, String), Box<Answer>>;
     /// Shows `text` at the terminal and reads one line typed by the person.
     fn ask(&self, text: &str) -> Option<String>;
     /// The lock of `reset-state` for the whole command (`/run/i3cm/reset.lock`); `Ok(None)`
@@ -607,12 +612,10 @@ fn add_cert(host: &dyn Host, req: &CommandRequest) -> Answer {
     let name = req.value("--name").unwrap_or_default().to_string();
     let expect = req.value("--expect-sha256").unwrap_or_default().to_string();
     // 1. The root, from stdin, written by the exec side; its own SHA-256.
-    let (file, sha) = match host.stdin_to_incoming("root.json", crate::certs::MAX_ROOT) {
+    let mut root = Vec::new();
+    let max = crate::certs::MAX_ROOT;
+    let (file, sha) = match host.stdin_to_incoming("root.json", max, Some(&mut root)) {
         Ok(f) => f,
-        Err(a) => return *a,
-    };
-    let root = match host.read_incoming(&file) {
-        Ok(r) => r,
         Err(a) => return *a,
     };
     if sha != expect {
@@ -951,10 +954,11 @@ fn dev_install(host: &dyn Host, req: &CommandRequest) -> Answer {
         return a;
     }
     // 3. The package, from stdin; the SHA-256 is the exec side's own.
-    let (incoming, sha) = match host.stdin_to_incoming(&file, policy::archive::MAX_PACKAGE_FILE) {
-        Ok(f) => f,
-        Err(a) => return *a,
-    };
+    let (incoming, sha) =
+        match host.stdin_to_incoming(&file, policy::archive::MAX_PACKAGE_FILE, None) {
+            Ok(f) => f,
+            Err(a) => return *a,
+        };
     let hand: [(&str, &str); 2] = [("packageFile", &incoming), ("sha256", &sha)];
     let discard = || {
         let _ = host.controller(&req.at_step("rollback", &hand));

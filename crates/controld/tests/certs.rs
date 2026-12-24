@@ -122,10 +122,15 @@ impl Host for TestHost<'_> {
         }
         a
     }
-    fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>> {
-        Ok(std::fs::read(self.f.ctl("incoming").join(name)).unwrap())
-    }
-    fn stdin_to_incoming(&self, hint: &str, _max: u64) -> Result<(String, String), Box<Answer>> {
+    fn stdin_to_incoming(
+        &self,
+        hint: &str,
+        _max: u64,
+        keep: Option<&mut Vec<u8>>,
+    ) -> Result<(String, String), Box<Answer>> {
+        if let Some(k) = keep {
+            k.extend_from_slice(&self.stdin);
+        }
         let dir = self.f.ctl("incoming");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(hint), &self.stdin).unwrap();

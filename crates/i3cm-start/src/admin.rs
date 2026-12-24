@@ -187,8 +187,14 @@ pub fn copy_limited(
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reads `input` (at most `max` bytes, not empty) into `out`, hashing it; the SHA-256.
-pub fn feed_limited(input: &mut dyn Read, out: &mut dyn Write, max: u64) -> Result<String, String> {
+/// Reads `input` (at most `max` bytes, not empty) into `out`, hashing it; the SHA-256. With
+/// `keep` the bytes read stay with the caller.
+pub fn feed_limited(
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+    max: u64,
+    mut keep: Option<&mut Vec<u8>>,
+) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -204,6 +210,9 @@ pub fn feed_limited(input: &mut dyn Read, out: &mut dyn Write, max: u64) -> Resu
             return Err(format!("stdin holds more than {max} bytes"));
         }
         hash.update(&buf[..n]);
+        if let Some(k) = keep.as_deref_mut() {
+            k.extend_from_slice(&buf[..n]);
+        }
         out.write_all(&buf[..n])
             .map_err(|e| format!("the copy ended early: {e}"))?;
     }
@@ -211,12 +220,6 @@ pub fn feed_limited(input: &mut dyn Read, out: &mut dyn Write, max: u64) -> Resu
         return Err("stdin is empty".into());
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Reads a file of `ctl/incoming/`, at most `max` bytes: only a regular file, never a link,
-/// a FIFO or a device, and without hanging in `open`.
-pub fn read_limited(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
-    controld::files::read_regular(path, max)
 }
 
 /// A file name in `ctl/incoming/` for a hint like `root.json`.
@@ -261,7 +264,12 @@ impl Host for ExecHost {
         }))
     }
 
-    fn stdin_to_incoming(&self, hint: &str, max: u64) -> Result<(String, String), Box<Answer>> {
+    fn stdin_to_incoming(
+        &self,
+        hint: &str,
+        max: u64,
+        keep: Option<&mut Vec<u8>>,
+    ) -> Result<(String, String), Box<Answer>> {
         let dir: PathBuf = self.paths.incoming();
         let name = incoming_name(hint);
         let n = name.clone();
@@ -272,7 +280,7 @@ impl Host for ExecHost {
                 Ok(sha) => serde_json::json!({ "sha256": sha }),
                 Err(e) => serde_json::json!({ "error": e }),
             },
-            |w| feed_limited(&mut std::io::stdin().lock(), w, max),
+            |w| feed_limited(&mut std::io::stdin().lock(), w, max, keep),
         );
         let fail = |e: &str| {
             Box::new(Answer::fail(
@@ -297,21 +305,6 @@ impl Host for ExecHost {
             )),
             Err(e) => Err(Box::new(answer_of(Err(e)))),
         }
-    }
-
-    fn read_incoming(&self, name: &str) -> Result<Vec<u8>, Box<Answer>> {
-        let f =
-            controld::names::FileName::new(name).map_err(|e| Box::new(Answer::from_stop(&e)))?;
-        // ASSUMPTION: the largest file handed over is a package (256 MiB); a root is checked
-        // for its own limit where it is parsed.
-        read_limited(&self.paths.incoming_file(&f), 256 << 20).map_err(|e| {
-            Box::new(Answer::fail(
-                1,
-                "call.invalid",
-                format!("the handed-over file cannot be read: {e}"),
-                "repeat the command",
-            ))
-        })
     }
 
     fn set_aside_ctl(&self, id: &str) -> Result<String, String> {
@@ -394,16 +387,24 @@ mod tests {
         assert!(n.starts_with("root-") && n.ends_with(".json"), "{n}");
         // The reading side hashes what it hands on, with the same limit.
         let mut out = Vec::new();
-        assert_eq!(feed_limited(&mut &b"abc"[..], &mut out, 10).unwrap(), sha);
+        let mut kept = Vec::new();
+        assert_eq!(
+            feed_limited(&mut &b"abc"[..], &mut out, 10, Some(&mut kept)).unwrap(),
+            sha
+        );
+        assert_eq!(kept, b"abc");
         assert_eq!(out, b"abc");
-        assert!(feed_limited(&mut &b"abcdef"[..], &mut Vec::new(), 3).is_err());
-        assert!(feed_limited(&mut &b""[..], &mut Vec::new(), 3).is_err());
+        assert!(feed_limited(&mut &b"abcdef"[..], &mut Vec::new(), 3, None).is_err());
+        assert!(feed_limited(&mut &b""[..], &mut Vec::new(), 3, None).is_err());
         // Files are read without following a link and with a limit.
-        assert_eq!(read_limited(&dir.join("a.json"), 3).unwrap(), b"abc");
-        assert!(read_limited(&dir.join("a.json"), 2).is_err());
+        assert_eq!(
+            controld::files::read_regular(&dir.join("a.json"), 3).unwrap(),
+            b"abc"
+        );
+        assert!(controld::files::read_regular(&dir.join("a.json"), 2).is_err());
         std::os::unix::fs::symlink(dir.join("a.json"), dir.join("link.json")).unwrap();
-        assert!(read_limited(&dir.join("link.json"), 10).is_err());
-        assert!(read_limited(&dir, 10).is_err());
+        assert!(controld::files::read_regular(&dir.join("link.json"), 10).is_err());
+        assert!(controld::files::read_regular(&dir, 10).is_err());
         // A FIFO under the name is refused at once, without waiting for a writer.
         let fifo = dir.join("fifo.json");
         let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
@@ -412,7 +413,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let p = fifo.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(read_limited(&p, 10).is_err());
+            let _ = tx.send(controld::files::read_regular(&p, 10).is_err());
         });
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(5)),
@@ -421,7 +422,7 @@ mod tests {
         );
         // A link to a FIFO as well.
         std::os::unix::fs::symlink(&fifo, dir.join("fifo-link.json")).unwrap();
-        assert!(read_limited(&dir.join("fifo-link.json"), 10).is_err());
+        assert!(controld::files::read_regular(&dir.join("fifo-link.json"), 10).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -145,6 +145,18 @@ jobs:
             echo "the controller does not run; the stop would prove nothing" >&2
             exit 1
           fi
+          # A file on stdin, with the two users and the capabilities of the documented start:
+          # user 0 may not read a file of the controller. A wrong fingerprint is refused
+          # (exit 7, cert.sha256) only after the file was taken; no list is asked.
+          rc=0
+          echo '{}' | podman exec -i i3cm-start-citest i3cm-start add-cert --name citest \
+            --url https://lists.example.org/tuf/ --registry registry.example.org/i3cm/ \
+            --expect-sha256 "$(printf '0%.0s' $(seq 64))" > "$RUNNER_TEMP/add-cert.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/add-cert.log"
+          if [ "$rc" != 7 ] || ! grep -q '(cert\.sha256)' "$RUNNER_TEMP/add-cert.log"; then
+            echo "add-cert did not take the file on stdin (exit $rc)" >&2
+            exit 1
+          fi
           t0=$(date +%s)
           podman stop -t 30 i3cm-start-citest
           took=$(( $(date +%s) - t0 ))
