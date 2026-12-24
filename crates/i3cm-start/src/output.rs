@@ -13,7 +13,7 @@ pub fn visible(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let hidden = (c.is_control() && c != '\n')
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            || matches!(c, '\u{61c}' | '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
         if hidden {
             out.push_str(&format!("\\u{:04x}", c as u32));
         } else {
@@ -93,9 +93,12 @@ mod tests {
 
     #[test]
     fn nothing_moves_the_cursor() {
-        let t = "a\u{1b}[2K\rb\u{9b}1G\u{7f}\u{202e}c\nd \u{fc}";
+        let t = "a\u{1b}[2K\rb\u{9b}1G\u{7f}\u{202e}\u{61c}\u{2028}c\nd \u{fc}";
         let v = visible(t);
-        assert_eq!(v, "a\\u001b[2K\\u000db\\u009b1G\\u007f\\u202ec\nd \u{fc}");
+        assert_eq!(
+            v,
+            "a\\u001b[2K\\u000db\\u009b1G\\u007f\\u202e\\u061c\\u2028c\nd \u{fc}"
+        );
         // One line for an error; the same value back from JSON.
         let l = error_line("x.y", t, "n\ni3cm-start: ready");
         assert!(!l.contains(char::is_control), "{l}");

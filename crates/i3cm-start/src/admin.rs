@@ -331,6 +331,10 @@ impl Host for ExecHost {
             .map_err(|e| e.to_string())
     }
 
+    fn progress(&self, line: &str) {
+        eprintln!("i3cm-start: {}", crate::output::visible(line));
+    }
+
     fn ask(&self, text: &str) -> Option<String> {
         print!("{}", crate::output::visible(text));
         std::io::stdout().flush().ok()?;

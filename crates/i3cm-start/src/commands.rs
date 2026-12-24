@@ -66,7 +66,7 @@ pub fn print(c: &Command, a: &Answer, terminal: bool) -> i32 {
     // The one secret a command prints: the link of `invite --print`, only to a terminal.
     if let Some(link) = &a.secret {
         if terminal && !c.json() {
-            println!("{link}");
+            println!("{}", output::visible(link));
         }
     }
     if a.code != 0 {
