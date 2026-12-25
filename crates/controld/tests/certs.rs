@@ -540,7 +540,7 @@ fn a_development_package_is_installed_once() {
         a.text
     );
     assert!(f.w().installed.contains(&file.to_string()));
-    assert_eq!(restarts(&f), before + 1, "the kernel restarts at once");
+    assert_eq!(restarts(&f), before + 2, "kernel, then UI, at once");
     // The one-time approval is used up by the upload.
     assert!(proxy.latch().dev_packages.is_empty());
     let d = controld::certs::DevInstalled::read(&f.ctl("dev-installed.json")).unwrap();

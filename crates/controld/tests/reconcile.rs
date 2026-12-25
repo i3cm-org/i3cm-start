@@ -211,3 +211,41 @@ fn no_image_is_removed_while_the_base_set_is_stopped() {
     assert_eq!(pass.skipped, Some("stopped"));
     assert!(f.w().images.contains(&r));
 }
+
+#[test]
+fn the_ui_is_restarted_once_after_the_runtime_restarted_the_kernel() {
+    let f = Fakes::new("rec-ui");
+    let mut c = ready(&f);
+    let id = |n: &str| f.w().container(n).unwrap().id.clone();
+    let (kernel, ui) = (id("i3cm-basis-kernel"), id("i3cm-basis-ui"));
+    let notices = || {
+        f.lines()
+            .iter()
+            .filter(|l| l.starts_with("i3cm-start: notice ui.restarted"))
+            .count()
+    };
+    // The first start restarts the kernel after the packages, and then the UI.
+    let first = f.w().started[&ui].clone();
+    assert!(first > f.w().started[&kernel]);
+    assert_eq!(notices(), 1);
+    c.reconcile().unwrap();
+    assert_eq!((f.w().started[&ui].clone(), notices()), (first, 1));
+    f.w().mark_started(&kernel);
+    c.reconcile().unwrap();
+    {
+        let w = f.w();
+        assert!(w.started[&ui] > w.started[&kernel]);
+        assert_eq!(w.status("i3cm-basis-ui").as_deref(), Some("running"));
+    }
+    let after = f.w().started[&ui].clone();
+    c.reconcile().unwrap();
+    assert_eq!((f.w().started[&ui].clone(), notices()), (after, 2));
+    // While stop-all is in force nothing is restarted.
+    f.w().mark_started(&kernel);
+    let before = f.w().started[&ui].clone();
+    let path = f.ctl("start.yaml");
+    let y = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, y.replace("stopped: false", "stopped: true")).unwrap();
+    c.reconcile().unwrap();
+    assert_eq!(f.w().started[&ui], before);
+}

@@ -215,9 +215,45 @@ fn repair_shows_drift_and_recreates_only_with_confirm() {
     assert_ne!(k.id, old);
     assert_ne!(k.labels["i3cm.spec"], "0".repeat(64));
     assert_eq!(w.status("i3cm-basis-kernel").as_deref(), Some("running"));
+    // The UI knows the address of the old kernel only: it was restarted after the new one.
+    let ui = &w.container("i3cm-basis-ui").unwrap().id;
+    assert!(w.started[ui] > w.started[&k.id]);
     drop(w);
     assert!(!f.ctl("op.json").exists());
     assert_eq!(run(&s, "repair", &[], &[]).text, "no drift\n");
+}
+
+#[test]
+fn a_new_subnet_of_the_base_network_is_drift_until_repair() {
+    let f = Fakes::new("cmd-subnet");
+    let s = shared(&f, true);
+    let set = |net: Option<&str>| {
+        let mut w = f.w();
+        let n = w
+            .view
+            .networks
+            .iter_mut()
+            .find(|n| n.name == "i3cm-basis")
+            .unwrap();
+        n.subnet = net.map(str::to_string);
+    };
+    set(Some("10.99.7.0/24"));
+    let a = run(&s, "repair", &[], &[]);
+    assert_eq!(a.data["drift"].as_array().unwrap().len(), 1, "{a:?}");
+    let a = run(&s, "repair", &[], &[("--confirm", "")]);
+    assert_eq!(a.code, 0, "{a:?}");
+    {
+        let w = f.w();
+        let id = &w.container("i3cm-basis-kernel").unwrap().id;
+        let env = w.boxes[id].spec.env.clone().unwrap();
+        assert!(env.contains(&"I3CM_SOLO_PEERS=10.99.7.0/24".to_string()));
+    }
+    assert_eq!(run(&s, "repair", &[], &[]).text, "no drift\n");
+    // Without an IPv4 subnet the kernel is not rendered at all.
+    set(None);
+    let a = run(&s, "repair", &[], &[]);
+    assert_ne!(a.code, 0);
+    assert!(format!("{a:?}").contains("network.no_subnet"), "{a:?}");
 }
 
 #[test]

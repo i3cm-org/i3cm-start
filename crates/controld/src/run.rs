@@ -537,6 +537,7 @@ impl Ctl {
         let deadline = Instant::now() + self.cfg.times.healthy;
         loop {
             if k.healthy() {
+                self.renew_ui();
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -547,6 +548,47 @@ impl Ctl {
                 ));
             }
             self.sleep(self.cfg.times.poll);
+        }
+    }
+
+    /// Restarts the UI if the kernel was started after it. The UI looks the kernel's address
+    /// up once, when it starts, and a runtime may give a started container a new address
+    /// (Podman does): without this the UI answers 502 from then on. A failure is only
+    /// reported; the next pass of the reconcile tries again or starts the stopped UI.
+    pub(crate) fn renew_ui(&self) {
+        let prefix = self.prefix();
+        let kernel = Member::Kernel.name(&prefix);
+        let ui = Member::Ui.name(&prefix);
+        let renewed = || -> Result<bool, Stop> {
+            let (Some(k), Some(u)) = (self.proxy.inspect(&kernel)?, self.proxy.inspect(&ui)?)
+            else {
+                return Ok(false);
+            };
+            let running = |v: &serde_json::Value| v["State"]["Status"].as_str() == Some("running");
+            let started = |v: &serde_json::Value| {
+                v["State"]["StartedAt"]
+                    .as_str()
+                    .and_then(trustcheck::time::parse_runtime)
+            };
+            let (Some(tk), Some(tu)) = (started(&k), started(&u)) else {
+                return Ok(false);
+            };
+            // An image neither choice names would be refused at the start: not stopped.
+            let image = u["Config"]["Image"].as_str().unwrap_or("");
+            if !running(&k) || !running(&u) || tk <= tu || !self.in_choices(image) {
+                return Ok(false);
+            }
+            self.proxy.stop(&ui, crate::commands::STOP_GRACE)?;
+            self.proxy.start(&ui)?;
+            Ok(true)
+        };
+        match renewed() {
+            Ok(false) => {}
+            Ok(true) => self.cfg.out.notice(
+                "ui.restarted",
+                &format!("{ui} was restarted, because {kernel} was started after it"),
+            ),
+            Err(e) => self.cfg.out.notice(e.code(), e.detail()),
         }
     }
 

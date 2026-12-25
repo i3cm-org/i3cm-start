@@ -2183,3 +2183,19 @@ fn reset_state_empties_the_choice_and_keeps_its_serial_as_the_lower_bound() {
     );
     assert!(latch(&f).release.set.is_empty());
 }
+
+#[test]
+fn an_ipv6_subnet_named_first_does_not_part_controller_and_proxy() {
+    let f = Fakes::with_real_proxy("real-ipv6");
+    f.w().ipv6_first = true;
+    Ctl::new(f.config())
+        .run()
+        .unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let w = f.w();
+    let id = &w.container("i3cm-basis-kernel").unwrap().id;
+    let env = w.boxes[id].spec.env.clone().unwrap();
+    assert!(
+        env.iter().any(|e| e.starts_with("I3CM_SOLO_PEERS=10.89.")),
+        "{env:?}"
+    );
+}

@@ -341,6 +341,10 @@ pub struct World {
     /// `GET /v1/me` says `syncing` this many more times; `GET /v1/tokens` answers 503
     /// meanwhile.
     pub syncing: u32,
+    /// `StartedAt` of the containers started here (id → time), one nanosecond apart.
+    pub started: BTreeMap<String, String>,
+    /// The networks name an IPv6 subnet before the IPv4 one.
+    pub ipv6_first: bool,
     /// Creating a container of this name fails once (500).
     pub fail_create: BTreeSet<String>,
     /// Every request that reached the runtime behind the real proxy: method, target, body.
@@ -383,6 +387,14 @@ impl World {
     fn id(&mut self) -> String {
         self.next += 1;
         format!("{:064x}", self.next)
+    }
+
+    /// The runtime (re)started a container now.
+    pub fn mark_started(&mut self, id: &str) {
+        let last = self.started.values().max().cloned().unwrap_or_default();
+        let n: u64 = last.get(20..29).and_then(|s| s.parse().ok()).unwrap_or(0);
+        self.started
+            .insert(id.into(), format!("2026-12-05T12:00:00.{:09}Z", n + 1));
     }
 
     fn container_name(&self, id_or_name: &str) -> Option<String> {
@@ -664,7 +676,10 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             let started = if info.never_started {
                 "0001-01-01T00:00:00Z"
             } else {
-                "2026-12-05T12:00:00Z"
+                w.started
+                    .get(&c)
+                    .map(String::as_str)
+                    .unwrap_or("2026-12-05T12:00:00Z")
             };
             let mounts: Vec<Value> = b
                 .spec
@@ -716,6 +731,7 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                 }
                 _ => {
                     w.boxes.get_mut(&cid).unwrap().status = "running".into();
+                    w.mark_started(&cid);
                     if role == Role::Kernel {
                         w.kernel_up = true;
                     }
@@ -823,7 +839,7 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             .iter()
             .filter(|n| w.state.owns(&n.labels))
             .map(|n| json!({"Name": n.name, "Labels": n.labels,
-                "IPAM": {"Config": [{"Subnet": n.subnet}]}}))
+                "IPAM": {"Config": subnets(w.ipv6_first, json!({"Subnet": n.subnet}))}}))
             .collect::<Vec<_>>())),
         ("POST", ["networks", "create"]) => {
             let v: Value = serde_json::from_slice(body).unwrap();
@@ -1048,6 +1064,14 @@ pub const OWN_ID: &str = "c0ffee000000000000000000000000000000000000000000000000
 /// The fake runtime as the real proxy sees it on its runtime socket: what the policy would
 /// pass is answered by the same fake world; the proxy's own reads (its own container,
 /// network and volume inspection) are added here. Every request is recorded.
+fn subnets(ipv6_first: bool, v4: Value) -> Value {
+    if ipv6_first {
+        json!([{"Subnet": "fd00:89::/64", "Gateway": "fd00:89::1"}, v4])
+    } else {
+        json!([v4])
+    }
+}
+
 fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
     w.runtime_requests
         .push((method.to_string(), target.to_string(), body.to_vec()));
@@ -1097,8 +1121,9 @@ fn raw_runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, 
                 .map(|(i, n)| {
                     json!({"Id": n.id, "Name": n.name, "Labels": n.labels,
                     "Internal": n.internal,
-                    "IPAM": {"Config": [{"Subnet": format!("10.89.{i}.0/24"),
-                                         "Gateway": format!("10.89.{i}.1")}]}})
+                    "IPAM": {"Config": subnets(w.ipv6_first,
+                        json!({"Subnet": format!("10.89.{i}.0/24"),
+                               "Gateway": format!("10.89.{i}.1")}))}})
                 })
                 .collect();
             return ok(json!(v));
@@ -1416,6 +1441,8 @@ impl Fakes {
             tenants: BTreeSet::new(),
             tokens: vec![],
             syncing: 0,
+            started: BTreeMap::new(),
+            ipv6_first: false,
             fail_create: BTreeSet::new(),
             runtime_requests: vec![],
             installed: vec![],
