@@ -142,7 +142,9 @@ README has the notes for them.
   named case (exit 4) stays stopped until the container restarts.
 - **Of the base set:** every 5 minutes the controller compares the base set with the choice
   (reconcile). It starts what is stopped (unless `stop-all` is in force) and creates what is
-  missing. Drift (a container with another template or image) is reported; it is replaced only
+  missing. If the kernel was started after the UI, it restarts the UI, which otherwise answers
+  502 (`notice ui.restarted`); after a restart of the kernel by hand that can take 5 minutes.
+  Drift (a container with another template or image) is reported; it is replaced only
   with `repair --confirm`.
 - **Stopping:** `podman stop i3cm-start` (or `docker stop`) sends `SIGTERM`. The controller
   has 15 s to revoke its start tokens and ends right after; without a token to revoke it ends

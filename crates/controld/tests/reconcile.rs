@@ -249,3 +249,51 @@ fn the_ui_is_restarted_once_after_the_runtime_restarted_the_kernel() {
     c.reconcile().unwrap();
     assert_eq!(f.w().started[&ui], before);
 }
+
+#[test]
+fn a_clock_set_back_neither_repeats_nor_hides_the_restart_of_the_ui() {
+    let f = Fakes::new("rec-clock");
+    let mut c = ready(&f);
+    let id = |n: &str| f.w().container(n).unwrap().id.clone();
+    let (kernel, ui) = (id("i3cm-basis-kernel"), id("i3cm-basis-ui"));
+    let at = |id: &str, t: &str| f.w().started.insert(id.into(), t.into());
+    let time = |id: &str| f.w().started[id].clone();
+    // The kernel was started while the clock was ahead, the UI follows after it is set back.
+    at(&kernel, "2030-01-01T00:00:00Z");
+    c.reconcile().unwrap();
+    at(&ui, "2026-12-05T13:00:00Z");
+    c.reconcile().unwrap();
+    let once = time(&ui);
+    c.reconcile().unwrap();
+    assert_eq!(time(&ui), once, "one restart, not one in every pass");
+    // The clock is set back, then the kernel starts anew: older on paper, still a new start.
+    at(&kernel, "2020-01-01T00:00:00Z");
+    c.reconcile().unwrap();
+    assert_ne!(time(&ui), once);
+}
+
+#[test]
+fn a_ui_that_does_not_start_again_is_told_and_comes_back() {
+    let f = Fakes::new("rec-ui-fails");
+    let mut c = ready(&f);
+    let id = |n: &str| f.w().container(n).unwrap().id.clone();
+    let kernel = id("i3cm-basis-kernel");
+    // One failure is repeated at once.
+    f.w().mark_started(&kernel);
+    f.w().ui_start_fails = 1;
+    c.reconcile().unwrap();
+    assert_eq!(f.w().status("i3cm-basis-ui").as_deref(), Some("running"));
+    // Two: the line names the UI, and the next pass starts it.
+    f.w().mark_started(&kernel);
+    f.w().ui_start_fails = 2;
+    c.reconcile().unwrap();
+    assert_eq!(f.w().status("i3cm-basis-ui").as_deref(), Some("exited"));
+    assert!(
+        f.lines()
+            .iter()
+            .any(|l| l.contains("i3cm-basis-ui could not be restarted")),
+        "{:#?}",
+        f.lines()
+    );
+    assert_eq!(c.reconcile().unwrap().started, ["i3cm-basis-ui"]);
+}

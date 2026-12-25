@@ -343,6 +343,8 @@ pub struct World {
     pub syncing: u32,
     /// `StartedAt` of the containers started here (id → time), one nanosecond apart.
     pub started: BTreeMap<String, String>,
+    /// The start of the UI fails this many times more.
+    pub ui_start_fails: u32,
     /// The networks name an IPv6 subnet before the IPv4 one.
     pub ipv6_first: bool,
     /// Creating a container of this name fails once (500).
@@ -725,6 +727,10 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
                     b.status = "exited".into();
                     b.exit = exit;
                     b.logs = out;
+                }
+                Role::Ui if w.ui_start_fails > 0 => {
+                    w.ui_start_fails -= 1;
+                    return (500, br#"{"message":"cannot start"}"#.to_vec());
                 }
                 Role::Kernel if w.kernel_start_fails => {
                     return (500, br#"{"message":"cannot start"}"#.to_vec());
@@ -1442,6 +1448,7 @@ impl Fakes {
             tokens: vec![],
             syncing: 0,
             started: BTreeMap::new(),
+            ui_start_fails: 0,
             ipv6_first: false,
             fail_create: BTreeSet::new(),
             runtime_requests: vec![],

@@ -1219,6 +1219,8 @@ fn start_members(c: &mut Ctl) -> Result<Answer, Stop> {
             lines.push(json!({"name": name, "state": "running"}));
         }
     }
+    // The UI kept running while the kernel stood.
+    c.renew_ui();
     let text: String = lines
         .iter()
         .map(|l| format!("{} running\n", l["name"].as_str().unwrap_or("")))

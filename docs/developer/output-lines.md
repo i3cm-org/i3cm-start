@@ -58,7 +58,7 @@ Codes you will meet most often:
 | `start.recovered` | controller | `notice`: `stage.json` lagged behind a ready proxy and was caught up; exactly once per loss of `stage.json`. A halt later in stage 0 of the same pass (the clock, for one) leaves the caught-up entries `ok` and causes no second line |
 | `basis.drift` | controller | `notice` after ready (a container differs from its template or the choice); before ready, a container with an image the choice does not name makes the start wait (`waiting`) |
 | `ui.restarted` | controller | `notice`: the UI was restarted because the kernel was started after it. The UI looks up the kernel's address only when it starts, and the runtime may have given the kernel a new one |
-| `network.no_subnet` | controller | the runtime names no IPv4 subnet of the base network, which the kernel of a single-user instance needs; the kernel is not created or compared until it does |
+| `network.no_subnet` | controller | `waiting`, or the answer of a command: the runtime names no IPv4 subnet of the base network, which the kernel of a single-user instance needs; the kernel is not created or compared until it does |
 | `repair.incomplete` | controller | `waiting`: a container could not be created anew; tried again in every pass |
 
 All named cases with their way out are in [../operator/halts.md](../operator/halts.md).

@@ -195,7 +195,7 @@ impl Ctl {
                 ),
             );
         }
-        // The runtime may have restarted the kernel by itself.
+        // The kernel may have been restarted by hand, past the controller.
         self.renew_ui();
         // A member that is no longer drift may be reported again later.
         self.drift_seen.retain(|n| pass.drift.contains(n));

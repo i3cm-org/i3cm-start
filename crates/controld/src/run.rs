@@ -32,6 +32,10 @@ pub const ONE_SHOT_OUTPUT: usize = 16 * 1024;
 pub const ONE_SHOT_TAIL: u64 = 10_000;
 /// Grace period when the kernel is stopped for a restart.
 pub const KERNEL_STOP_GRACE: u64 = 30;
+/// One start of a container: its id and `State.StartedAt`.
+type ContainerStart = (String, String);
+/// Grace period of the UI when it follows a restart of the kernel (it keeps no data).
+pub const UI_STOP_GRACE: u64 = 5;
 
 /// The networks of the base set: suffix and whether it is internal.
 pub const NETWORKS: [(&str, bool); 4] = [
@@ -88,6 +92,8 @@ pub struct Ctl {
     /// stage ends `ok` in a later run. Apart from `waiting`, which every run empties at its
     /// begin and which only a holder of the operation lock (`reset-state`) reads.
     pub wait_state: WaitState,
+    /// The starts of kernel and UI (id, `StartedAt`) last seen fitting together.
+    ui_seen: std::sync::Mutex<Option<(ContainerStart, ContainerStart)>>,
     lock: Option<Lock>,
     /// `start.yaml`, once read or written.
     pub yaml: Option<StartYaml>,
@@ -300,6 +306,7 @@ impl Ctl {
             release_newer: None,
             waiting: None,
             wait_state: Default::default(),
+            ui_seen: Default::default(),
             list_fetched: None,
             proxy_ready: false,
             proxy_answered: false,
@@ -559,37 +566,67 @@ impl Ctl {
         let prefix = self.prefix();
         let kernel = Member::Kernel.name(&prefix);
         let ui = Member::Ui.name(&prefix);
-        let renewed = || -> Result<bool, Stop> {
-            let (Some(k), Some(u)) = (self.proxy.inspect(&kernel)?, self.proxy.inspect(&ui)?)
-            else {
-                return Ok(false);
-            };
-            let running = |v: &serde_json::Value| v["State"]["Status"].as_str() == Some("running");
-            let started = |v: &serde_json::Value| {
-                v["State"]["StartedAt"]
-                    .as_str()
-                    .and_then(trustcheck::time::parse_runtime)
-            };
-            let (Some(tk), Some(tu)) = (started(&k), started(&u)) else {
-                return Ok(false);
-            };
-            // An image neither choice names would be refused at the start: not stopped.
-            let image = u["Config"]["Image"].as_str().unwrap_or("");
-            if !running(&k) || !running(&u) || tk <= tu || !self.in_choices(image) {
-                return Ok(false);
-            }
-            self.proxy.stop(&ui, crate::commands::STOP_GRACE)?;
-            self.proxy.start(&ui)?;
-            Ok(true)
-        };
-        match renewed() {
+        match self.renew_ui_of(&kernel, &ui) {
             Ok(false) => {}
             Ok(true) => self.cfg.out.notice(
                 "ui.restarted",
                 &format!("{ui} was restarted, because {kernel} was started after it"),
             ),
-            Err(e) => self.cfg.out.notice(e.code(), e.detail()),
+            Err(e) => self.cfg.out.notice(
+                e.code(),
+                &format!(
+                    "{ui} could not be restarted after {kernel} ({}); tried again in the next pass",
+                    e.detail()
+                ),
+            ),
         }
+    }
+
+    fn renew_ui_of(&self, kernel: &str, ui: &str) -> Result<bool, Stop> {
+        // One start of a container: its id and its start time.
+        let start_of = |v: &serde_json::Value| -> Option<ContainerStart> {
+            (v["State"]["Status"].as_str() == Some("running")).then(|| {
+                let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+                (text(&v["Id"]), text(&v["State"]["StartedAt"]))
+            })
+        };
+        let (Some(k), Some(u)) = (self.proxy.inspect(kernel)?, self.proxy.inspect(ui)?) else {
+            return Ok(false);
+        };
+        let (Some(ks), Some(us)) = (start_of(&k), start_of(&u)) else {
+            return Ok(false);
+        };
+        let mut seen = self.ui_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let stale = match seen.as_ref() {
+            Some((k0, _)) if *k0 == ks => false,
+            Some((_, u0)) if *u0 == us => true,
+            // The first look of this process, or both were started since the last one: only
+            // here the times decide, because the clock of the host may have been set back.
+            _ => match (
+                trustcheck::time::parse_runtime(&ks.1),
+                trustcheck::time::parse_runtime(&us.1),
+            ) {
+                (Some(tk), Some(tu)) => tk > tu,
+                _ => false,
+            },
+        };
+        if !stale {
+            *seen = Some((ks, us));
+            return Ok(false);
+        }
+        // An image neither choice names would be refused at the start: not stopped.
+        if !self.in_choices(u["Config"]["Image"].as_str().unwrap_or("")) {
+            return Ok(false);
+        }
+        self.proxy.stop(ui, UI_STOP_GRACE)?;
+        if self.proxy.start(ui).is_err() {
+            self.sleep(self.cfg.times.poll);
+            self.proxy.start(ui)?;
+        }
+        if let Some(us) = self.proxy.inspect(ui)?.as_ref().and_then(start_of) {
+            *seen = Some((ks, us));
+        }
+        Ok(true)
     }
 
     // ---------------------------------------------------------------- the stage frame
