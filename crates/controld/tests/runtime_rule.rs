@@ -63,7 +63,14 @@ fn use_recording(f: &Fakes, r: &Value) {
     w.libpod_info = if r["libpod_info"].is_null() {
         (404, b"{}".to_vec())
     } else {
-        (200, serde_json::to_vec(&r["libpod_info"]).unwrap())
+        // The recorded user has too few subordinate IDs; that has its own test below.
+        let mut l = r["libpod_info"].clone();
+        for map in ["uidmap", "gidmap"] {
+            if let Some(size) = l.pointer_mut(&format!("/host/idMappings/{map}/1/size")) {
+                *size = json!(65_536);
+            }
+        }
+        (200, serde_json::to_vec(&l).unwrap())
     };
     if !is_podman(&r["version"]) {
         w.state.runtime = policy::state::RuntimeKind::Docker;
@@ -759,4 +766,48 @@ fn check_names_the_class_of_the_runtime() {
     assert!(items(&a).iter().any(|i| i["id"] == "runtime.rootless"
         && i["state"] == "notice"
         && i["code"] == "runtime.no_signature_check"));
+}
+
+#[test]
+fn too_few_subordinate_ids_wait_before_anything_is_created() {
+    let r = recording("podman-rootless-linux.json");
+    let f = Fakes::with_real_proxy("sub-ids");
+    use_recording(&f, &r);
+    let enough = f.w().libpod_info.clone();
+    f.w().libpod_info = (200, serde_json::to_vec(&r["libpod_info"]).unwrap());
+    let e = Ctl::new(f.config()).run().unwrap_err();
+    assert_eq!(e.code(), "runtime.subordinate_ids", "{e}");
+    assert!(e.detail().contains("55000 subordinate UIDs"), "{e}");
+    assert!(e.next().contains("usermod --add-subuids"), "{e}");
+    assert!(f.w().changes().is_empty() && f.w().view.containers.is_empty());
+    // With enough of them the start runs; a ready instance goes on when they shrink, and
+    // `check` names them.
+    f.w().libpod_info = enough.clone();
+    let mut c = Ctl::new(f.config());
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let few = (200, serde_json::to_vec(&r["libpod_info"]).unwrap());
+    f.w().libpod_info = few.clone();
+    c.run().unwrap_or_else(|e| panic!("{e}\n{:#?}", f.lines()));
+    let s = Shared::new(
+        f.config(),
+        Arc::new(Mutex::new(c)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    for (answer, code, state) in [
+        (few, 3, "missing"),
+        (enough, 0, "ok"),
+        ((500, b"{}".to_vec()), 0, "notice"),
+    ] {
+        f.w().libpod_info = answer;
+        let a = s.handle(CommandRequest {
+            command: "check".into(),
+            ..Default::default()
+        });
+        let items = a.data["items"].as_array().unwrap();
+        let item = items
+            .iter()
+            .find(|i| i["id"] == "runtime.subordinate_ids")
+            .unwrap();
+        assert_eq!((a.code, item["state"].as_str()), (code, Some(state)));
+    }
 }

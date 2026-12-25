@@ -1032,6 +1032,24 @@ impl Ctl {
         Ok(())
     }
 
+    /// Before ready: a rootless Podman whose user has fewer subordinate IDs than one block
+    /// starts no container of the base set. Named here, before anything is created. A ready
+    /// instance is not held by it (its containers run); `check` names it always.
+    fn check_subordinate_ids(&self, probe: &crate::runtime::Probe) -> Result<(), Stop> {
+        if self.proxy_ready || !probe.podman || !policy::host::reports_rootless(&self.proxy.info()?)
+        {
+            return Ok(());
+        }
+        match self.proxy.subordinate_ids()? {
+            Some(i) if !i.enough() => Err(Stop::waiting(
+                policy::host::SUBORDINATE_IDS,
+                i.detail(),
+                policy::host::subordinate_ids_next(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn s0(&mut self) -> Result<(), Stop> {
         let paths = self.cfg.paths.clone();
         ensure_dir(&paths.ctl(), 0o700).map_err(|e| files::write_failed(&paths.ctl(), e))?;
@@ -1059,6 +1077,7 @@ impl Ctl {
         })?;
         probe.check()?;
         self.check_rootless(&probe)?;
+        self.check_subordinate_ids(&probe)?;
         self.probe = Some(probe);
         // A begun reset-state is checked first, before anything else about the state.
         self.check_reset_incomplete()?;

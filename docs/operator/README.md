@@ -117,12 +117,14 @@ macOS and Windows are not tested yet.
 A user of its own and a start through systemd are recommended, not required.
 
 **Rootless Podman needs 65536 subordinate UIDs and GIDs for that user**, the usual default. The
-containers of the base set share one fixed block of that size; every deployment needs another
-65536. With fewer, no container starts; the runtime then says
-`write file /proc/…/gid_map: Operation not permitted`. `check` does not test this yet. See the
-ranges with `grep "^<user>:" /etc/subuid /etc/subgid` (the last number is the size). Root adds a
-second range with `usermod --add-subuids <first>-<last> --add-subgids <first>-<last> <user>`; it
-must not overlap the range of any other user. Then run `podman system migrate` as the user. Inside an LXC container the range the host
+containers of the base set share one fixed block of that size; with deployments it takes 65536 ×
+(deployments + 2). With fewer than 65536 no container of the base set starts (the runtime says
+`write file /proc/…/gid_map: Operation not permitted`), so the first start waits with
+`runtime.subordinate_ids` and creates nothing; `check` names it as well. See the ranges with
+`grep "^<user>:" /etc/subuid /etc/subgid` (the last number is the size). Root adds a second range
+with `usermod --add-subuids <first>-<last> --add-subgids <first>-<last> <user>`; it must not
+overlap the range of any other user. Then run `podman system migrate` as the user, which stops
+the user's containers, and start `i3cm-start` again. Inside an LXC container the range the host
 hands in must be large enough as well: its default of 65536 IDs in total is too small.
 
 macOS and Windows (`podman machine`, Docker Desktop) and SELinux hosts are not tested yet; the

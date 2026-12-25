@@ -879,7 +879,23 @@ impl Shared {
                 use policy::host::{self, RuntimeClass, Vm};
                 match proxy.runtime_class(p.podman) {
                     Ok(RuntimeClass::Rootless) if p.podman => {
-                        items.push(json!({"id": "runtime.rootless", "state": "ok", "next": ""}))
+                        items.push(json!({"id": "runtime.rootless", "state": "ok", "next": ""}));
+                        // The same numbers as S0.
+                        items.push(match proxy.subordinate_ids() {
+                            Ok(Some(i)) if i.enough() => {
+                                json!({"id": host::SUBORDINATE_IDS, "state": "ok", "next": ""})
+                            }
+                            Ok(Some(i)) => {
+                                missing = true;
+                                json!({"id": host::SUBORDINATE_IDS, "state": "missing",
+                                    "detail": i.detail(), "next": host::subordinate_ids_next()})
+                            }
+                            Ok(None) | Err(_) => {
+                                json!({"id": host::SUBORDINATE_IDS, "state": "notice",
+                                    "next": format!("the runtime does not name them; the base set \
+                                        needs {} UIDs and GIDs", host::IDS_NEEDED)})
+                            }
+                        });
                     }
                     Ok(RuntimeClass::Rootless) => items.push(json!({
                         "id": "runtime.rootless", "state": "notice",

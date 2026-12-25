@@ -858,6 +858,31 @@ impl Proxy {
         }
     }
 
+    /// `GET /i3cm/runtime-ids`: how many subordinate UIDs and GIDs a Podman can map
+    /// (`host.idMappings` of `GET /v1.44/libpod/info`), as two numbers. On Docker
+    /// `409 runtime.not_podman` without asking the runtime. Read anew each time.
+    pub(crate) fn runtime_ids(&self) -> Answer {
+        use policy::host::{subordinate_ids_from_libpod, IDS_UNREADABLE, LIBPOD_INFO, NOT_PODMAN};
+        match self.probe() {
+            Ok(p) if p.runtime == RuntimeKind::Podman => {}
+            Ok(_) => {
+                return Answer::deny(
+                    409,
+                    NOT_PODMAN,
+                    "the runtime is not Podman; it has no libpod ID mappings",
+                )
+            }
+            Err(e) => return Answer::runtime(&e),
+        }
+        match view::get(&self.cfg.runtime_socket, LIBPOD_INFO)
+            .map_err(|e| e.0)
+            .and_then(|v| subordinate_ids_from_libpod(&v))
+        {
+            Ok(i) => Answer::json(200, json!({"uids": i.uids, "gids": i.gids})),
+            Err(e) => Answer::deny(502, IDS_UNREADABLE, &format!("GET {LIBPOD_INFO}: {e}")),
+        }
+    }
+
     /// The policy state from the files, the probe and (optionally) the view of the runtime.
     pub(crate) fn state(
         &self,

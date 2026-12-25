@@ -984,6 +984,20 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
                 .collect();
             return ok(json!({"persons": w.state.persons.len()}));
         }
+        ("GET", "/i3cm/runtime-ids") => {
+            let read = serde_json::from_slice::<Value>(&w.libpod_info.1)
+                .map_err(|e| e.to_string())
+                .and_then(|v| policy::host::subordinate_ids_from_libpod(&v));
+            return match read {
+                Ok(i) => ok(json!({"uids": i.uids, "gids": i.gids})),
+                Err(e) => (
+                    502,
+                    json!({"code": "runtime.ids_unreadable", "message": e})
+                        .to_string()
+                        .into_bytes(),
+                ),
+            };
+        }
         ("GET", "/i3cm/runtime-distribution") => {
             // As the real proxy: only on Podman, read strictly from the libpod answer.
             w.distribution_calls += 1;

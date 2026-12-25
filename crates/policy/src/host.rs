@@ -115,6 +115,72 @@ pub const NOT_PODMAN: &str = "runtime.not_podman";
 /// The proxy's answer when `GET /v1.44/libpod/info` gave nothing readable.
 pub const DISTRIBUTION_UNREADABLE: &str = "runtime.distribution_unreadable";
 
+/// The proxy's answer to `GET /i3cm/runtime-ids` when the answer named no ID mappings.
+pub const IDS_UNREADABLE: &str = "runtime.ids_unreadable";
+
+/// The code of the wait for too few subordinate IDs.
+pub const SUBORDINATE_IDS: &str = "runtime.subordinate_ids";
+
+/// Subordinate UIDs, and as many GIDs, the base set needs: one block.
+pub const IDS_NEEDED: u64 = 65_536;
+
+/// How many subordinate IDs a rootless Podman can map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubordinateIds {
+    /// UIDs beyond the user's own.
+    pub uids: u64,
+    /// GIDs beyond the user's own.
+    pub gids: u64,
+}
+
+impl SubordinateIds {
+    /// Whether the base set can start.
+    pub fn enough(&self) -> bool {
+        self.uids >= IDS_NEEDED && self.gids >= IDS_NEEDED
+    }
+
+    /// What is missing.
+    pub fn detail(&self) -> String {
+        format!(
+            "the user of the runtime has {} subordinate UIDs and {} subordinate GIDs; the base \
+             set needs {IDS_NEEDED} of each, otherwise no container starts",
+            self.uids, self.gids
+        )
+    }
+}
+
+/// The next step of [`SUBORDINATE_IDS`].
+pub fn subordinate_ids_next() -> String {
+    "as root on the host, give the user a further range: usermod --add-subuids <first>-<last> \
+     --add-subgids <first>-<last> <user> (not overlapping the range of any other user); then as \
+     the user podman system migrate, and start i3cm-start again"
+        .into()
+}
+
+/// Reads `host.idMappings` of `GET /v1.44/libpod/info`: the sizes of `uidmap` and `gidmap`
+/// without container id 0, which is the user itself. Anything but two lists of entries with
+/// `container_id` and `size` as numbers is unreadable.
+pub fn subordinate_ids_from_libpod(v: &Value) -> Result<SubordinateIds, String> {
+    let count = |name: &str| -> Result<u64, String> {
+        let unreadable = || format!("host.idMappings.{name} is not a list of ID ranges");
+        let mut total = 0u64;
+        let list = v["host"]["idMappings"][name]
+            .as_array()
+            .filter(|l| !l.is_empty())
+            .ok_or_else(unreadable)?;
+        for e in list {
+            let first = e["container_id"].as_u64().ok_or_else(unreadable)?;
+            let size = e["size"].as_u64().ok_or_else(unreadable)?;
+            total = total.saturating_add(size.saturating_sub(u64::from(first == 0)));
+        }
+        Ok(total)
+    };
+    Ok(SubordinateIds {
+        uids: count("uidmap")?,
+        gids: count("gidmap")?,
+    })
+}
+
 /// Whether `SecurityOptions` of the compatible `/info` has an entry whose first field (up to
 /// the first comma) is exactly `name=rootless`. Anything else (no list, another type,
 /// `rootless` elsewhere in the answer) means no.
@@ -534,5 +600,34 @@ mod tests {
         assert!(!root_socket_detail(&docker).contains("Docker Desktop is one"));
         assert!(root_in_vm_text(Vm::DockerDesktop).contains("Docker Desktop"));
         assert!(root_in_vm_text(Vm::PodmanMachine).contains("podman machine"));
+    }
+
+    #[test]
+    fn subordinate_ids_are_counted_without_the_user() {
+        let info = |uid: Value, gid: Value| json!({"host": {"idMappings": {"uidmap": uid, "gidmap": gid}}});
+        let own = json!({"container_id": 0, "host_id": 1000, "size": 1});
+        let range = |first: u64, size: u64| json!({"container_id": first, "host_id": 100_000, "size": size});
+        let ids = |v: &Value| subordinate_ids_from_libpod(v).unwrap();
+        let full = ids(&info(
+            json!([own, range(1, 65_536)]),
+            json!([own, range(1, 65_536)]),
+        ));
+        assert_eq!((full.uids, full.gids), (65_536, 65_536));
+        assert!(full.enough());
+        // Two ranges count together; too few GIDs alone are too few.
+        let two = json!([own, range(1, 40_000), range(40_001, 30_000)]);
+        assert!(ids(&info(two.clone(), two.clone())).enough());
+        assert!(!ids(&info(two, json!([own, range(1, 65_535)]))).enough());
+        // A user without any range.
+        assert_eq!(ids(&info(json!([own]), json!([own]))).uids, 0);
+        for bad in [
+            json!({}),
+            info(json!(null), json!([own])),
+            info(json!([]), json!([own])),
+            info(json!([own]), json!([{"container_id": "1", "size": 5}])),
+            info(json!([{"container_id": 1, "size": -5}]), json!([own])),
+        ] {
+            assert!(subordinate_ids_from_libpod(&bad).is_err(), "{bad}");
+        }
     }
 }

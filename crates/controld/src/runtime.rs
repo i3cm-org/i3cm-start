@@ -349,6 +349,19 @@ impl Proxy {
         }
     }
 
+    /// `GET /i3cm/runtime-ids`: the subordinate IDs of a Podman; `None` if they cannot be told
+    /// (an answer without them bars nothing: the start then shows what the runtime says).
+    pub fn subordinate_ids(&self) -> Result<Option<policy::host::SubordinateIds>, Stop> {
+        let r = self.call("GET", "/i3cm/runtime-ids", &[])?;
+        let v = if r.ok() { r.json() } else { None };
+        Ok(
+            v.and_then(|v| match (v["uids"].as_u64(), v["gids"].as_u64()) {
+                (Some(uids), Some(gids)) => Some(policy::host::SubordinateIds { uids, gids }),
+                _ => None,
+            }),
+        )
+    }
+
     /// The class of the runtime after the rule (`policy::host::runtime_class`): reads `/info`
     /// and, only for Podman without `name=rootless`, the distribution through the proxy. An
     /// error is no answer from the proxy at all.

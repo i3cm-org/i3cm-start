@@ -261,6 +261,7 @@ fn a_clock_set_back_neither_repeats_nor_hides_the_restart_of_the_ui() {
     // The kernel was started while the clock was ahead, the UI follows after it is set back.
     at(&kernel, "2030-01-01T00:00:00Z");
     c.reconcile().unwrap();
+    assert!(time(&ui).starts_with("2026-12-05T12:00:00."), "restarted");
     at(&ui, "2026-12-05T13:00:00Z");
     c.reconcile().unwrap();
     let once = time(&ui);

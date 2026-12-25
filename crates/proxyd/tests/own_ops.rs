@@ -1168,3 +1168,33 @@ fn hardened_is_judged_by_the_effect_not_by_the_spelling() {
         assert!(hardened(&v, Some(&c)), "{file}: spelling");
     }
 }
+
+#[test]
+fn the_subordinate_ids_are_two_numbers_and_only_of_podman() {
+    let f = recording("podman-rootless-linux.json");
+    let libpod = serde_json::to_vec(&f["libpod_info"]).unwrap();
+    let ask = |tag: &str, version: Value, answer: (u16, Vec<u8>)| {
+        let e = distribution_env(tag, version, answer);
+        let r = proxyd::start(e.config(true)).unwrap();
+        let (s, v) = get(&r.controller_socket, "/i3cm/runtime-ids");
+        let (q, _) = get(&r.controller_socket, "/i3cm/runtime-ids?x=1");
+        assert_eq!(q, 403);
+        assert_ne!(get(&r.admin_socket, "/i3cm/runtime-ids").0, 200);
+        (s, v, libpod_reads(&e).len())
+    };
+    let podman = f["version"].clone();
+    let (s, v, _) = ask("ids", podman.clone(), (200, libpod));
+    assert_eq!((s, v), (200, json!({"uids": 55000, "gids": 55000})));
+    let (s, v, _) = ask("ids-none", podman, (200, b"{}".to_vec()));
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (502, Some("runtime.ids_unreadable"))
+    );
+    let docker = json!({"Version": "28.0.0", "ApiVersion": "1.48",
+        "Components": [{"Name": "Engine", "Version": "28.0.0"}]});
+    let (s, v, reads) = ask("ids-docker", docker, (200, b"{}".to_vec()));
+    assert_eq!(
+        (s, v["code"].as_str(), reads),
+        (409, Some("runtime.not_podman"), 0)
+    );
+}

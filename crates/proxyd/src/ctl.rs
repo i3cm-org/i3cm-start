@@ -41,6 +41,8 @@ pub const CHECK_CREATE_PATH: &str = "/i3cm/check-create";
 /// Own operation of the controller: `distribution` and `variant` of a Podman in rootful mode,
 /// read by the proxy from `GET /v1.44/libpod/info` (the libpod API stays closed otherwise).
 pub const RUNTIME_DISTRIBUTION_PATH: &str = "/i3cm/runtime-distribution";
+/// How many subordinate UIDs and GIDs a Podman can map, read the same way.
+pub const RUNTIME_IDS_PATH: &str = "/i3cm/runtime-ids";
 /// Largest number of persons.
 pub const MAX_PERSONS: usize = 8;
 /// Mount point of the result volume in the proxy's own helper.
@@ -444,6 +446,17 @@ impl Proxy {
                     403,
                     "endpoint.not_allowed",
                     "the distribution is read with GET, without query or body",
+                ),
+                Err(e) => Answer::from_http(&e),
+            },
+            RUNTIME_IDS_PATH => match body(head, reader, JSON_LIMIT, false) {
+                Ok(b) if b.is_empty() && head.method == "GET" && !head.target.contains('?') => {
+                    self.runtime_ids()
+                }
+                Ok(_) => Answer::deny(
+                    403,
+                    "endpoint.not_allowed",
+                    "the subordinate IDs are read with GET, without query or body",
                 ),
                 Err(e) => Answer::from_http(&e),
             },
