@@ -890,7 +890,13 @@ impl Shared {
                                 json!({"id": host::SUBORDINATE_IDS, "state": "missing",
                                     "detail": i.detail(), "next": host::subordinate_ids_next()})
                             }
-                            Ok(None) | Err(_) => {
+                            Err(e) => {
+                                missing = true;
+                                json!({"id": host::SUBORDINATE_IDS, "state": "open",
+                                    "next": format!("the runtime's answer could not be read ({})",
+                                        e.detail())})
+                            }
+                            Ok(None) => {
                                 json!({"id": host::SUBORDINATE_IDS, "state": "notice",
                                     "next": format!("the runtime does not name them; the base set \
                                         needs {} UIDs and GIDs", host::IDS_NEEDED)})
@@ -998,7 +1004,12 @@ impl Shared {
                     "{:<20} {:<8} {}\n",
                     i["id"].as_str().unwrap_or(""),
                     i["state"].as_str().unwrap_or(""),
-                    i["next"].as_str().unwrap_or("")
+                    [&i["detail"], &i["next"]]
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 )
             })
             .collect();

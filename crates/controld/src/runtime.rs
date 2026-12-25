@@ -350,9 +350,13 @@ impl Proxy {
     }
 
     /// `GET /i3cm/runtime-ids`: the subordinate IDs of a Podman; `None` if they cannot be told
-    /// (an answer without them bars nothing: the start then shows what the runtime says).
+    /// (an answer without them bars nothing: the start then shows what the runtime says). An
+    /// error is no answer at all, or a runtime that dropped out.
     pub fn subordinate_ids(&self) -> Result<Option<policy::host::SubordinateIds>, Stop> {
         let r = self.call("GET", "/i3cm/runtime-ids", &[])?;
+        if !r.ok() && r.code().as_deref() == Some("runtime.unavailable") {
+            return Err(Proxy::refused("GET /i3cm/runtime-ids", &r));
+        }
         let v = if r.ok() { r.json() } else { None };
         Ok(
             v.and_then(|v| match (v["uids"].as_u64(), v["gids"].as_u64()) {

@@ -152,8 +152,10 @@ impl SubordinateIds {
 /// The next step of [`SUBORDINATE_IDS`].
 pub fn subordinate_ids_next() -> String {
     "as root on the host, give the user a further range: usermod --add-subuids <first>-<last> \
-     --add-subgids <first>-<last> <user> (not overlapping the range of any other user); then as \
-     the user podman system migrate, and start i3cm-start again"
+     --add-subgids <first>-<last> <user> (not overlapping the range of any other user; in an LXC \
+     container the host must hand in a larger range first); then as the user podman system \
+     migrate, restart the service behind the socket (systemctl --user restart podman.socket \
+     podman.service), and start i3cm-start again"
         .into()
 }
 

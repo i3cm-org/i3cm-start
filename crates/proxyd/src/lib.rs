@@ -879,6 +879,11 @@ impl Proxy {
             .and_then(|v| subordinate_ids_from_libpod(&v))
         {
             Ok(i) => Answer::json(200, json!({"uids": i.uids, "gids": i.gids})),
+            Err(e)
+                if std::os::unix::net::UnixStream::connect(&self.cfg.runtime_socket).is_err() =>
+            {
+                Answer::runtime(&runtime::RuntimeError(format!("GET {LIBPOD_INFO}: {e}")))
+            }
             Err(e) => Answer::deny(502, IDS_UNREADABLE, &format!("GET {LIBPOD_INFO}: {e}")),
         }
     }

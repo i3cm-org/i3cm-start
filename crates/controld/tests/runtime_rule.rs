@@ -198,6 +198,8 @@ fn every_recording_starts_or_waits_after_its_class() {
                 // The distribution is asked only of Podman with root.
                 let asked = f.w().distribution_calls > 0;
                 assert_eq!(asked, podman && expect != "rootless", "{n}");
+                // The subordinate IDs only of Podman without root.
+                assert_eq!(f.w().ids_calls > 0, podman && expect == "rootless", "{n}");
                 // The label of Docker Desktop (a path with the person's name) is in no output
                 // and in no file of the state.
                 assert!(
@@ -809,5 +811,35 @@ fn too_few_subordinate_ids_wait_before_anything_is_created() {
             .find(|i| i["id"] == "runtime.subordinate_ids")
             .unwrap();
         assert_eq!((a.code, item["state"].as_str()), (code, Some(state)));
+    }
+}
+
+#[test]
+fn stage_0_tells_too_few_unknown_and_no_answer_apart() {
+    let code = |c: &str| {
+        json!({ "code": c, "message": "x" })
+            .to_string()
+            .into_bytes()
+    };
+    let ids = |uids: u64, gids: u64| {
+        let b = json!({"uids": uids, "gids": gids}).to_string();
+        (200, b.into_bytes())
+    };
+    for (what, answer, want) in [
+        ("exactly enough", ids(65_536, 65_536), None),
+        ("GIDs", ids(65_536, 65_535), Some("runtime.subordinate_ids")),
+        ("UIDs", ids(65_535, 65_536), Some("runtime.subordinate_ids")),
+        ("not named", (502, code("runtime.ids_unreadable")), None),
+        (
+            "dropped out",
+            (502, code("runtime.unavailable")),
+            Some("runtime.unreachable"),
+        ),
+    ] {
+        let f = Fakes::new("sub-ids-s0");
+        f.w().ids_answer = Some(answer);
+        let r = Ctl::new(f.config()).run();
+        assert_eq!(r.as_ref().err().map(|e| e.code()), want, "{what}: {r:?}");
+        assert_eq!(f.w().changes().is_empty(), want.is_some(), "{what}");
     }
 }

@@ -1177,9 +1177,17 @@ fn the_subordinate_ids_are_two_numbers_and_only_of_podman() {
         let e = distribution_env(tag, version, answer);
         let r = proxyd::start(e.config(true)).unwrap();
         let (s, v) = get(&r.controller_socket, "/i3cm/runtime-ids");
-        let (q, _) = get(&r.controller_socket, "/i3cm/runtime-ids?x=1");
-        assert_eq!(q, 403);
-        assert_ne!(get(&r.admin_socket, "/i3cm/runtime-ids").0, 200);
+        let before = libpod_reads(&e).len();
+        for req in [
+            "GET /i3cm/runtime-ids?x=1 HTTP/1.1\r\nHost: x\r\n\r\n",
+            "POST /i3cm/runtime-ids HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+            "GET /i3cm/runtime-ids HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            assert_eq!(raw(&r.controller_socket, req.as_bytes()).0, 403, "{req}");
+        }
+        let (q, a) = get(&r.admin_socket, "/i3cm/runtime-ids");
+        assert_eq!((q, a["code"].as_str()), (403, Some("endpoint.not_allowed")));
+        assert_eq!(libpod_reads(&e).len(), before);
         (s, v, libpod_reads(&e).len())
     };
     let podman = f["version"].clone();

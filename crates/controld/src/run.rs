@@ -995,8 +995,9 @@ impl Ctl {
 
     /// The runtime must run without root, or with root only inside the VM of Docker Desktop
     /// or of a podman machine (`policy::host::runtime_class`). The notices (root in a VM;
-    /// Docker checks no signatures) appear once per process.
-    fn check_rootless(&mut self, probe: &Probe) -> Result<(), Stop> {
+    /// Docker checks no signatures) appear once per process. Says whether the runtime runs
+    /// without root.
+    fn check_rootless(&mut self, probe: &Probe) -> Result<bool, Stop> {
         use policy::host::{self, RuntimeClass};
         let class = self.proxy.runtime_class(probe.podman).map_err(|e| {
             Stop::waiting(
@@ -1029,18 +1030,21 @@ impl Ctl {
                     .notice(host::NO_SIGNATURE_CHECK, &host::no_signature_check_text());
             }
         }
-        Ok(())
+        Ok(vm.is_none())
     }
 
     /// Before ready: a rootless Podman whose user has fewer subordinate IDs than one block
     /// starts no container of the base set. Named here, before anything is created. A ready
     /// instance is not held by it (its containers run); `check` names it always.
-    fn check_subordinate_ids(&self, probe: &crate::runtime::Probe) -> Result<(), Stop> {
-        if self.proxy_ready || !probe.podman || !policy::host::reports_rootless(&self.proxy.info()?)
-        {
-            return Ok(());
-        }
-        match self.proxy.subordinate_ids()? {
+    fn check_subordinate_ids(&self) -> Result<(), Stop> {
+        let ids = self.proxy.subordinate_ids().map_err(|e| {
+            Stop::waiting(
+                "runtime.unreachable",
+                e.detail().to_string(),
+                "check that the container runtime runs and its socket is mounted",
+            )
+        })?;
+        match ids {
             Some(i) if !i.enough() => Err(Stop::waiting(
                 policy::host::SUBORDINATE_IDS,
                 i.detail(),
@@ -1076,8 +1080,10 @@ impl Ctl {
             )
         })?;
         probe.check()?;
-        self.check_rootless(&probe)?;
-        self.check_subordinate_ids(&probe)?;
+        let rootless = self.check_rootless(&probe)?;
+        if rootless && probe.podman && !self.proxy_ready {
+            self.check_subordinate_ids()?;
+        }
         self.probe = Some(probe);
         // A begun reset-state is checked first, before anything else about the state.
         self.check_reset_incomplete()?;

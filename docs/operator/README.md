@@ -123,8 +123,9 @@ containers of the base set share one fixed block of that size; with deployments 
 `runtime.subordinate_ids` and creates nothing; `check` names it as well. See the ranges with
 `grep "^<user>:" /etc/subuid /etc/subgid` (the last number is the size). Root adds a second range
 with `usermod --add-subuids <first>-<last> --add-subgids <first>-<last> <user>`; it must not
-overlap the range of any other user. Then run `podman system migrate` as the user, which stops
-the user's containers, and start `i3cm-start` again. Inside an LXC container the range the host
+overlap the range of any other user. Then, as the user, run `podman system migrate`,
+which stops the user's containers, restart the service behind the socket, which may still hold the
+old range (`systemctl --user restart podman.socket podman.service`), and start `i3cm-start` again. Inside an LXC container the range the host
 hands in must be large enough as well: its default of 65536 IDs in total is too small.
 
 macOS and Windows (`podman machine`, Docker Desktop) and SELinux hosts are not tested yet; the

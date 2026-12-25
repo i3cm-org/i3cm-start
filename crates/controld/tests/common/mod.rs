@@ -343,6 +343,9 @@ pub struct World {
     pub syncing: u32,
     /// `StartedAt` of the containers started here (id → time), one nanosecond apart.
     pub started: BTreeMap<String, String>,
+    /// Calls of `GET /i3cm/runtime-ids`, and an answer in place of the real reading.
+    pub ids_calls: u32,
+    pub ids_answer: Option<(u16, Vec<u8>)>,
     /// The start of the UI fails this many times more.
     pub ui_start_fails: u32,
     /// The networks name an IPv6 subnet before the IPv4 one.
@@ -985,6 +988,10 @@ fn proxy_answer(w: &mut World, req: &Req) -> (u16, Vec<u8>) {
             return ok(json!({"persons": w.state.persons.len()}));
         }
         ("GET", "/i3cm/runtime-ids") => {
+            w.ids_calls += 1;
+            if let Some(a) = &w.ids_answer {
+                return a.clone();
+            }
             let read = serde_json::from_slice::<Value>(&w.libpod_info.1)
                 .map_err(|e| e.to_string())
                 .and_then(|v| policy::host::subordinate_ids_from_libpod(&v));
@@ -1462,6 +1469,8 @@ impl Fakes {
             tokens: vec![],
             syncing: 0,
             started: BTreeMap::new(),
+            ids_calls: 0,
+            ids_answer: None,
             ui_start_fails: 0,
             ipv6_first: false,
             fail_create: BTreeSet::new(),
