@@ -374,6 +374,27 @@ impl Ctl {
         Ok(f(&b))
     }
 
+    /// Renders a member of the base set as it has to be now: the body of its create and the
+    /// hash. The kernel of a single-user instance carries the subnet of `P-basis`, read from
+    /// the runtime each time.
+    pub fn render_member(&self, m: Member) -> Result<(policy::ContainerSpec, String), Stop> {
+        let mut inputs = self.inputs();
+        if m == Member::Kernel && inputs.mode == crate::state::SINGLE {
+            inputs.basis_subnet = self
+                .proxy
+                .network_subnet(&format!("{}-basis", inputs.prefix()))?;
+        }
+        let pw = self.password()?;
+        BaseSet {
+            inputs: &inputs,
+            images: &self.images,
+            yaml: self.yaml(),
+            password: &pw,
+        }
+        .render(m)
+        .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))
+    }
+
     /// Renders free values to the body of a create.
     pub fn render(&self, f: &FreeValues) -> Result<policy::ContainerSpec, Stop> {
         basis::render(&self.inputs(), f)
@@ -445,9 +466,7 @@ impl Ctl {
     /// Creates a member of the base set if it is missing and starts it unless `stop-all` is
     /// in force. A member whose hash differs is drift: it is left as it is (and started).
     pub fn ensure_member(&self, m: Member) -> Result<Ensured, Stop> {
-        let (spec, hash) = self
-            .with_base(|b| b.render(m))?
-            .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))?;
+        let (spec, hash) = self.render_member(m)?;
         let name = m.name(&self.prefix());
         let containers = self.proxy.containers()?;
         let found = containers.iter().find(|c| c.name == name);
@@ -1855,9 +1874,7 @@ impl Ctl {
             let Some(m) = members.iter().copied().find(|m| m.name(&prefix) == *name) else {
                 continue;
             };
-            let (spec, hash) = self.with_base(|b| b.render(m))?.map_err(|d| {
-                Stop::failed("template.render", format!("{}: {}", d.code, d.detail))
-            })?;
+            let (spec, hash) = self.render_member(m)?;
             let found = containers.iter().find(|c| c.name == *name).cloned();
             let fine = found.as_ref().is_some_and(|c| {
                 c.label(policy::names::LABEL_SPEC) == Some(hash.as_str())

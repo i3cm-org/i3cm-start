@@ -46,6 +46,22 @@ fn first_start_reaches_ready_and_a_rerun_changes_nothing() {
         assert!(w.state.ready);
         assert_eq!(w.release.as_deref(), Some("2026.12"));
         assert_eq!(w.installed, ["base-mail-1.4.0.tar.gz"]);
+        // The kernel knows the network sign-ins through the UI come from.
+        let kernel = w
+            .view
+            .containers
+            .iter()
+            .find(|c| c.name == "i3cm-basis-kernel")
+            .unwrap();
+        let env = w.boxes[&kernel.id].spec.env.clone().unwrap();
+        let net = w
+            .view
+            .networks
+            .iter()
+            .find(|n| n.name == "i3cm-basis")
+            .and_then(|n| n.subnet.clone())
+            .unwrap();
+        assert!(env.contains(&format!("I3CM_SOLO_PEERS={net}")), "{env:?}");
         // The start token revoked itself; the newer token of another account in the tenant
         // was left alone.
         assert!(

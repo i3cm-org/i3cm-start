@@ -1939,9 +1939,7 @@ pub fn drifting(c: &Ctl) -> Result<Vec<(Member, String, String)>, Stop> {
     let members = c.with_base(|b| b.members())?;
     let mut out = Vec::new();
     for m in members {
-        let (_, hash) = c
-            .with_base(|b| b.render(m))?
-            .map_err(|d| Stop::failed("template.render", format!("{}: {}", d.code, d.detail)))?;
+        let (_, hash) = c.render_member(m)?;
         let name = m.name(&prefix);
         if let Some(k) = containers.iter().find(|k| k.name == name) {
             let have = k.label(policy::names::LABEL_SPEC).unwrap_or("").to_string();

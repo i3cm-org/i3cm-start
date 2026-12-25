@@ -594,6 +594,33 @@ impl Proxy {
         Ok(named(&v))
     }
 
+    /// The first IPv4 subnet of a network of the instance, as `address/length`; `None` if the
+    /// network does not exist. The proxy reads the same field for its own comparison.
+    pub fn network_subnet(&self, name: &str) -> Result<Option<String>, Stop> {
+        let v = self.json_ok("GET", &format!("{API}/networks"), &[])?;
+        let Some(net) = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["Name"].as_str() == Some(name))
+        else {
+            return Ok(None);
+        };
+        net["IPAM"]["Config"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["Subnet"].as_str().and_then(policy::state::Ipv4Net::parse))
+            .map(|n| Some(format!("{}/{}", n.addr, n.len)))
+            .next()
+            .ok_or_else(|| {
+                Stop::failed(
+                    "network.no_subnet",
+                    format!("the runtime names no IPv4 subnet of the network {name}"),
+                )
+            })
+    }
+
     /// Volumes of the instance.
     pub fn volumes(&self) -> Result<Vec<Named>, Stop> {
         let v = self.json_ok("GET", &format!("{API}/volumes"), &[])?;

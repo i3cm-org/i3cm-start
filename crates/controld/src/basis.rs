@@ -41,6 +41,8 @@ pub struct Inputs {
     pub https_port: u16,
     /// Features of the chosen release.
     pub features: Vec<String>,
+    /// The IPv4 subnet of `P-basis`, once the network exists (`I3CM_SOLO_PEERS`).
+    pub basis_subnet: Option<String>,
 }
 
 impl Inputs {
@@ -59,6 +61,7 @@ impl Inputs {
             http_port: y.http_port,
             https_port: y.https_port,
             features: features.to_vec(),
+            basis_subnet: None,
         }
     }
 
@@ -173,9 +176,7 @@ pub fn database_url(prefix: &str, password: &str) -> String {
 }
 
 /// The free environment of `kernel` and `kernel-cli`, in the order the proxy checks it.
-// In this build stage neither `I3CM_TRUSTED_PROXIES` nor `I3CM_SOLO_PEERS` is set: both are
-// the subnet of the base network and come with the entrance in the next build stage (the
-// proxy already accepts exactly that subnet and nothing else).
+// `I3CM_TRUSTED_PROXIES` is not set in this build stage: it comes with the entrance.
 pub fn kernel_env(inputs: &Inputs, password: &str, time_zone: &str) -> Vec<String> {
     vec![
         format!(
@@ -248,6 +249,19 @@ impl BaseSet<'_> {
                     class(&self.yaml.limits.kernel),
                 );
                 f.env = kernel_env(self.inputs, self.password, &self.yaml.time_zone);
+                // In a container the kernel refuses every sign-in over local HTTP unless it
+                // knows where such connections come from: from `ui`, in the base network,
+                // whose port is bound to 127.0.0.1. The place is fixed: the proxy fills in
+                // the template in its own order (before the time zone) and compares hashes.
+                if let (SINGLE, Some(net)) = (self.inputs.mode.as_str(), &self.inputs.basis_subnet)
+                {
+                    let at = f
+                        .env
+                        .iter()
+                        .position(|e| e.starts_with("I3CM_TIMEZONE="))
+                        .unwrap_or(f.env.len());
+                    f.env.insert(at, format!("I3CM_SOLO_PEERS={net}"));
+                }
                 // The kernel publishes the port only when it serves the UI itself.
                 f.publish = self.inputs.kernel_serves_ui() && self.inputs.mode == SINGLE;
                 f
@@ -368,6 +382,37 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| e == "I3CM_PUBLIC_URL=http://localhost:8090"));
+        // The names the images read: the UI's kernel address, and where sign-ins come from.
+        let (ui, _) = b.render(Member::Ui).unwrap();
+        assert_eq!(
+            ui.env.unwrap(),
+            ["I3CM_KERNEL_URL=http://i3cm-basis-kernel:8480"]
+        );
+        let mut with_net = inputs.clone();
+        with_net.basis_subnet = Some("10.89.1.0/24".into());
+        let bn = BaseSet {
+            inputs: &with_net,
+            ..b.clone()
+        };
+        let (k, hn) = bn.render(Member::Kernel).unwrap();
+        assert!(k
+            .env
+            .unwrap()
+            .contains(&"I3CM_SOLO_PEERS=10.89.1.0/24".to_string()));
+        assert_ne!(hn, h1);
+        let cli = bn.kernel_cli(vec!["invite".into()]);
+        assert!(!cli.env.iter().any(|e| e.starts_with("I3CM_SOLO_PEERS")));
+        let mut backend = with_net.clone();
+        backend.mode = crate::state::BACKEND.into();
+        let bb = BaseSet {
+            inputs: &backend,
+            ..b.clone()
+        };
+        assert!(!bb
+            .free(Member::Kernel)
+            .env
+            .iter()
+            .any(|e| e.starts_with("I3CM_SOLO_PEERS")));
         let pw2 = "B".repeat(32);
         let b2 = BaseSet {
             password: &pw2,

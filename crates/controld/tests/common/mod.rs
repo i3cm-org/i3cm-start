@@ -822,7 +822,8 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             .networks
             .iter()
             .filter(|n| w.state.owns(&n.labels))
-            .map(|n| json!({"Name": n.name, "Labels": n.labels}))
+            .map(|n| json!({"Name": n.name, "Labels": n.labels,
+                "IPAM": {"Config": [{"Subnet": n.subnet}]}}))
             .collect::<Vec<_>>())),
         ("POST", ["networks", "create"]) => {
             let v: Value = serde_json::from_slice(body).unwrap();
@@ -832,13 +833,14 @@ fn runtime(w: &mut World, method: &str, target: &str, body: &[u8]) -> (u16, Vec<
             }
             let labels = serde_json::from_value(v["Labels"].clone()).unwrap_or_default();
             let id = w.id();
+            let subnet = format!("10.89.{}.0/24", w.view.networks.len());
             w.view.networks.push(policy::state::NetworkInfo {
                 id: id.clone(),
                 name,
                 labels,
                 internal: v["Internal"].as_bool().unwrap_or(false),
                 gateway: None,
-                subnet: None,
+                subnet: Some(subnet),
             });
             (201, json!({"Id": id}).to_string().into_bytes())
         }

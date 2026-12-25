@@ -414,9 +414,10 @@ pub fn render(state: &ProxyState, free: &FreeValues) -> Check<ContainerSpec> {
         }
         Role::Ui => {
             spec.user = Some(NGINX_UID.to_string());
-            // The fixed upstream for the nginx template (build rules of the specification).
+            // Where nginx passes the API to: the name the UI image reads (its default is a
+            // host `server`, which does not exist here, and nginx would not start).
             spec.env = Some(vec![format!(
-                "I3CM_UPSTREAM={p}-basis-kernel:{KERNEL_PORT}"
+                "I3CM_KERNEL_URL=http://{p}-basis-kernel:{KERNEL_PORT}"
             )]);
             tmpfs.insert("/var/cache/nginx".into(), tmpfs_options(TMP_SIZE));
             tmpfs.insert("/var/run".into(), tmpfs_options(TMP_SIZE));
